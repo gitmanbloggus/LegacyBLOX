@@ -22,14 +22,14 @@ void perspectiveModeGL() {
     // Set up the projection matrix
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    gluPerspective(70, 256.0 / 192.0, 0.1, 2048);
+    gluPerspective(70, 256.0 / 192.0, 0.1, 1024);
 
     gluLookAt(  0.0, 0.0, 0.0,      // Camera position
                 0.0, 0.0, 1.0,      // Look at
                 0.0, 1.0, 0.0);     // Up direction
     
     // Configure the polygon format
-    glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE);
+    glPolyFmt(POLY_ALPHA(31) | POLY_CULL_BACK);
 
     // Set up the modelview matrix
     glMatrixMode(GL_MODELVIEW);

@@ -1,0 +1,52 @@
+/*
+    OpenBLOX DS OpenGL Functions
+*/
+
+#include <GL/gl.h>
+#include <GL/glu.h>
+
+void initOpenGL() {
+    glEnable(GL_TEXTURE_2D);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClearDepth(1.0f);
+    glViewport(0, 0, 256, 192);
+}
+
+void perspectiveModeGL() {
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    gluPerspective(70.0, 256.0 / 192.0, 0.1, 1024.0);
+
+    gluLookAt(  0.0, 0.0, 0.0,      // Camera position
+                0.0, 0.0, 1.0,      // Look at
+                0.0, 1.0, 0.0);     // Up direction
+    
+    // Configure the polygon format
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+
+    // Set up the modelview matrix
+    glMatrixMode(GL_MODELVIEW);
+}
+
+
+void pushMatrix() {
+    glPushMatrix();
+}
+
+void popMatrix() {
+    glPopMatrix();
+}
+
+void endFrame() {
+    glPopMatrix();
+    glFlush();
+}
+
+void start3DFrame() {
+    glPushMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+}
