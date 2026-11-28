@@ -79,12 +79,22 @@ static Node *findWorkspace(Node *dataModel) {
 }
 
 // Find the content folder and upload the shared textures (once; needs a GL context).
+static bool gameContentReady = false;
 static void gameInitContent() {
-    static bool contentReady = false;
-    if (contentReady) return;
+    if (gameContentReady) return;
     contentInit();
     texturesInit();
-    contentReady = true;
+    gameContentReady = true;
+}
+
+// The GL context was lost and recreated (Android pauses): every texture and
+// buffer id is gone. Upload the shared textures again and rebuild the world's
+// GPU buffers from the loaded place.
+static void gameReloadGL() {
+    textureCache.clear();
+    gameContentReady = false;
+    gameInitContent();
+    if (gameWorld) batchBuild(gameWorld);   // the old buffer ids are simply forgotten
 }
 
 static void gameInit(Node *dataModel, Node *characterModel) {

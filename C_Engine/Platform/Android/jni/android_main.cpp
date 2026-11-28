@@ -1,0 +1,182 @@
+/*
+    OpenBLOX for Android 1.6+ (API 4): the native half.
+
+    Android 1.6 has no NativeActivity, so a small Java activity
+    (org.openblox.OpenBlox) owns the window: its GLSurfaceView creates the
+    OpenGL ES 1.1 context and calls these JNI functions on its GL thread.
+    Touches and keys are queued onto the same thread, so the engine is only
+    ever used from one thread.
+
+    Files live on the SD card: <base>/content (the client content: textures,
+    sky, fonts) and places in <base> or <base>/places, with <base> =
+    /sdcard/openblox. Settings go to the app's private files folder.
+*/
+
+#include <jni.h>
+#include <android/log.h>
+#include <GLES/gl.h>
+#include <GLES/glext.h>
+#include <time.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define OB_GLES 1
+
+void print_message(const char *text, ...) {
+    va_list ap;
+    va_start(ap, text);
+    __android_log_vprint(ANDROID_LOG_INFO, "OpenBLOX", text, ap);
+    va_end(ap);
+}
+
+static double platformTime() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+#include "CoreEngine/Render/camera.h"
+
+// Globals the shared engine code expects
+float camera_x = 0, camera_y = 0, camera_z = 0;
+float maxPartDist = 256;
+#include "CoreEngine/mathHelper.h"
+#include "CoreEngine/Node/nodes.h"
+#include "CoreEngine/color.h"
+#include "rbxl.h"
+#include "CoreEngine/Game/game.h"
+#include "CoreEngine/App/app.h"
+
+// The legacy immediate-mode renderer and level menu are not used here.
+void render_cf(CFrame, vec3, int, float, int) {}
+void levelLoaderMenu(Node **, Node **, int, char **) {}
+
+static bool started = false;
+static int screenW = 480, screenH = 320;
+static double lastTime = 0;
+
+static void glState() {
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glShadeModel(GL_SMOOTH);
+    glHint(GL_PERSPECTIVE_CORRECTION_HINT, GL_FASTEST);
+}
+
+static std::string jstr(JNIEnv *env, jstring s) {
+    const char *c = env->GetStringUTFChars(s, nullptr);
+    std::string r(c);
+    env->ReleaseStringUTFChars(s, c);
+    return r;
+}
+
+// Android key codes (android.view.KeyEvent) -> app keys
+static AppKey mapKey(int code) {
+    switch (code) {
+        case 51: return KEY_W;          // KEYCODE_W
+        case 29: return KEY_A;          // KEYCODE_A
+        case 47: return KEY_S;          // KEYCODE_S
+        case 32: return KEY_D;          // KEYCODE_D
+        case 62: return KEY_JUMP;       // KEYCODE_SPACE
+        case 21: return KEY_LEFT;       // KEYCODE_DPAD_LEFT
+        case 22: return KEY_RIGHT;      // KEYCODE_DPAD_RIGHT
+        case 19: return KEY_UP;         // KEYCODE_DPAD_UP
+        case 20: return KEY_DOWN;       // KEYCODE_DPAD_DOWN
+        case 37: return KEY_ZOOM_IN;    // KEYCODE_I
+        case 43: return KEY_ZOOM_OUT;   // KEYCODE_O
+        case 23: case 66: return KEY_ENTER;     // DPAD_CENTER, ENTER
+        case 4: case 67: case 82: return KEY_BACK;  // BACK, DEL, MENU
+    }
+    return KEY_NONE;
+}
+
+extern "C" {
+
+// First surface: set everything up. Later surfaces (after the app was paused,
+// which loses the GL context on Android 1.6): upload textures and the world again.
+JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeSurfaceCreated(JNIEnv *env, jclass, jstring base, jstring files) {
+    if (started) {
+        print_message("GL context recreated: uploading textures and the world again\n");
+        gameReloadGL();
+        if (contentDir[0]) {
+            char path[1200];
+            snprintf(path, sizeof(path), "%s/fonts/arial.fnt", contentDir);
+            fontLoad(ui.font, path);
+        }
+        glState();
+        return;
+    }
+    std::string baseDir = jstr(env, base), filesDir = jstr(env, files);
+    setenv("HOME", filesDir.c_str(), 1);
+    if (!getenv("OB_CONTENT")) setenv("OB_CONTENT", (baseDir + "/content").c_str(), 1);
+    print_message("OpenBLOX: %s / %s\n", glGetString(GL_VENDOR), glGetString(GL_RENDERER));
+
+    gameInitContent();
+    Node *characterModel = nullptr;
+    if (contentDir[0]) {
+        char path[1200];
+        snprintf(path, sizeof(path), "%s/fonts/character.rbxm", contentDir);
+        if (FILE *f = fopen(path, "rb")) {
+            characterModel = parseRBXM(f);
+            fclose(f);
+        }
+    }
+    std::vector<std::string> dirs;
+    dirs.push_back(baseDir);
+    dirs.push_back(baseDir + "/places");
+    appInit(dirs, characterModel);
+    glState();
+    lastTime = platformTime();
+    started = true;
+}
+
+JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeResize(JNIEnv *, jclass, jint w, jint h) {
+    screenW = w;
+    screenH = h;
+}
+
+// One frame. Returns true when the app wants to close.
+JNIEXPORT jboolean JNICALL Java_org_openblox_OpenBlox_nativeFrame(JNIEnv *, jclass) {
+    double now = platformTime();
+    float dt = (float)(now - lastTime);
+    lastTime = now;
+    if (dt > 0.1f) dt = 0.1f;
+    appFrame(dt, screenW, screenH);
+    static double reportAt = 0;
+    static int frames = 0;
+    frames++;
+    if (now >= reportAt) {
+        if (reportAt > 0)
+            print_message("%.1f fps, %d chunks, %d triangles, screen %dx%d\n", frames / 5.0,
+                          batchWorld.lastChunksDrawn, batchWorld.lastTriangles, screenW, screenH);
+        frames = 0;
+        reportAt = now + 5;
+    }
+    return app.quit ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeKey(JNIEnv *, jclass, jint code, jboolean down) {
+    appKey(mapKey(code), down == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeChar(JNIEnv *, jclass, jint c) {
+    if (c > 0 && c < 128) appChar((char)c);
+}
+
+// action: 0 down, 1 up, 2 move (MotionEvent.ACTION_*)
+JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeTouch(JNIEnv *, jclass, jint action, jfloat x, jfloat y) {
+    if (action == 0) appPointerDown(x, y);
+    else if (action == 2) appPointerMove(x, y);
+    else appPointerUp(x, y);
+}
+
+JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativePause(JNIEnv *, jclass) {
+    appFocusLost();
+}
+
+} // extern "C"

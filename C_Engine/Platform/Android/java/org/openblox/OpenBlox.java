@@ -1,0 +1,161 @@
+/*
+    OpenBLOX for Android 1.6+ (API 4): the Java half.
+
+    Owns the window: a full-screen, landscape GLSurfaceView whose renderer
+    calls the native engine once per frame. Touches and keys are queued onto
+    the GL thread so the engine only ever runs on one thread. Only APIs from
+    Android 1.6 are used.
+*/
+package org.openblox;
+
+import android.app.Activity;
+import android.opengl.GLSurfaceView;
+import android.os.Bundle;
+import android.os.Environment;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.Window;
+import android.view.WindowManager;
+
+import javax.microedition.khronos.egl.EGL10;
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.egl.EGLDisplay;
+import javax.microedition.khronos.opengles.GL10;
+
+public class OpenBlox extends Activity {
+    static {
+        System.loadLibrary("openblox");
+    }
+
+    static native void nativeSurfaceCreated(String baseDir, String filesDir);
+    static native void nativeResize(int width, int height);
+    static native boolean nativeFrame();
+    static native void nativeKey(int keyCode, boolean down);
+    static native void nativeChar(int c);
+    static native void nativeTouch(int action, float x, float y);
+    static native void nativePause();
+
+    private GLSurfaceView view;
+
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                             WindowManager.LayoutParams.FLAG_FULLSCREEN | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        final String baseDir = Environment.getExternalStorageDirectory().getAbsolutePath() + "/openblox";
+        final String filesDir = getFilesDir().getAbsolutePath();
+
+        view = new GLSurfaceView(this) {
+            @Override
+            public boolean onTouchEvent(final MotionEvent e) {
+                final int action = e.getAction() & 0xff;
+                final float x = e.getX(), y = e.getY();
+                if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_UP &&
+                    action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_CANCEL) return true;
+                queueEvent(new Runnable() {
+                    public void run() { nativeTouch(action == MotionEvent.ACTION_CANCEL ? 1 : action, x, y); }
+                });
+                // Don't flood the GL thread with moves on older, slower phones.
+                if (action == MotionEvent.ACTION_MOVE) {
+                    try { Thread.sleep(8); } catch (InterruptedException ignored) { }
+                }
+                return true;
+            }
+        };
+        view.setFocusableInTouchMode(true);
+        view.setEGLConfigChooser(new HardwareConfigChooser());
+        view.setRenderer(new GLSurfaceView.Renderer() {
+            public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+                nativeSurfaceCreated(baseDir, filesDir);
+            }
+            public void onSurfaceChanged(GL10 gl, int width, int height) {
+                nativeResize(width, height);
+            }
+            public void onDrawFrame(GL10 gl) {
+                if (nativeFrame()) {
+                    runOnUiThread(new Runnable() {
+                        public void run() { finish(); }
+                    });
+                }
+            }
+        });
+        setContentView(view);
+    }
+
+    /*
+        GLSurfaceView's default chooser can land on a config of Android's
+        software renderer (PixelFlinger) even when the phone has a GPU driver.
+        Pick RGB565 with a 16-bit depth buffer, preferring configs that are not
+        marked slow (the software ones are).
+    */
+    static class HardwareConfigChooser implements GLSurfaceView.EGLConfigChooser {
+        public EGLConfig chooseConfig(EGL10 egl, EGLDisplay display) {
+            int[] attrs = { EGL10.EGL_RED_SIZE, 5, EGL10.EGL_GREEN_SIZE, 6, EGL10.EGL_BLUE_SIZE, 5,
+                            EGL10.EGL_DEPTH_SIZE, 16, EGL10.EGL_NONE };
+            int[] count = new int[1];
+            egl.eglChooseConfig(display, attrs, null, 0, count);
+            EGLConfig[] configs = new EGLConfig[count[0]];
+            egl.eglChooseConfig(display, attrs, configs, configs.length, count);
+            EGLConfig best = null;
+            int bestScore = -1;
+            int[] v = new int[1];
+            for (EGLConfig c : configs) {
+                int score = 0;
+                egl.eglGetConfigAttrib(display, c, EGL10.EGL_CONFIG_CAVEAT, v);
+                if (v[0] != EGL10.EGL_SLOW_CONFIG) score += 4;
+                egl.eglGetConfigAttrib(display, c, EGL10.EGL_RED_SIZE, v);
+                int r = v[0];
+                egl.eglGetConfigAttrib(display, c, EGL10.EGL_GREEN_SIZE, v);
+                int g = v[0];
+                egl.eglGetConfigAttrib(display, c, EGL10.EGL_BLUE_SIZE, v);
+                if (r == 5 && g == 6 && v[0] == 5) score += 2;       // matches the screen exactly
+                egl.eglGetConfigAttrib(display, c, EGL10.EGL_DEPTH_SIZE, v);
+                if (v[0] == 16) score += 1;
+                if (score > bestScore) { bestScore = score; best = c; }
+            }
+            return best;
+        }
+    }
+
+    private boolean key(final int code, final KeyEvent e, final boolean down) {
+        final int ch = down ? e.getUnicodeChar() : 0;
+        view.queueEvent(new Runnable() {
+            public void run() {
+                nativeKey(code, down);
+                if (ch > 0) nativeChar(ch);
+            }
+        });
+        return true;
+    }
+
+    @Override
+    public boolean onKeyDown(int code, KeyEvent e) {
+        // Volume keys keep working as usual
+        if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) return super.onKeyDown(code, e);
+        if (e.getRepeatCount() > 0) return true;      // held keys: the press is enough
+        return key(code, e, true);
+    }
+
+    @Override
+    public boolean onKeyUp(int code, KeyEvent e) {
+        if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) return super.onKeyUp(code, e);
+        return key(code, e, false);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        view.queueEvent(new Runnable() {
+            public void run() { nativePause(); }
+        });
+        view.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        view.onResume();
+    }
+}

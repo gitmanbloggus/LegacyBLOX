@@ -26,3 +26,6 @@ C_Engine/Makefiles/build_pc/main
 # N900 build output
 C_Engine/Makefiles/build_n900/
 C_Engine/Makefiles/build_n900_host/
+
+# Android build output
+C_Engine/Platform/Android/build/
