@@ -632,8 +632,8 @@ static void skyDraw(const float eye[3]) {
     static const float faces[6][3][3] = {
         {{0, 0,-1}, {0, 1, 0}, { 1, 0, 0}},   // ft
         {{0, 0, 1}, {0, 1, 0}, {-1, 0, 0}},   // bk
-        {{-1,0, 0}, {0, 1, 0}, { 0, 0,-1}},   // lf
-        {{1, 0, 0}, {0, 1, 0}, { 0, 0, 1}},   // rt
+        {{1, 0, 0}, {0, 1, 0}, { 0, 0, 1}},   // lf (+X, right of ft: the edges only meet this way)
+        {{-1,0, 0}, {0, 1, 0}, { 0, 0,-1}},   // rt
         {{0, 1, 0}, {0, 0, 1}, { 1, 0, 0}},   // up
         {{0,-1, 0}, {0, 0,-1}, { 1, 0, 0}},   // dn
     };
@@ -663,7 +663,7 @@ static void skyDraw(const float eye[3]) {
             // The client's up and down images are turned relative to the sides
             // (found by matching their edges to the side images' edges).
             if (f == 4) { float tu = u; u = v; v = 1 - tu; }            // up: rotated 90 degrees
-            else if (f == 5) { float tu = u; u = 1 - v; v = 1 - tu; }   // down: flipped across the diagonal
+            else if (f == 5) { float tu = u; u = 1 - v; v = tu; }       // down: rotated the other way
             t[i][0] = u;
             t[i][1] = v;
         }
