@@ -24,7 +24,7 @@ void initOpenGL() {
 void perspectiveModeGL() {
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    gluPerspective(70.0, defaultWidth / defaultHeight, 0.1, 1024.0);
+    gluPerspective(70.0, (double)defaultWidth / defaultHeight, 0.1, 1024.0);
 
     gluLookAt(  0.0, 0.0, 0.0,      // Camera position
                 0.0, 0.0, 1.0,      // Look at

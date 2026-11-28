@@ -32,13 +32,13 @@ int main(int argc, char *argv[])
             obDumpIfAsked(dataModel);
         }
 
+        initOpenGL();
+        perspectiveModeGL();
+
         #ifdef OB_CHARACTER
             gameInit(dataModel, characterModel);
             charSimIfAsked(dataModel);
         #endif
-
-        initOpenGL();
-        perspectiveModeGL();
 
         while(isGameRunning) {
             processInput();

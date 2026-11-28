@@ -16,6 +16,7 @@
 
 #include <math.h>
 #include <vector>
+#include "../Render/textures.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -27,6 +28,7 @@ enum VisualKind { VIS_BOX, VIS_WEDGE, VIS_CORNERWEDGE, VIS_SPHERE, VIS_CYLINDER_
 struct BVtx {
     float p[3];
     float n[3];
+    float uv[2];
     unsigned char c[4];
 };
 
@@ -97,22 +99,55 @@ static PartVisual partVisual(Part *p) {
 
 // ---------------------------------------------------------------------------
 // Triangle output
+//
+// Faces go into one bucket per surface material (smooth, studs, inlet, ...)
+// so each bucket can be drawn with its surface texture. Texture coordinates
+// are in tiles of 2x2 studs, measured from the part's corner.
+
+typedef std::vector<BVtx> *ShapeBuckets[MAT_COUNT];
+
+enum UvMode { UV_NONE, UV_FACE, UV_SLOPE };
 
 struct ShapeOut {
-    std::vector<BVtx> *out;
+    std::vector<BVtx> *bucket[MAT_COUNT];
+    int faceMat[6];         // material per FaceId
+    std::vector<BVtx> *cur;
     Xform x;
     float off[3];
+    float h[3];             // half size, for texture coordinates
     unsigned char c[4];
+    int uvFace;             // FaceId for UV_FACE
+    UvMode uvMode;
 
+    void face(int f, UvMode mode = UV_FACE) {
+        cur = bucket[(f >= 0) ? faceMat[f] : MAT_SMOOTH];
+        if (!cur) cur = bucket[MAT_SMOOTH];
+        uvFace = f;
+        uvMode = (f >= 0) ? mode : UV_NONE;
+    }
+    void uvAt(float lx, float ly, float lz, float *u, float *v) {
+        float p[3] = {lx, ly, lz};
+        if (uvMode == UV_SLOPE) {
+            *u = (lx + h[0]) * 0.5f;
+            *v = sqrtf((ly + h[1]) * (ly + h[1]) + (lz + h[2]) * (lz + h[2])) * 0.5f;
+        } else if (uvMode == UV_FACE) {
+            int k = uvFace % 3, i = (k + 1) % 3, j = (k + 2) % 3;
+            *u = (p[i] + h[i]) * 0.5f;
+            *v = (p[j] + h[j]) * 0.5f;
+        } else {
+            *u = *v = 0;
+        }
+    }
     void vert(float lx, float ly, float lz, float nx, float ny, float nz) {
-        lx += off[0]; ly += off[1]; lz += off[2];
         BVtx v;
+        uvAt(lx, ly, lz, &v.uv[0], &v.uv[1]);
+        lx += off[0]; ly += off[1]; lz += off[2];
         for (int k = 0; k < 3; k++) {
             v.p[k] = x.pos[k] + x.ax[0][k] * lx + x.ax[1][k] * ly + x.ax[2][k] * lz;
             v.n[k] = x.ax[0][k] * nx + x.ax[1][k] * ny + x.ax[2][k] * nz;
         }
         v.c[0] = c[0]; v.c[1] = c[1]; v.c[2] = c[2]; v.c[3] = c[3];
-        out->push_back(v);
+        cur->push_back(v);
     }
     // Flat triangle, normal from the winding (counter-clockwise = front)
     void tri(const float *a, const float *b, const float *cc) {
@@ -139,38 +174,40 @@ static void emitBox(ShapeOut &o, float hx, float hy, float hz) {
         v[i][1] = (i & 2) ? hy : -hy;
         v[i][2] = (i & 4) ? hz : -hz;
     }
-    o.quad(v[1], v[3], v[7], v[5]);  // +X
-    o.quad(v[0], v[4], v[6], v[2]);  // -X
-    o.quad(v[2], v[6], v[7], v[3]);  // +Y
-    o.quad(v[0], v[1], v[5], v[4]);  // -Y
-    o.quad(v[4], v[5], v[7], v[6]);  // +Z
-    o.quad(v[0], v[2], v[3], v[1]);  // -Z
+    o.face(FACE_RIGHT);  o.quad(v[1], v[3], v[7], v[5]);
+    o.face(FACE_LEFT);   o.quad(v[0], v[4], v[6], v[2]);
+    o.face(FACE_TOP);    o.quad(v[2], v[6], v[7], v[3]);
+    o.face(FACE_BOTTOM); o.quad(v[0], v[1], v[5], v[4]);
+    o.face(FACE_BACK);   o.quad(v[4], v[5], v[7], v[6]);
+    o.face(FACE_FRONT);  o.quad(v[0], v[2], v[3], v[1]);
 }
 
 static void emitWedge(ShapeOut &o, float hx, float hy, float hz) {
-    // Bottom, back (+Z) and the slope from the top-back edge to the bottom-front edge.
+    // Bottom, back (+Z) and the slope from the top-back edge to the bottom-front
+    // edge. The slope shows the part's Top surface.
     float a[3] = {-hx,-hy,-hz}, b[3] = {hx,-hy,-hz};       // bottom front
     float c[3] = {-hx,-hy, hz}, d[3] = {hx,-hy, hz};       // bottom back
     float e[3] = {-hx, hy, hz}, f[3] = {hx, hy, hz};       // top back
-    o.quad(a, b, d, c);     // bottom
-    o.quad(c, d, f, e);     // back
-    o.quad(a, e, f, b);     // slope
-    o.tri(b, f, d);         // +X side
-    o.tri(a, c, e);         // -X side
+    o.face(FACE_BOTTOM);         o.quad(a, b, d, c);
+    o.face(FACE_BACK);           o.quad(c, d, f, e);
+    o.face(FACE_TOP, UV_SLOPE);  o.quad(a, e, f, b);
+    o.face(FACE_RIGHT);          o.tri(b, f, d);
+    o.face(FACE_LEFT);           o.tri(a, c, e);
 }
 
 static void emitCornerWedge(ShapeOut &o, float hx, float hy, float hz) {
     // Square base, apex above the +X/-Z corner.
     float top[3] = {hx, hy, -hz};
     float b0[3] = {-hx,-hy,-hz}, b1[3] = {hx,-hy,-hz}, b2[3] = {hx,-hy, hz}, b3[3] = {-hx,-hy, hz};
-    o.quad(b0, b1, b2, b3); // bottom
-    o.tri(b1, top, b2);     // +X face
-    o.tri(b0, top, b1);     // -Z face
-    o.tri(b2, top, b3);     // slope toward +Z
-    o.tri(b3, top, b0);     // slope toward -X
+    o.face(FACE_BOTTOM); o.quad(b0, b1, b2, b3);
+    o.face(FACE_RIGHT);  o.tri(b1, top, b2);
+    o.face(FACE_FRONT);  o.tri(b0, top, b1);
+    o.face(FACE_TOP);    o.tri(b2, top, b3);     // slope toward +Z
+    o.face(FACE_TOP);    o.tri(b3, top, b0);     // slope toward -X
 }
 
 static void emitSphere(ShapeOut &o, float rx, float ry, float rz, int rings, int segs) {
+    o.face(-1);
     for (int i = 0; i < rings; i++) {
         float t0 = (float)M_PI * i / rings, t1 = (float)M_PI * (i + 1) / rings;
         for (int j = 0; j < segs; j++) {
@@ -196,6 +233,7 @@ static void emitSphere(ShapeOut &o, float rx, float ry, float rz, int rings, int
 
 // Cylinder along local axis `axis` (0 = X, 1 = Y), length 2*h, radius r.
 static void emitCylinder(ShapeOut &o, int axis, float h, float r, int segs) {
+    o.face(-1);
     // Build along Y, then swap into X when needed.
     for (int j = 0; j < segs; j++) {
         float a0 = 2 * (float)M_PI * j / segs, a1 = 2 * (float)M_PI * (j + 1) / segs;
@@ -221,16 +259,19 @@ static void emitCylinder(ShapeOut &o, int axis, float h, float r, int segs) {
     }
 }
 
-// Append the triangles of a part shape in local space (size = full size),
-// transformed by x, to out.
-static void emitShape(std::vector<BVtx> &out, VisualKind kind, const float size[3], const float offset[3],
-                      const Xform &x, const unsigned char rgba[4]) {
+// Append the triangles of a part shape (size = full size), transformed by x.
+// surface: the part's six surface types (FaceId order), or null for all smooth.
+// Faces go to buckets[material]; a null bucket falls back to buckets[MAT_SMOOTH].
+static void emitShape(ShapeBuckets buckets, VisualKind kind, const float size[3], const float offset[3],
+                      const Xform &x, const unsigned char rgba[4], const unsigned char *surface) {
     ShapeOut o;
-    o.out = &out;
+    for (int m = 0; m < MAT_COUNT; m++) o.bucket[m] = buckets[m];
+    for (int f = 0; f < 6; f++) o.faceMat[f] = surface ? surfaceMaterial(surface[f]) : MAT_SMOOTH;
     o.x = x;
     o.off[0] = offset[0]; o.off[1] = offset[1]; o.off[2] = offset[2];
     o.c[0] = rgba[0]; o.c[1] = rgba[1]; o.c[2] = rgba[2]; o.c[3] = rgba[3];
     float hx = size[0] * 0.5f, hy = size[1] * 0.5f, hz = size[2] * 0.5f;
+    o.h[0] = hx; o.h[1] = hy; o.h[2] = hz;
     switch (kind) {
         case VIS_BOX:         emitBox(o, hx, hy, hz); break;
         case VIS_WEDGE:       emitWedge(o, hx, hy, hz); break;
@@ -239,6 +280,52 @@ static void emitShape(std::vector<BVtx> &out, VisualKind kind, const float size[
         case VIS_CYLINDER_X:  emitCylinder(o, 0, hx, fminf(hy, hz), 16); break;
         case VIS_CYLINDER_Y:  emitCylinder(o, 1, hy, fminf(hx, hz), 16); break;
         case VIS_NONE:        break;
+    }
+}
+
+// Same, into a single list (no surface textures).
+static void emitShapeFlat(std::vector<BVtx> &out, VisualKind kind, const float size[3], const float offset[3],
+                          const Xform &x, const unsigned char rgba[4]) {
+    ShapeBuckets b = {&out, nullptr, nullptr, nullptr, nullptr, nullptr};
+    emitShape(b, kind, size, offset, x, rgba, nullptr);
+}
+
+// A decal: the whole image on one face of the part's box (FaceId), lifted a
+// little off the surface. Images are upright on side faces; on the front face
+// the image's right edge is at -X, as seen from in front of the part.
+static void emitDecal(std::vector<BVtx> &out, int face, const float size[3], const float offset[3],
+                      const Xform &x, const unsigned char rgba[4]) {
+    float h[3] = {size[0] * 0.5f, size[1] * 0.5f, size[2] * 0.5f};
+    int k = face % 3;
+    float sign = face < 3 ? 1.0f : -1.0f;
+    float n[3] = {0, 0, 0};
+    n[k] = sign;
+    float up[3] = {0, 1, 0};
+    if (k == 1) { up[1] = 0; up[2] = -sign; }        // top: image up is -Z; bottom: +Z
+    float right[3] = {up[1]*n[2]-up[2]*n[1], up[2]*n[0]-up[0]*n[2], up[0]*n[1]-up[1]*n[0]};
+    // Half extents along right and up
+    float hr = fabsf(right[0]) * h[0] + fabsf(right[1]) * h[1] + fabsf(right[2]) * h[2];
+    float hu = fabsf(up[0]) * h[0] + fabsf(up[1]) * h[1] + fabsf(up[2]) * h[2];
+    float c[3] = {n[0] * (h[0] + 0.02f), n[1] * (h[1] + 0.02f), n[2] * (h[2] + 0.02f)};
+    float corner[4][5];   // x y z u v
+    const float su[4] = {-1, 1, 1, -1}, sv[4] = {-1, -1, 1, 1};
+    for (int i = 0; i < 4; i++) {
+        for (int a = 0; a < 3; a++) corner[i][a] = c[a] + right[a] * hr * su[i] + up[a] * hu * sv[i];
+        corner[i][3] = (su[i] + 1) * 0.5f;
+        corner[i][4] = (1 - sv[i]) * 0.5f;
+    }
+    const int order[6] = {0, 1, 2, 0, 2, 3};
+    for (int t = 0; t < 6; t++) {
+        const float *q = corner[order[t]];
+        float lx = q[0] + offset[0], ly = q[1] + offset[1], lz = q[2] + offset[2];
+        BVtx v;
+        for (int a = 0; a < 3; a++) {
+            v.p[a] = x.pos[a] + x.ax[0][a] * lx + x.ax[1][a] * ly + x.ax[2][a] * lz;
+            v.n[a] = x.ax[0][a] * n[0] + x.ax[1][a] * n[1] + x.ax[2][a] * n[2];
+        }
+        v.uv[0] = q[3]; v.uv[1] = q[4];
+        v.c[0] = rgba[0]; v.c[1] = rgba[1]; v.c[2] = rgba[2]; v.c[3] = rgba[3];
+        out.push_back(v);
     }
 }
 

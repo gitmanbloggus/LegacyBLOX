@@ -274,9 +274,14 @@ struct XsProp {
 static int xs_compIndex(const char *n) {
     if (!n[0]) return -1;
     if (!n[1]) {
-        switch (n[0]) { case 'X': return 0; case 'Y': return 1; case 'Z': return 2; }
+        switch (n[0]) {
+            case 'X': case 'R': return 0;
+            case 'Y': case 'G': return 1;
+            case 'Z': case 'B': return 2;
+        }
         return -1;
     }
+    if (!strcmp(n, "url")) return 100;      // <Content><url>...</url></Content>
     if (n[0] == 'R' && n[1] >= '0' && n[1] <= '2' && n[2] >= '0' && n[2] <= '2' && !n[3])
         return 3 + (n[1] - '0') * 3 + (n[2] - '0');
     return -1;
@@ -286,6 +291,18 @@ static bool xs_verbose() {
     static int v = -1;
     if (v < 0) v = getenv("OB_VERBOSE") ? 1 : 0;
     return v == 1;
+}
+
+// Color3: packed 0xAARRGGBB number (2008+) or <R> <G> <B> children (older).
+static void xs_color3(const XsProp *p, float out[3]) {
+    if (p->text[0] >= '0' && p->text[0] <= '9') {
+        unsigned long v = strtoul(p->text, NULL, 10);
+        out[0] = ((v >> 16) & 255) / 255.0f;
+        out[1] = ((v >> 8) & 255) / 255.0f;
+        out[2] = (v & 255) / 255.0f;
+    } else {
+        out[0] = p->comp[0]; out[1] = p->comp[1]; out[2] = p->comp[2];
+    }
 }
 
 // Apply one property to a node. Property names and aliases match the old
@@ -339,6 +356,29 @@ static void xs_applyProp(Node *node, XsProp *p) {
         }
     }
 
+    if (Decal *decal = dynamic_cast<Decal*>(node)) {
+        if (!strcmp(n, "Face"))         { decal->face = atoi(p->text); return; }
+        if (!strcmp(n, "Texture"))      { snprintf(decal->texture, sizeof(decal->texture), "%s", p->text); return; }
+        if (!strcmp(n, "Transparency")) { decal->transparency = atof(p->text); return; }
+    }
+
+    if (LightingNode *l = dynamic_cast<LightingNode*>(node)) {
+        float *dst = nullptr;
+        if (!strcmp(n, "Ambient"))              { dst = l->ambient; l->hasAmbient = true; }
+        else if (!strcmp(n, "TopAmbientV9"))    { dst = l->topAmbient; l->v9 = true; }
+        else if (!strcmp(n, "BottomAmbientV9")) { dst = l->bottomAmbient; l->v9 = true; }
+        else if (!strcmp(n, "SpotLightV9"))     { dst = l->spotLight; l->v9 = true; }
+        if (dst) { xs_color3(p, dst); return; }
+        if (!strcmp(n, "Brightness"))         { l->brightness = atof(p->text); return; }
+        if (!strcmp(n, "GeographicLatitude")) { l->latitude = atof(p->text); return; }
+        if (!strcmp(n, "TimeOfDay")) {
+            int hh = 14, mm = 0, ss = 0;
+            sscanf(p->text, "%d:%d:%d", &hh, &mm, &ss);
+            l->timeOfDay = hh + mm / 60.0f + ss / 3600.0f;
+            return;
+        }
+    }
+
     if (Mesh *mesh = dynamic_cast<Mesh*>(node)) {
         if (!strcmp(n, "MeshType")) { mesh->meshType = atoi(p->text); return; }
         if (!strcmp(n, "Scale"))  { mesh->meshScale.x = p->comp[0]; mesh->meshScale.y = p->comp[1]; mesh->meshScale.z = p->comp[2]; return; }
@@ -372,6 +412,10 @@ static Node *xs_newNodeForClass(const char *className) {
         node = m;
     } else if (!strcmp(className, "BlockMesh")) {
         node = new Mesh;    // MESH_BRICK
+    } else if (!strcmp(className, "Decal") || !strcmp(className, "Texture")) {
+        node = new Decal;
+    } else if (!strcmp(className, "Lighting")) {
+        node = new LightingNode;
     } else {
         node = new Node;
     }
@@ -407,6 +451,8 @@ static void xs_readProp(XsReader *r, XsEvent *ev, Node *node) {
                 break;
             case XS_TEXT:
                 if (depth == 1) {
+                    strcpy(p.text, ev->text);
+                } else if (depth == 2 && compIdx == 100) {
                     strcpy(p.text, ev->text);
                 } else if (depth == 2 && compIdx >= 0) {
                     p.comp[compIdx] = atof(ev->text);

@@ -112,6 +112,29 @@ public:
     }
 };
 
+// Decal: an image on one face of the parent part
+class Decal : public Node {
+public:
+    int face = FACE_FRONT;
+    float transparency = 0;
+    char texture[256] = "";
+};
+
+// Lighting service. 2008+ places use Ambient/Brightness/TimeOfDay; 2006-2007
+// places use the "V9" top/bottom ambient and spot light colours.
+class LightingNode : public Node {
+public:
+    float ambient[3] = {0.5f, 0.5f, 0.5f};
+    float topAmbient[3] = {0.82f, 0.80f, 0.78f};
+    float bottomAmbient[3] = {0.48f, 0.46f, 0.44f};
+    float spotLight[3] = {0.75f, 0.75f, 0.75f};
+    float brightness = 1.0f;
+    float timeOfDay = 14.0f;        // hours
+    float latitude = 41.73f;        // GeographicLatitude
+    bool v9 = false;                // has the old-style colours only
+    bool hasAmbient = false;
+};
+
 // SpecialMesh / CylinderMesh / BlockMesh: change how the parent part looks (not how it collides)
 enum MeshKind { MESH_HEAD = 0, MESH_TORSO, MESH_WEDGE, MESH_SPHERE, MESH_CYLINDER, MESH_FILE, MESH_BRICK,
                 MESH_CYLINDER_Y = 100 };    // CylinderMesh
