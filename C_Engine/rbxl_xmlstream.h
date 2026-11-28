@@ -42,6 +42,7 @@ struct XsReader {
     size_t len, pos;
     bool pendingLt;                 // a '<' was read while flushing text; start the next tag with it
     bool pendingClose;              // a <tag/> was returned as OPEN; emit its CLOSE next
+    std::string *bigText;           // when set, element text also goes here, without a size limit
     char pendingName[XS_NAME_MAX];
 };
 
@@ -50,6 +51,7 @@ static void xs_init(XsReader *r, FILE *f) {
     r->len = r->pos = 0;
     r->pendingLt = false;
     r->pendingClose = false;
+    r->bigText = nullptr;
 }
 
 static int xs_get(XsReader *r) {
@@ -171,6 +173,7 @@ static XsEventType xs_next(XsReader *r, XsEvent *ev) {
             if (c == '&') c = xs_readEntity(r);
             if (!xs_isSpace(c)) onlySpace = false;
             xs_put(ev->text, &tlen, XS_TEXT_MAX, c);
+            if (r->bigText) r->bigText->push_back((char)c);
             continue;
         }
 
@@ -184,14 +187,21 @@ static XsEventType xs_next(XsReader *r, XsEvent *ev) {
                 size_t held = 0;
                 while ((c = xs_get(r)) != EOF) {
                     if (c == ']') {
-                        if (held == 2) { xs_put(ev->text, &tlen, XS_TEXT_MAX, ']'); onlySpace = false; }
+                        if (held == 2) {
+                            xs_put(ev->text, &tlen, XS_TEXT_MAX, ']'); onlySpace = false;
+                            if (r->bigText) r->bigText->push_back(']');
+                        }
                         else held++;
                         continue;
                     }
                     if (c == '>' && held == 2) break;
-                    for (; held; held--) { xs_put(ev->text, &tlen, XS_TEXT_MAX, ']'); onlySpace = false; }
+                    for (; held; held--) {
+                        xs_put(ev->text, &tlen, XS_TEXT_MAX, ']'); onlySpace = false;
+                        if (r->bigText) r->bigText->push_back(']');
+                    }
                     if (!xs_isSpace(c)) onlySpace = false;
                     xs_put(ev->text, &tlen, XS_TEXT_MAX, c);
+                    if (r->bigText) r->bigText->push_back((char)c);
                 }
             } else if (xs_peek(r) == '-') {             // <!-- comment -->
                 xs_skipPast(r, "-->");
@@ -356,6 +366,26 @@ static void xs_applyProp(Node *node, XsProp *p) {
         }
     }
 
+    if (ScriptNode *sc = dynamic_cast<ScriptNode*>(node)) {
+        if (!strcmp(n, "Disabled")) { sc->disabled = !strcmp(p->text, "true"); return; }
+    }
+    if (TextNode *tn = dynamic_cast<TextNode*>(node)) {
+        if (!strcmp(n, "Text")) { tn->text = p->text; return; }
+    }
+    if (ValueNode *vn = dynamic_cast<ValueNode*>(node)) {
+        if (!strcmp(n, "Value")) {
+            if (vn->kind == VALUE_STRING) vn->str = p->text;
+            else if (vn->kind == VALUE_BOOL) vn->number = !strcmp(p->text, "true");
+            else if (vn->kind == VALUE_NUMBER) vn->number = atof(p->text);
+            return;     // ObjectValue refs are not resolved yet
+        }
+    }
+    if (HumanoidNode *hn = dynamic_cast<HumanoidNode*>(node)) {
+        if (!strcmp(n, "Health")) { hn->health = atof(p->text); return; }
+        if (!strcmp(n, "MaxHealth")) { hn->maxHealth = atof(p->text); return; }
+        if (!strcmp(n, "WalkSpeed")) { hn->walkSpeed = atof(p->text); return; }
+    }
+
     if (Decal *decal = dynamic_cast<Decal*>(node)) {
         if (!strcmp(n, "Face"))         { decal->face = atoi(p->text); return; }
         if (!strcmp(n, "Texture"))      { snprintf(decal->texture, sizeof(decal->texture), "%s", p->text); return; }
@@ -416,6 +446,21 @@ static Node *xs_newNodeForClass(const char *className) {
         node = new Decal;
     } else if (!strcmp(className, "Lighting")) {
         node = new LightingNode;
+    } else if (!strcmp(className, "Script") || !strcmp(className, "LocalScript")) {
+        ScriptNode *sn = new ScriptNode;
+        sn->isLocal = !strcmp(className, "LocalScript");
+        node = sn;
+    } else if (!strcmp(className, "Message") || !strcmp(className, "Hint")) {
+        node = new TextNode;
+    } else if (strstr(className, "Value") && strcmp(className, "Value")) {
+        ValueNode *vn = new ValueNode;      // IntValue, NumberValue, StringValue, ...
+        if (!strcmp(className, "StringValue")) vn->kind = VALUE_STRING;
+        else if (!strcmp(className, "BoolValue")) vn->kind = VALUE_BOOL;
+        else if (!strcmp(className, "ObjectValue")) vn->kind = VALUE_OBJECT;
+        vn->integer = !strcmp(className, "IntValue");
+        node = vn;
+    } else if (!strcmp(className, "Humanoid")) {
+        node = new HumanoidNode;
     } else {
         node = new Node;
     }
@@ -434,6 +479,11 @@ static void xs_readProp(XsReader *r, XsEvent *ev, Node *node) {
     p.name[sizeof(p.name) - 1] = 0;
     p.text[0] = 0;
     memset(p.comp, 0, sizeof(p.comp));
+
+    // Script source can be any length: capture it whole.
+    ScriptNode *scriptNode = dynamic_cast<ScriptNode*>(node);
+    std::string source;
+    if (scriptNode && !strcmp(p.name, "Source")) r->bigText = &source;
 
     int compIdx = -1;
     int depth = 1;
@@ -459,6 +509,11 @@ static void xs_readProp(XsReader *r, XsEvent *ev, Node *node) {
                 }
                 break;
         }
+    }
+    if (r->bigText) {
+        r->bigText = nullptr;
+        scriptNode->source = source;
+        return;
     }
     xs_applyProp(node, &p);
 }

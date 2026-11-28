@@ -23,6 +23,7 @@
 #include <string.h>
 
 #define OB_GLES 1
+#define OB_SCRIPTS 1
 
 void print_message(const char *text, ...) {
     va_list ap;

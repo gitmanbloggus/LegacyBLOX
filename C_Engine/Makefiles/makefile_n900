@@ -10,16 +10,21 @@ CXXFLAGS := -std=gnu++11 -O2 -g -ffast-math -fno-threadsafe-statics -Wall -Wno-u
             -I.. -I../ThirdParty/khronos/include
 LIBS    := -lX11 -ldl -lm
 
-$(TARGET): ../main_n900.cpp build_n900/glibc-compat.o $(wildcard ../CoreEngine/*/*.h ../Platform/N900/*.h ../*.h)
+$(TARGET): ../main_n900.cpp build_n900/glibc-compat.o build_n900/lua.o $(wildcard ../CoreEngine/*/*.h ../Platform/N900/*.h ../*.h)
 	@mkdir -p build_n900
-	$(CXX) $(CXXFLAGS) ../main_n900.cpp build_n900/glibc-compat.o $(LIBS) -o $(TARGET)
+	$(CXX) $(CXXFLAGS) ../main_n900.cpp build_n900/glibc-compat.o build_n900/lua.o $(LIBS) -o $(TARGET)
+
+# Lua 5.1.5 (C)
+build_n900/lua.o: $(wildcard ../ThirdParty/lua-5.1.5/*.c ../ThirdParty/lua-5.1.5/*.h)
+	@mkdir -p build_n900
+	MAEMO_SYSROOT=$(SYSROOT) $(SYSROOT)/../scripts/maemo-gcc -O2 -c ../ThirdParty/lua-5.1.5/onelua.c -o $@
 
 build_n900/glibc-compat.o: ../Platform/N900/toolchain/glibc-compat.c
 	@mkdir -p build_n900
 	MAEMO_SYSROOT=$(SYSROOT) $(SYSROOT)/../scripts/maemo-gcc -O2 -c $< -o $@
 
 clean:
-	rm -f $(TARGET) build_n900/glibc-compat.o
+	rm -f $(TARGET) build_n900/glibc-compat.o build_n900/lua.o
 
 # build_n900/dist/openblox: stripped binary, launcher, and the few client
 # content files the game reads (taken from CLIENT_CONTENT; not part of the repo).

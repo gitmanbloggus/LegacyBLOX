@@ -227,6 +227,7 @@ static int hiddenFaceMask(Part *p) {
 }
 
 static int batchHiddenFaces = 0;
+static bool batchQuiet = false;     // no log line (rebuilds while scripts run)
 
 static void batchAddTree(Node *n, std::unordered_map<long long, int> &index) {
     Part *p = dynamic_cast<Part*>(n);
@@ -360,7 +361,7 @@ static void batchBuild(Node *dataModel) {
 #else
     double mb = verts * sizeof(BVtx) / (1024.0 * 1024.0);
 #endif
-    print_message("Renderer: %d chunks, %d transparent parts, %d triangles, %d hidden faces removed, %d decals, %.1f MB of vertices.\n",
+    if (!batchQuiet) print_message("Renderer: %d chunks, %d transparent parts, %d triangles, %d hidden faces removed, %d decals, %.1f MB of vertices.\n",
         (int)batchWorld.chunks.size(), (int)batchWorld.transParts.size(), (int)(verts / 3), batchHiddenFaces, (int)decals, mb);
 }
 
@@ -691,7 +692,8 @@ static void drawPartAt(Part *p, const Xform &x) {
 // Draw many parts at their current CFrames in one go (parts moved by the physics).
 static void drawPartsBatched(const std::vector<Part*> &parts) {
     scratchClear();
-    for (size_t i = 0; i < parts.size(); i++) emitPartScratch(parts[i], xformFromCFrame(parts[i]->cf));
+    for (size_t i = 0; i < parts.size(); i++)
+        if (parts[i]->parent) emitPartScratch(parts[i], xformFromCFrame(parts[i]->cf));     // not removed by a script
     scratchDraw(false);
 }
 

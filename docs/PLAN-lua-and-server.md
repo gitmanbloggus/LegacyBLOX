@@ -1,6 +1,10 @@
 # Plan: Lua scripting and an OpenBLOX server
 
-Status: plan, nothing built yet (November 2026).
+Status: the first plan (November 2026). Since then:
+- **Lua:** the basic framework is built; the current state and the next steps are in
+  [`LUA.md`](LUA.md).
+- **Server:** the in-depth plan with accounts, friends, forum, instances, chat and avatars is
+  [`PLAN-server.md`](PLAN-server.md), which replaces Part 2 below.
 Targets: N900 (Maemo 5, 600 MHz Cortex-A8, 256 MB), Android 1.6+ (ARMv6 without FPU up to
 ARMv7), PC.
 

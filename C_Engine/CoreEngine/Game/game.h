@@ -11,6 +11,9 @@
 #include "physics.h"
 #include "../Render/batch.h"
 #include "character.h"
+#ifdef OB_SCRIPTS
+#include "../Script/script.h"
+#endif
 
 static std::vector<Part*> gameMovingParts;
 static LightingNode gameLighting;      // copied from the place's Lighting (defaults if none)
@@ -97,6 +100,10 @@ static void gameReloadGL() {
     if (gameWorld) batchBuild(gameWorld);   // the old buffer ids are simply forgotten
 }
 
+#ifdef OB_SCRIPTS
+static void gameStartScripts(Node *dataModel, Node *characterModel);
+#endif
+
 static void gameInit(Node *dataModel, Node *characterModel) {
     gameInitContent();
     gameLighting = LightingNode();
@@ -121,6 +128,9 @@ static void gameInit(Node *dataModel, Node *characterModel) {
 
     characterSetModel(characterModel);
     characterSpawn(gameWorld);
+#ifdef OB_SCRIPTS
+    if (dataModel) gameStartScripts(dataModel, characterModel);
+#endif
     if (const char *yaw = getenv("OB_CAMYAW")) player.camYaw = atof(yaw);       // debug: starting camera angle
     if (const char *pitch = getenv("OB_CAMPITCH")) player.camPitch = atof(pitch);
 }
@@ -130,8 +140,7 @@ static void deleteTree(Node *n) {
     delete n;
 }
 
-// Free everything gameInit() built, and the place itself.
-static void gameUnload(Node *dataModel) {
+static void gameFreeBuffers() {
 #ifdef OB_GLES     // GPU buffers only exist on OpenGL ES builds
     for (size_t i = 0; i < batchWorld.chunks.size(); i++) {
         for (int m = 0; m < MAT_COUNT; m++)
@@ -140,6 +149,131 @@ static void gameUnload(Node *dataModel) {
     for (int m = 0; m < MAT_COUNT; m++)
         if (batchWorld.transLists.vbo[m]) glDeleteBuffers(1, &batchWorld.transLists.vbo[m]);
 #endif
+}
+
+#ifdef OB_SCRIPTS
+static Node *gameCharacterModel = nullptr;     // the character as an instance in Workspace (for scripts)
+static HumanoidNode *gameHumanoid = nullptr;
+static std::vector<Part*> gameTouchingBefore;
+static float gameRespawnTimer = 0;
+static float gameRebuildTimer = 0;
+
+// Scripts changed the static world: bake it again (render and collision).
+static void gameRebuildStatic() {
+    gameFreeBuffers();
+    collideQuiet = batchQuiet = true;
+    collideBuild(gameWorld);
+    physicsSyncParts();
+    batchBuild(gameWorld);
+    collideQuiet = batchQuiet = false;
+}
+
+static void gameTeleportCharacter(double x, double y, double z) {
+    player.pos = v3((float)x, (float)y - CHAR_TORSO_HEIGHT, (float)z);
+    player.vel = v3(0, 0, 0);
+}
+
+static void markSimulated(Node *n) {
+    if (Part *p = dynamic_cast<Part*>(n)) p->simulated = true;     // never baked into the static world
+    for (size_t i = 0; i < n->children.size(); i++) markSimulated(n->children[i]);
+}
+
+// Players service, the local player and its character model, then the scripts.
+static void gameStartScripts(Node *dataModel, Node *characterModel) {
+    Node *players = findChildOfType(dataModel, "Players");
+    if (!players) {
+        players = new Node;
+        snprintf(players->name, sizeof(players->name), "Players");
+        snprintf(players->type, sizeof(players->type), "Players");
+        players->parent = nullptr;
+        players->SetParent(dataModel);
+    }
+    PlayerNode *pl = new PlayerNode;
+    snprintf(pl->name, sizeof(pl->name), "%s", "Player");
+    snprintf(pl->type, sizeof(pl->type), "Player");
+    pl->parent = nullptr;
+    const char *holders[2] = {"Backpack", "PlayerGui"};
+    for (int i = 0; i < 2; i++) {
+        Node *h = new Node;
+        snprintf(h->name, sizeof(h->name), "%s", holders[i]);
+        snprintf(h->type, sizeof(h->type), "%s", holders[i]);
+        h->parent = nullptr;
+        h->SetParent(pl);
+    }
+
+    Node *model = characterModel ? cloneTree(characterModel) : new Node;
+    // The character file is a whole model file: use its Model if it has one
+    if (characterModel && model->children.size() == 1 && !dynamic_cast<Part*>(model->children[0])) {
+        Node *inner = model->children[0];
+        inner->Reparent(nullptr);
+        delete model;
+        model = inner;
+    }
+    snprintf(model->name, sizeof(model->name), "Player");
+    snprintf(model->type, sizeof(model->type), "Model");
+    markSimulated(model);
+    gameHumanoid = dynamic_cast<HumanoidNode*>(findChildOfType(model, "Humanoid"));
+    if (!gameHumanoid) {
+        gameHumanoid = new HumanoidNode;
+        snprintf(gameHumanoid->name, sizeof(gameHumanoid->name), "Humanoid");
+        snprintf(gameHumanoid->type, sizeof(gameHumanoid->type), "Humanoid");
+        gameHumanoid->parent = nullptr;
+        gameHumanoid->SetParent(model);
+    }
+    model->parent = nullptr;
+    model->SetParent(gameWorld);
+    pl->character = model;
+    gameCharacterModel = model;
+    gameTouchingBefore.clear();
+    scriptCharacter = model;
+    scriptTeleportCharacter = gameTeleportCharacter;
+
+    scriptInit(dataModel, gameWorld);
+    scriptRunAll();
+    pl->SetParent(players);                     // after the scripts started, as in 2007 solo play
+    fireEvent(players, EV_CHILD_ADDED, pl);
+    fireEvent(players, EV_PLAYER_ADDED, pl);
+    scriptWorldDirty = false;                   // the first bake happens below anyway
+}
+
+// Touched events, death and respawn, script time, and world rebuilds.
+static void gameScriptUpdate(float dt) {
+    if (!scripts.L) return;
+    Part *hit = gameCharacterModel ? dynamic_cast<Part*>(findChildNamed(gameCharacterModel, "Left Leg")) : nullptr;
+    if (!hit && gameCharacterModel) hit = dynamic_cast<Part*>(findChildNamed(gameCharacterModel, "Torso"));
+    for (size_t i = 0; i < characterTouching.size(); i++) {
+        Part *p = characterTouching[i];
+        if (std::find(gameTouchingBefore.begin(), gameTouchingBefore.end(), p) == gameTouchingBefore.end())
+            fireEvent(p, EV_TOUCHED, hit);
+    }
+    gameTouchingBefore = characterTouching;
+
+    scriptStep(dt);
+
+    if (gameHumanoid && gameHumanoid->health <= 0) {
+        if ((gameRespawnTimer += dt) >= 5.0f) {         // 2007: respawn about five seconds after dying
+            gameRespawnTimer = 0;
+            gameHumanoid->health = gameHumanoid->maxHealth;
+            characterSpawn(gameWorld);
+        }
+    }
+
+    if (scriptWorldDirty && (gameRebuildTimer += dt) >= 0.25f) {
+        gameRebuildTimer = 0;
+        scriptWorldDirty = false;
+        gameRebuildStatic();
+    }
+}
+#endif
+
+// Free everything gameInit() built, and the place itself.
+static void gameUnload(Node *dataModel) {
+#ifdef OB_SCRIPTS
+    scriptShutdown();
+    gameCharacterModel = nullptr;
+    gameHumanoid = nullptr;
+#endif
+    gameFreeBuffers();
     float drawDistance = batchWorld.drawDistance;
     batchWorld = BatchWorld();
     batchWorld.drawDistance = drawDistance;
@@ -156,7 +290,15 @@ static void gameUpdate(Node *dataModel, float moveX, float moveZ, bool jumpHeld,
     physicsFocus = player.pos;
     physicsUpdate(dt);
     (void)dataModel;
+    bool dead = false;
+#ifdef OB_SCRIPTS
+    dead = gameHumanoid && gameHumanoid->health <= 0;
+#endif
+    if (dead) { moveX = moveZ = 0; jumpHeld = false; }
     characterUpdate(gameWorld, moveX, moveZ, jumpHeld, dt);
+#ifdef OB_SCRIPTS
+    gameScriptUpdate(dt);
+#endif
     characterCamera(camYawDelta, camPitchDelta, zoomDelta);
 }
 

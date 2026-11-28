@@ -742,6 +742,21 @@ static void appHud() {
         snprintf(t, sizeof(t), "%.0f fps", app.fps);
         uiText(w - 10 * s, 12 * s, 20 * s, t, UI_TEXT, UI_RIGHT);
     }
+    // Messages and hints that scripts put in Workspace (2007 style)
+    if (gameWorld) {
+        for (size_t i = 0; i < gameWorld->children.size(); i++) {
+            TextNode *t = dynamic_cast<TextNode*>(gameWorld->children[i]);
+            if (!t || t->text.empty()) continue;
+            if (!strcmp(t->type, "Hint")) {
+                uiRect(0, 0, w, 30 * s, uiRGBA(0, 0, 0, 150));
+                uiTextFit(w * 0.5f, 4 * s, 20 * s, t->text.c_str(), w - 20 * s, UI_TEXT, UI_CENTER);
+            } else {
+                float h = (float)ui.height;
+                uiRect(0, h * 0.35f, w, h * 0.2f, uiRGBA(0, 0, 0, 150));
+                uiTextFit(w * 0.5f, h * 0.45f - 14 * s, 28 * s, t->text.c_str(), w - 40 * s, UI_TEXT, UI_CENTER);
+            }
+        }
+    }
     if (!app.settings.touchControls) return;
 
     // Fingers were given their roles in appTouch(); here the stick is read and drawn.

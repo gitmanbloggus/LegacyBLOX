@@ -64,6 +64,8 @@ typedef CFrame CoordinateFrame;
 void render_cf(CFrame cf, vec3 size, int color, float transparency, int shape);
 
 #include <vector>
+#include <string>
+#include <map>
 
 // Base Node
 class Node {
@@ -85,7 +87,31 @@ public:
         parent = newParent;
         newParent->children.push_back(this);
     }
+
+    // Move to another parent (nullptr: out of the tree), leaving the old
+    // parent's child list. Used by scripts (Instance.Parent).
+    void Reparent(Node *newParent)
+    {
+        if (parent) {
+            for (size_t i = 0; i < parent->children.size(); i++)
+                if (parent->children[i] == this) { parent->children.erase(parent->children.begin() + i); break; }
+        }
+        parent = nullptr;
+        if (newParent) SetParent(newParent);
+    }
+
+    // A copy of this object alone (no children, no parent); Clone() adds the children.
+    virtual Node *cloneSelf() const { return new Node(*this); }
 };
+
+// Copy an object and everything under it (Instance:Clone()).
+static Node *cloneTree(const Node *n) {
+    Node *c = n->cloneSelf();
+    c->parent = nullptr;
+    c->children.clear();
+    for (size_t i = 0; i < n->children.size(); i++) cloneTree(n->children[i])->SetParent(c);
+    return c;
+}
 
 // Surface types (RBX::SurfaceType) and face order (RBX::NormalId)
 enum SurfaceKind { SURF_SMOOTH = 0, SURF_GLUE, SURF_WELD, SURF_STUDS, SURF_INLET, SURF_SPAWN_OLD,
@@ -98,6 +124,7 @@ enum PartShape { SHAPE_BALL = 0, SHAPE_BLOCK = 1, SHAPE_CYLINDER = 2, SHAPE_WEDG
 // Part
 class Part : public Node {
 public:
+    Node *cloneSelf() const override { return new Part(*this); }
     int color = 194;
     float transparency = 0;
     int shape = SHAPE_BLOCK;
@@ -115,6 +142,7 @@ public:
 // Decal: an image on one face of the parent part
 class Decal : public Node {
 public:
+    Node *cloneSelf() const override { return new Decal(*this); }
     int face = FACE_FRONT;
     float transparency = 0;
     char texture[256] = "";
@@ -124,6 +152,7 @@ public:
 // places use the "V9" top/bottom ambient and spot light colours.
 class LightingNode : public Node {
 public:
+    Node *cloneSelf() const override { return new LightingNode(*this); }
     float ambient[3] = {0.5f, 0.5f, 0.5f};
     float topAmbient[3] = {0.82f, 0.80f, 0.78f};
     float bottomAmbient[3] = {0.48f, 0.46f, 0.44f};
@@ -140,6 +169,7 @@ enum MeshKind { MESH_HEAD = 0, MESH_TORSO, MESH_WEDGE, MESH_SPHERE, MESH_CYLINDE
                 MESH_CYLINDER_Y = 100 };    // CylinderMesh
 class Mesh : public Node {
 public:
+    Node *cloneSelf() const override { return new Mesh(*this); }
     int meshType = MESH_BRICK;
     vec3 meshScale = {1, 1, 1};
     vec3 offset = {0, 0, 0};
@@ -148,6 +178,7 @@ public:
 // SpawnLocation
 class SpawnLocation : public Part {
 public:
+    Node *cloneSelf() const override { return new SpawnLocation(*this); }
     int teamColor = 194;            // BrickColor "Medium stone grey"
     bool neutral = true;
     int forcefieldDuration = 10;    // seconds
@@ -168,6 +199,49 @@ void renderWorld(Node *world) {
         renderWorld(node);
     }
 }
+
+
+// Script / LocalScript: Lua source run by the script runtime (CoreEngine/Script)
+class ScriptNode : public Node {
+public:
+    Node *cloneSelf() const override { return new ScriptNode(*this); }
+    std::string source;
+    bool disabled = false;
+    bool isLocal = false;       // LocalScript
+};
+
+// Message (centre of the screen) and Hint (top of the screen)
+class TextNode : public Node {
+public:
+    Node *cloneSelf() const override { return new TextNode(*this); }
+    std::string text;
+};
+
+// IntValue, NumberValue, StringValue, BoolValue, ObjectValue, ...
+enum ValueKind { VALUE_NUMBER, VALUE_STRING, VALUE_BOOL, VALUE_OBJECT };
+class ValueNode : public Node {
+public:
+    Node *cloneSelf() const override { return new ValueNode(*this); }
+    int kind = VALUE_NUMBER;
+    bool integer = false;       // IntValue rounds
+    double number = 0;
+    std::string str;
+    Node *object = nullptr;
+};
+
+class HumanoidNode : public Node {
+public:
+    Node *cloneSelf() const override { return new HumanoidNode(*this); }
+    float health = 100, maxHealth = 100, walkSpeed = 16;
+};
+
+class PlayerNode : public Node {
+public:
+    Node *cloneSelf() const override { return new PlayerNode(*this); }
+    Node *character = nullptr;
+    int userId = 1;
+    std::map<std::string, std::string> data;   // Player:SaveNumber/SaveString (kept per session for now)
+};
 
 #endif // _NODES_H_
 

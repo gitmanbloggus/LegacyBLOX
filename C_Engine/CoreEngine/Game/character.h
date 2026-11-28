@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
+#include <algorithm>
 
 // Roblox 2007 defaults
 #define CHAR_WALK_SPEED      16.0f    // Humanoid.WalkSpeed, studs/s
@@ -66,6 +67,7 @@ struct Character {
 };
 
 static Character player;
+static std::vector<Part*> characterTouching;    // parts touched during the last update (for Touched events)
 
 static void findSpawns(Node *n, std::vector<SpawnLocation*> &out) {
     if (SpawnLocation *s = dynamic_cast<SpawnLocation*>(n)) out.push_back(s);
@@ -169,6 +171,8 @@ static bool characterResolve() {
                 V3 n; float depth;
                 if (!collideSphere(shape, c, CHAR_SPHERE_RADIUS, &n, &depth)) return;
                 any = true;
+                if (shape.part && std::find(characterTouching.begin(), characterTouching.end(), shape.part) == characterTouching.end())
+                    characterTouching.push_back(shape.part);
                 float into = v3dot(player.vel, n);
                 if (shape.body >= 0 && into < 0) {
                     // Push loose parts we walk or fall into.
@@ -225,6 +229,7 @@ static void characterUpdate(Node *dataModel, float moveX, float moveZ, bool jump
     float h = dt / steps;
     bool wasGrounded = player.grounded;
     player.grounded = false;
+    characterTouching.clear();
     for (int i = 0; i < steps; i++) {
         V3 start = player.pos;
         V3 moveH = v3(player.vel.x * h, 0, player.vel.z * h);

@@ -5,9 +5,14 @@ CXXFLAGS := -DOB_HOST_DESKTOP_GL -std=gnu++11 -O2 -g -Wall -Wno-unused-variable 
             -I.. -I../ThirdParty/khronos/include
 LIBS     := -lX11 -ldl -lm
 
-$(TARGET): ../main_n900.cpp $(wildcard ../CoreEngine/*/*.h ../Platform/N900/*.h ../*.h)
+$(TARGET): ../main_n900.cpp build_n900_host/lua.o $(wildcard ../CoreEngine/*/*.h ../Platform/N900/*.h ../*.h)
 	@mkdir -p build_n900_host
-	$(CXX) $(CXXFLAGS) ../main_n900.cpp $(LIBS) -o $(TARGET)
+	$(CXX) $(CXXFLAGS) ../main_n900.cpp build_n900_host/lua.o $(LIBS) -o $(TARGET)
+
+# Lua 5.1.5 (C)
+build_n900_host/lua.o: $(wildcard ../ThirdParty/lua-5.1.5/*.c ../ThirdParty/lua-5.1.5/*.h)
+	@mkdir -p build_n900_host
+	$(CC) -O2 -g -c ../ThirdParty/lua-5.1.5/onelua.c -o $@
 
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) build_n900_host/lua.o

@@ -65,6 +65,7 @@ struct CollideWorld {
 };
 
 static CollideWorld collideWorld;
+static bool collideQuiet = false;   // no log line (rebuilds while scripts run)
 
 static inline long long collideCellKey(int cx, int cz) {
     return ((long long)cx << 32) ^ (unsigned int)cz;
@@ -199,7 +200,7 @@ static void collideBuild(Node *dataModel) {
     collideWorld = CollideWorld();
     if (dataModel) collideAddTree(dataModel);
     collideWorld.stamp.assign(collideWorld.shapes.size(), 0);
-    print_message("Collision: %d static shapes, %d grid cells, %d large.\n",
+    if (!collideQuiet) print_message("Collision: %d static shapes, %d grid cells, %d large.\n",
         (int)collideWorld.shapes.size(), (int)collideWorld.cells.size(), (int)collideWorld.big.size());
 }
 

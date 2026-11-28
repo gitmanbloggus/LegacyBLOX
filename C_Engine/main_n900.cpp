@@ -14,6 +14,7 @@
 #include <string.h>
 
 #define OB_GLES 1
+#define OB_SCRIPTS 1
 #include "Platform/N900/n900_platform.h"
 
 // Globals the shared engine code expects
