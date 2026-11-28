@@ -27,6 +27,7 @@
 #include <algorithm>
 
 #include "../UI/ui.h"
+#include "library.h"
 
 // Game keys (held state) and menu keys, as sent by the platform
 enum AppKey {
@@ -52,7 +53,11 @@ struct AppSettings {
 struct PlaceEntry {
     std::string path, name;
     long size;
+    UiImage thumb;          // snapshot, loaded when first shown
+    bool thumbTried = false;
 };
+
+enum BrowseTab { TAB_POPULAR, TAB_RECENT, TAB_ONLINE };
 
 struct App {
     AppScreen screen = SCREEN_PICKER;
@@ -65,6 +70,12 @@ struct App {
     std::string search;             // home screen search text
     bool searchActive = false;      // typing goes into the search box
     std::string playerName;
+    int selected = -1;              // place shown in the detail panel
+    int tab = TAB_POPULAR;
+    UiImage background, defaultThumb, logo;
+    int playingPlace = -1;
+    bool thumbPending = false;      // take a snapshot once the place has been on screen a moment
+    float thumbTimer = 0;
     bool quit = false;
 
     Node *dataModel = nullptr;
@@ -171,6 +182,24 @@ static void appScanPlaces() {
     });
 }
 
+// Images from the ROBLOX 1.0 Android app (tools/extract_apk_ui.sh), if present.
+static void appLoadUiImages() {
+    if (!contentDir[0]) return;
+    std::string ui = std::string(contentDir) + "/ui/";
+    app.background = uiImageLoad((ui + "home_bkg.png").c_str(), 1024, GL_RGB);
+    app.defaultThumb = uiImageLoad((ui + "placeholder.png").c_str(), 128, GL_RGBA);
+    app.logo = uiImageLoad((ui + "roblox_logo.png").c_str(), 512, GL_RGBA);
+}
+
+// After a lost GL context (Android): every texture id is gone.
+static void appReloadGL() {
+    appLoadUiImages();
+    for (size_t i = 0; i < app.places.size(); i++) {
+        app.places[i].thumb = UiImage();
+        app.places[i].thumbTried = false;
+    }
+}
+
 static void appInit(const std::vector<std::string> &placeDirs, Node *characterModel) {
     memset(app.keys, 0, sizeof(app.keys));
     memset(app.fingers, 0, sizeof(app.fingers));
@@ -187,6 +216,8 @@ static void appInit(const std::vector<std::string> &placeDirs, Node *characterMo
         snprintf(path, sizeof(path), "%s/fonts/arial.fnt", contentDir);
         if (!fontLoad(ui.font, path)) print_message("UI: can't load the font %s\n", path);
     }
+    appLoadUiImages();
+    libraryLoad();
 }
 
 // ---- input from the platform -----------------------------------------------------
@@ -338,6 +369,8 @@ static void appBackground() {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
 
+static void appImageCover(const UiImage &img, float x, float y, float w, float h, UiColor tint);
+
 // Switch to playing. Keys held in a menu are forgotten, so a key whose release
 // went to another screen can't keep the character walking or the camera turning.
 static void appEnterGame() {
@@ -385,51 +418,187 @@ static bool appMatchesSearch(const std::string &name) {
     return a.find(b) != std::string::npos;
 }
 
-// Home screen (from the "Roblox home screen" sketch): a top bar with
-// Settings | Search | the player, and a "Popular" grid of places on the right.
+// Draw an image over a rectangle, cropped to fill it without stretching.
+static void appImageCover(const UiImage &img, float x, float y, float w, float h, UiColor tint) {
+    if (!img.tex || img.w <= 0 || img.h <= 0) return;
+    float ia = (float)img.w / img.h, ra = w / h;
+    float u0 = 0, u1 = 1, v0 = 0, v1 = 1;
+    if (ra > ia) { float k = ia / ra; v0 = (1 - k) * 0.5f; v1 = 1 - v0; }
+    else         { float k = ra / ia; u0 = (1 - k) * 0.5f; u1 = 1 - u0; }
+    uiQuad(img.tex, x, y, x + w, y + h, u0, v0, u1, v1, tint);
+}
+
+static void appEnsureThumb(PlaceEntry &p) {
+    if (!p.thumbTried) {
+        p.thumb = thumbLoad(p.name);
+        p.thumbTried = true;
+    }
+}
+
+// A thumbnail: the place's snapshot, else the app's default picture, else a colour.
+static void appPlaceThumb(PlaceEntry &p, float x, float y, float w, float h) {
+    appEnsureThumb(p);
+    if (p.thumb.tex) appImageCover(p.thumb, x, y, w, h, uiRGBA(255, 255, 255));
+    else if (app.defaultThumb.tex) {
+        // Not visited yet: the "R" icon on a dark tile
+        uiRect(x, y, w, h, uiRGBA(45, 50, 60));
+        float sz = fminf(w, h) * 0.7f;
+        appImageCover(app.defaultThumb, x + (w - sz) * 0.5f, y + (h - sz) * 0.5f, sz, sz, uiRGBA(255, 255, 255));
+    } else appThumb(x, y, w, h, p.name);
+    uiFrame(x, y, w, h, 2 * uiScale(), uiRGBA(0, 0, 0, 140));
+}
+
+// The places shown on the current tab, in order.
+static std::vector<int> appBrowseList() {
+    std::vector<int> v;
+    if (app.tab == TAB_ONLINE) return v;
+    for (size_t i = 0; i < app.places.size(); i++)
+        if (appMatchesSearch(app.places[i].name)) v.push_back((int)i);
+    if (app.tab == TAB_POPULAR) {
+        std::stable_sort(v.begin(), v.end(), [](int a, int b) {
+            return placeStats[app.places[a].name].plays > placeStats[app.places[b].name].plays;
+        });
+    } else {
+        std::stable_sort(v.begin(), v.end(), [](int a, int b) {
+            return placeStats[app.places[a].name].lastPlayed > placeStats[app.places[b].name].lastPlayed;
+        });
+    }
+    return v;
+}
+
+static std::string appWhen(long t) {
+    if (!t) return "never";
+    long d = (long)time(nullptr) - t;
+    char buf[64];
+    if (d < 120) return "just now";
+    if (d < 7200) snprintf(buf, sizeof(buf), "%ld minutes ago", d / 60);
+    else if (d < 172800) snprintf(buf, sizeof(buf), "%ld hours ago", d / 3600);
+    else snprintf(buf, sizeof(buf), "%ld days ago", d / 86400);
+    return buf;
+}
+
+// Home screen and places browser (from the "Roblox home screen" sketch): a top
+// bar with Settings | Search | the player, the selected place on the left, and
+// Popular / Recent / Online tabs over a grid of places on the right.
 static void appPicker() {
     float s = uiScale(), w = (float)ui.width, h = (float)ui.height;
     float barH = 58 * s;
 
-    // ---- place grid (drawn first so the top bar covers scrolled cards) ----
-    std::vector<int> shown;
-    for (size_t i = 0; i < app.places.size(); i++)
-        if (appMatchesSearch(app.places[i].name)) shown.push_back((int)i);
+    // Background: the 2014 app's city, darkened so text stays readable
+    if (app.background.tex) {
+        appImageCover(app.background, 0, 0, w, h, uiRGBA(255, 255, 255));
+        uiRect(0, 0, w, h, uiRGBA(10, 20, 40, 120));
+    }
 
-    float gridX = w * 0.56f, gridW = w - gridX - 16 * s;
-    float gap = 18 * s, cardW = (gridW - gap) * 0.5f, thumbH = cardW * 0.55f, cardH = thumbH + 40 * s;
-    float top = barH + 54 * s, viewH = h - top;
+    std::vector<int> shown = appBrowseList();
+    if (app.selected >= (int)app.places.size()) app.selected = -1;
+    if (app.selected < 0 && !shown.empty()) app.selected = shown[0];
+
+    // ---- grid (right) ----
+    float gridX = w * 0.52f, gridW = w - gridX - 14 * s;
+    float tabsY = barH + 10 * s, tabsH = 40 * s;
+    float gap = 14 * s, cardW = (gridW - gap) * 0.5f, thumbH = cardW * 9 / 16, cardH = thumbH + 34 * s;
+    float top = tabsY + tabsH + 12 * s, viewH = h - top;
     int rows = ((int)shown.size() + 1) / 2;
     float contentH = rows * (cardH + gap);
     if (ui.pointerDown && ui.dragged && ui.pressX >= gridX && ui.pressY >= top) app.listScroll -= (ui.py - app.lastPY);
     app.lastPY = ui.py;
-    if (ui.focus >= 1 && ui.focus - 3 < (int)shown.size() && ui.focus >= 3) {        // keep the focused card visible
-        float fy = ((ui.focus - 3) / 2) * (cardH + gap);
+    const int firstCard = 7;        // Settings, Search, player, Play, 3 tabs
+    if (ui.focus >= firstCard) {    // keep the focused card visible
+        float fy = ((ui.focus - firstCard) / 2) * (cardH + gap);
         if (fy < app.listScroll) app.listScroll = fy;
         if (fy + cardH > app.listScroll + viewH) app.listScroll = fy + cardH - viewH;
     }
     app.listScroll = fmaxf(0, fminf(app.listScroll, fmaxf(0, contentH - viewH)));
 
-    // ---- cards (focus order: the three top bar buttons come first) ----
-    ui.widgetIndex = 3;
+    ui.widgetIndex = firstCard;
     for (size_t k = 0; k < shown.size(); k++) {
-        const PlaceEntry &p = app.places[shown[k]];
+        PlaceEntry &p = app.places[shown[k]];
         float x = gridX + (k % 2) * (cardW + gap);
         float y = top + (k / 2) * (cardH + gap) - app.listScroll;
-        if (y + cardH < barH || y > h) { ui.widgetIndex++; continue; }     // off screen, but keeps focus order
-        if (uiButton(x - 4 * s, y - 4 * s, cardW + 8 * s, cardH + 4 * s, "")) appStartLoading(shown[k]);
-        appThumb(x, y, cardW, thumbH, p.name);
-        uiTextFit(x + cardW * 0.5f, y + thumbH + 8 * s, 20 * s, p.name.c_str(), cardW, UI_TEXT, UI_CENTER);
+        if (y + cardH < top - cardH || y > h) { ui.widgetIndex++; continue; }
+        bool sel = shown[k] == app.selected;
+        if (uiButton(x - 4 * s, y - 4 * s, cardW + 8 * s, cardH + 4 * s, "", sel)) {
+            // Tap: select, tap again (or Enter) to play
+            if (sel || ui.keyPressed[UIKEY_ENTER]) appStartLoading(shown[k]);
+            else app.selected = shown[k];
+        }
+        appPlaceThumb(p, x, y, cardW, thumbH);
+        uiTextFit(x + cardW * 0.5f, y + thumbH + 6 * s, 18 * s, p.name.c_str(), cardW, UI_TEXT, UI_CENTER);
     }
     int widgetsEnd = ui.widgetIndex;
+    if (app.tab == TAB_ONLINE) {
+        uiText(gridX, top + 6 * s, 20 * s, "Online places need an OpenBLOX server.", UI_TEXT);
+        uiText(gridX, top + 34 * s, 17 * s, "Server support is planned (docs/PLAN-lua-and-server.md).", UI_TEXT_DIM);
+    } else if (shown.empty()) {
+        const char *msg = app.places.empty() ? "No places yet: copy .rbxl files to" : "Nothing matches the search";
+        uiText(gridX, top + 6 * s, 18 * s, msg, UI_TEXT_DIM);
+        if (app.places.empty())
+            for (size_t i = 0; i < app.placeDirs.size() && i < 4; i++)
+                uiTextFit(gridX, top + (32 + 24 * i) * s, 16 * s, app.placeDirs[i].c_str(), gridW, UI_TEXT_DIM);
+    }
 
-    // Cover cards scrolled under the heading and the bar
-    uiRect(gridX - 10 * s, barH, w - gridX + 10 * s, top - barH - 4 * s, uiRGBA(31, 41, 61, 255));
-    uiRect(0, 0, w, barH, uiRGBA(24, 32, 50, 255));
-    uiRect(0, barH - 3 * s, w, 3 * s, UI_TEXT);              // the underline in the sketch
-    uiText(gridX, barH + 10 * s, 34 * s, app.search.empty() ? "Popular" : "Results", UI_TEXT);
+    // Cover cards scrolled up under the tabs
+    if (app.background.tex) {
+        // repaint the strip with the background so the cut looks clean
+        float ia = (float)app.background.w / app.background.h, ra = w / h;
+        float u0 = 0, u1 = 1, v0 = 0, v1 = 1;
+        if (ra > ia) { float k = ia / ra; v0 = (1 - k) * 0.5f; v1 = 1 - v0; }
+        else         { float k = ra / ia; u0 = (1 - k) * 0.5f; u1 = 1 - u0; }
+        float fy0 = barH / h, fy1 = (top - 4 * s) / h, fx0 = (gridX - 10 * s) / w;
+        uiQuad(app.background.tex, gridX - 10 * s, barH, w, top - 4 * s,
+               u0 + (u1 - u0) * fx0, v0 + (v1 - v0) * fy0, u1, v0 + (v1 - v0) * fy1, uiRGBA(255, 255, 255));
+        uiRect(gridX - 10 * s, barH, w - gridX + 10 * s, top - 4 * s - barH, uiRGBA(10, 20, 40, 120));
+    } else {
+        uiRect(gridX - 10 * s, barH, w - gridX + 10 * s, top - barH - 4 * s, uiRGBA(31, 41, 61, 255));
+    }
+
+    // ---- tabs ----
+    ui.widgetIndex = 4;
+    const char *tabs[3] = {"Popular", "Recent", "Online"};
+    float tw = (gridW - 2 * 8 * s) / 3;
+    for (int t = 0; t < 3; t++)
+        if (uiButton(gridX + t * (tw + 8 * s), tabsY, tw, tabsH, tabs[t], app.tab == t)) {
+            app.tab = t;
+            app.listScroll = 0;
+        }
+
+    // ---- selected place (left) ----
+    float px = 14 * s, pw = gridX - 28 * s, py = barH + 10 * s;
+    uiRect(px - 6 * s, py - 6 * s, pw + 12 * s, h - py - 8 * s, uiRGBA(0, 0, 0, 110));
+    ui.widgetIndex = 3;
+    if (app.selected >= 0) {
+        PlaceEntry &p = app.places[app.selected];
+        float th = pw * 9 / 16;
+        if (th > h * 0.45f) th = h * 0.45f;
+        appPlaceThumb(p, px, py, pw, th);
+        float ty = py + th + 8 * s;
+        uiTextFit(px, ty, 26 * s, p.name.c_str(), pw, UI_TEXT);
+        ty += 34 * s;
+        const PlaceStats &st = placeStats[p.name];
+        char info[160];
+        snprintf(info, sizeof(info), "%.1f MB   played %d time%s, last %s", p.size / 1048576.0, st.plays,
+                 st.plays == 1 ? "" : "s", appWhen(st.lastPlayed).c_str());
+        uiTextFit(px, ty, 16 * s, info, pw, UI_TEXT_DIM);
+        float bh = 54 * s, by = h - bh - 16 * s;
+        if (by < ty + 30 * s) by = ty + 30 * s;
+        // Play: the 2009 site's green
+        bool hot = ui.pointerDown && uiInside(px, by, pw, bh, ui.pressX, ui.pressY);
+        if (uiButton(px, by, pw, bh, "")) appStartLoading(app.selected);
+        uiRect(px, by, pw, bh, hot ? uiRGBA(60, 190, 60) : uiRGBA(40, 160, 40));
+        if (ui.focus == 3) uiFrame(px, by, pw, bh, 2 * s, UI_FOCUS);
+        uiText(px + pw * 0.5f, by + (bh - 30 * s) * 0.5f, 30 * s, "Play", UI_TEXT, UI_CENTER);
+    } else {
+        ui.widgetIndex++;
+        if (app.logo.tex) {
+            float lw = pw * 0.8f, lh = lw * app.logo.h / app.logo.w;
+            uiQuad(app.logo.tex, px + (pw - lw) * 0.5f, py + 20 * s, px + (pw + lw) * 0.5f, py + 20 * s + lh, 0, 0, 1, 1, uiRGBA(255, 255, 255));
+        }
+    }
 
     // ---- top bar: Settings | Search | player ----
+    uiRect(0, 0, w, barH, uiRGBA(16, 24, 40, 230));
+    uiRect(0, barH - 3 * s, w, 3 * s, UI_TEXT);              // the underline in the sketch
     ui.widgetIndex = 0;
     float bx = 12 * s, by = 8 * s, bh = barH - 16 * s;
     bool openSettings = uiButton(bx, by, 150 * s, bh, "Settings");
@@ -443,20 +612,16 @@ static void appPicker() {
     uiTextFit(ux + 12 * s, by + bh * 0.5f - 12 * s, 24 * s, app.playerName.c_str(), w - ux - 60 * s - 2 * ar, UI_TEXT);
     ui.widgetIndex = widgetsEnd;
 
-    if (shown.empty()) {
-        const char *msg = app.places.empty() ? "No places yet: copy .rbxl files to" : "Nothing matches the search";
-        uiText(gridX, top + 10 * s, 18 * s, msg, UI_TEXT_DIM);
-        if (app.places.empty())
-            for (size_t i = 0; i < app.placeDirs.size() && i < 4; i++)
-                uiTextFit(gridX, top + (36 + 24 * i) * s, 16 * s, app.placeDirs[i].c_str(), gridW, UI_TEXT_DIM);
-    }
-    if (!app.message.empty()) uiText(w * 0.28f, h - 40 * s, 18 * s, app.message.c_str(), uiRGBA(255, 120, 100), UI_CENTER);
-
+    if (!app.message.empty()) uiText(w * 0.26f, h - 100 * s, 18 * s, app.message.c_str(), uiRGBA(255, 120, 100), UI_CENTER);
     if (openSettings) { app.settingsReturn = SCREEN_PICKER; app.screen = SCREEN_SETTINGS; ui.focus = -1; }
 }
 
 static void appLoading() {
     float s = uiScale();
+    if (app.background.tex) {
+        appImageCover(app.background, 0, 0, (float)ui.width, (float)ui.height, uiRGBA(255, 255, 255));
+        uiRect(0, 0, (float)ui.width, (float)ui.height, uiRGBA(10, 20, 40, 150));
+    }
     appTitle("OpenBLOX");
     char msg[300];
     snprintf(msg, sizeof(msg), "Loading %s...", app.placeName.c_str());
@@ -476,6 +641,10 @@ static void appDoLoading() {
         return;
     }
     app.dataModel = dm;
+    libraryPlayed(p.name);
+    app.playingPlace = app.loadingPlace;
+    app.thumbPending = true;
+    app.thumbTimer = 0;
     gameInit(dm, app.characterModel);
     appApplySettings();
     app.message.clear();
@@ -491,6 +660,10 @@ static void appLeavePlace() {
 
 static void appSettings() {
     float s = uiScale(), w = (float)ui.width;
+    if (app.settingsReturn == SCREEN_PICKER && app.background.tex) {
+        appImageCover(app.background, 0, 0, w, (float)ui.height, uiRGBA(255, 255, 255));
+        uiRect(0, 0, w, (float)ui.height, uiRGBA(10, 20, 40, 120));
+    }
     uiRect(w * 0.5f - 280 * s, 10 * s, 560 * s, ui.height - 20 * s, UI_PANEL);
     appTitle("Settings");
     float x = w * 0.5f - 250 * s, bw = 500 * s, bh = 44 * s, y = 70 * s, gap = 51 * s;
@@ -656,6 +829,15 @@ static void appFrame(float dt, int width, int height) {
 
         // Draw the world, then the UI queued above on top of it.
         appRenderWorld();
+        if (app.thumbPending && app.screen == SCREEN_GAME && (app.thumbTimer += dt) >= 2.0f) {
+            // The place's snapshot for the browser, before the UI is drawn over it
+            app.thumbPending = false;
+            if (app.playingPlace >= 0 && app.playingPlace < (int)app.places.size()) {
+                PlaceEntry &pe = app.places[app.playingPlace];
+                pe.thumb = thumbCapture(pe.name, width, height);
+                pe.thumbTried = true;
+            }
+        }
         uiEnd();
         return;
     }

@@ -26,6 +26,7 @@ clean:
 CLIENT_CONTENT ?= $(abspath ../../../roblox-2009-client/content)
 DIST := build_n900/dist/openblox
 CONTENT_FILES := textures/Surfaces.png textures/SpawnLocation.png textures/face.png fonts/character.rbxm fonts/arial.fnt \
+                 $(patsubst $(CLIENT_CONTENT)/%,%,$(wildcard $(CLIENT_CONTENT)/ui/*.png)) \
                  $(addprefix sky/null_plainsky512_,$(addsuffix .jpg,bk dn ft lf rt up))
 
 dist: $(TARGET)

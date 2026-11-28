@@ -103,6 +103,7 @@ JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeSurfaceCreated(JNIEnv *e
     if (started) {
         print_message("GL context recreated: uploading textures and the world again\n");
         gameReloadGL();
+        appReloadGL();
         if (contentDir[0]) {
             char path[1200];
             snprintf(path, sizeof(path), "%s/fonts/arial.fnt", contentDir);

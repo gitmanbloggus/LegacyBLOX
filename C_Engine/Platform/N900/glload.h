@@ -27,6 +27,7 @@
     X(glDepthRangef, void, (GLfloat, GLfloat)) \
     X(glGenBuffers, void, (GLsizei, GLuint *)) \
     X(glPixelStorei, void, (GLenum, GLint)) \
+    X(glReadPixels, void, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)) \
     X(glOrthof, void, (GLfloat, GLfloat, GLfloat, GLfloat, GLfloat, GLfloat)) \
     X(glScalef, void, (GLfloat, GLfloat, GLfloat)) \
     X(glActiveTexture, void, (GLenum)) \
@@ -172,6 +173,7 @@ static bool glLoad() {
 #define glDepthRangef p_glDepthRangef
 #define glGenBuffers p_glGenBuffers
 #define glPixelStorei p_glPixelStorei
+#define glReadPixels p_glReadPixels
 #define glOrthof p_glOrthof
 #define glScalef p_glScalef
 #define glBindTexture p_glBindTexture

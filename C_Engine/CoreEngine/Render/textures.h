@@ -123,6 +123,57 @@ static void imageShrink(unsigned char *px, int *w, int *h, int maxSize) {
     }
 }
 
+// Resample an RGBA image to w2 x h2 (bilinear).
+static std::vector<unsigned char> imageResample(const unsigned char *px, int w, int h, int w2, int h2) {
+    std::vector<unsigned char> out(w2 * h2 * 4);
+    for (int y = 0; y < h2; y++) {
+        float fy = (y + 0.5f) * h / h2 - 0.5f;
+        int y0 = fy < 0 ? 0 : (int)fy, y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+        float ty = fy - y0; if (ty < 0) ty = 0;
+        for (int x = 0; x < w2; x++) {
+            float fx = (x + 0.5f) * w / w2 - 0.5f;
+            int x0 = fx < 0 ? 0 : (int)fx, x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+            float tx = fx - x0; if (tx < 0) tx = 0;
+            for (int c = 0; c < 4; c++) {
+                float a = px[(y0 * w + x0) * 4 + c] * (1 - tx) + px[(y0 * w + x1) * 4 + c] * tx;
+                float b = px[(y1 * w + x0) * 4 + c] * (1 - tx) + px[(y1 * w + x1) * 4 + c] * tx;
+                out[(y * w2 + x) * 4 + c] = (unsigned char)(a * (1 - ty) + b * ty + 0.5f);
+            }
+        }
+    }
+    return out;
+}
+
+static int largestPOT(int v, int maxSize) {
+    int p = 1;
+    while (p * 2 <= v && p * 2 <= maxSize) p *= 2;
+    return p;
+}
+
+// An image for the UI: the texture plus the picture's original size (its
+// proportions), since textures are resampled to power-of-two sizes for
+// OpenGL ES 1.1.
+struct UiImage {
+    GLuint tex = 0;
+    int w = 0, h = 0;
+};
+
+static UiImage uiImageLoad(const char *path, int maxSize, GLenum format) {
+    UiImage img;
+    int w, h, n;
+    unsigned char *px = stbi_load(path, &w, &h, &n, 4);
+    if (!px) return img;
+    int w2 = largestPOT(w, maxSize), h2 = largestPOT(h, maxSize);
+    if (w2 * 2 <= w * 1.5f && w2 * 2 <= maxSize) w2 *= 2;     // round to the nearer power of two
+    if (h2 * 2 <= h * 1.5f && h2 * 2 <= maxSize) h2 *= 2;
+    std::vector<unsigned char> pot = (w2 == w && h2 == h) ? std::vector<unsigned char>(px, px + w * h * 4)
+                                                          : imageResample(px, w, h, w2, h2);
+    img.tex = textureUploadFmt(pot.data(), w2, h2, false, format, false);
+    img.w = w; img.h = h;
+    stbi_image_free(px);
+    return img;
+}
+
 // Load a whole image file (cached). Returns 0 if it can't be loaded.
 static GLuint textureLoad(const char *path, bool repeat) {
     std::string key = std::string(path) + (repeat ? "#r" : "#c");
