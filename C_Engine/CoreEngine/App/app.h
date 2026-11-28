@@ -42,6 +42,10 @@ struct AppSettings {
     bool sky = true;
     bool showFps = false;
     bool touchControls = true;
+    // Single-touch joystick: left/right turns and pushing past the top jumps, so
+    // one finger does everything (resistive screens). Off: the stick walks in
+    // every direction, for screens where another finger can turn and jump.
+    bool singleTouchStick = true;
 };
 
 struct PlaceEntry {
@@ -108,6 +112,7 @@ static void appLoadSettings() {
         else if (!strcmp(key, "sky")) app.settings.sky = v != 0;
         else if (!strcmp(key, "showFps")) app.settings.showFps = v != 0;
         else if (!strcmp(key, "touchControls")) app.settings.touchControls = v != 0;
+        else if (!strcmp(key, "singleTouchStick")) app.settings.singleTouchStick = v != 0;
     }
     fclose(f);
 }
@@ -115,9 +120,9 @@ static void appLoadSettings() {
 static void appSaveSettings() {
     FILE *f = fopen(appSettingsPath().c_str(), "w");
     if (!f) return;
-    fprintf(f, "drawDistance %g\ntextures %d\nsky %d\nshowFps %d\ntouchControls %d\n",
+    fprintf(f, "drawDistance %g\ntextures %d\nsky %d\nshowFps %d\ntouchControls %d\nsingleTouchStick %d\n",
             app.settings.drawDistance, app.settings.textures, app.settings.sky,
-            app.settings.showFps, app.settings.touchControls);
+            app.settings.showFps, app.settings.touchControls, app.settings.singleTouchStick);
     fclose(f);
 }
 
@@ -397,7 +402,7 @@ static void appSettings() {
     float s = uiScale(), w = (float)ui.width;
     uiRect(w * 0.5f - 280 * s, 10 * s, 560 * s, ui.height - 20 * s, UI_PANEL);
     appTitle("Settings");
-    float x = w * 0.5f - 250 * s, bw = 500 * s, bh = 48 * s, y = 80 * s, gap = 58 * s;
+    float x = w * 0.5f - 250 * s, bw = 500 * s, bh = 44 * s, y = 70 * s, gap = 51 * s;
     char label[96];
 
     snprintf(label, sizeof(label), "Draw distance: %d studs", (int)app.settings.drawDistance);
@@ -413,6 +418,10 @@ static void appSettings() {
     y += gap;
     if (uiButton(x, y, bw, bh, app.settings.touchControls ? "Touch controls: on" : "Touch controls: off", app.settings.touchControls))
         app.settings.touchControls = !app.settings.touchControls;
+    y += gap;
+    if (uiButton(x, y, bw, bh, app.settings.singleTouchStick ? "Joystick: single-touch" : "Joystick: regular",
+                 app.settings.singleTouchStick))
+        app.settings.singleTouchStick = !app.settings.singleTouchStick;
     y += gap;
     if (uiButton(x, y, bw, bh, app.settings.showFps ? "Show FPS: on" : "Show FPS: off", app.settings.showFps))
         app.settings.showFps = !app.settings.showFps;
@@ -485,16 +494,17 @@ static void appHud() {
         app.stickJump = false;
         if (app.stickActive && ui.pointerDown) {
             float dx = ui.px - cx, dy = ui.py - cy, l = sqrtf(dx * dx + dy * dy);
-            app.stickJump = dy < -r * 1.25f;           // pushed past the top of the ring
+            app.stickJump = app.settings.singleTouchStick && dy < -r * 1.25f;   // pushed past the top of the ring
             if (l > r) { dx *= r / l; dy *= r / l; }
-            // A small dead zone so walking straight doesn't also turn
-            app.stickX = fabsf(dx) < r * 0.15f ? 0 : dx / r;
+            // Single-touch: a small dead zone so walking straight doesn't also turn
+            app.stickX = (app.settings.singleTouchStick && fabsf(dx) < r * 0.15f) ? 0 : dx / r;
             app.stickY = dy / r;
             kx = cx + dx; ky = cy + dy;
         }
         uiCircle(cx, cy, r, uiRGBA(0, 0, 0, 90));
-        // Jump marker above the ring
+        // Jump marker above the ring (single-touch stick only)
         float my = cy - r * 1.25f;
+        if (app.settings.singleTouchStick) {
         UiColor mc = app.stickJump ? uiRGBA(255, 210, 60, 230) : uiRGBA(255, 255, 255, 120);
         uiPush(0);
         {
@@ -503,6 +513,7 @@ static void appHud() {
                             {cx + 14 * s, my + 4 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}}};
             ui.verts.insert(ui.verts.end(), tri, tri + 3);
             ui.segments.back().count += 3;
+        }
         }
         uiCircle(kx, ky, r * 0.45f, uiRGBA(255, 255, 255, app.stickActive ? 170 : 110));
         uiCircle(jx, jy, jr, uiRGBA(0, 0, 0, app.jumpTouch ? 150 : 90));
@@ -549,11 +560,14 @@ static void appFrame(float dt, int width, int height) {
         else appSettings();
 
         bool playing = app.screen == SCREEN_GAME;
-        // Keyboard: WASD walk, arrows turn/tilt. Stick: up/down walks, left/right turns.
-        float moveX = (app.keys[KEY_D] ? 1.0f : 0.0f) - (app.keys[KEY_A] ? 1.0f : 0.0f);
+        // Keyboard: WASD walk, arrows turn/tilt. Stick: single-touch walks up/down
+        // and turns left/right; regular walks in every direction.
+        float stickTurn = app.settings.singleTouchStick ? app.stickX : 0.0f;
+        float stickStrafe = app.settings.singleTouchStick ? 0.0f : app.stickX;
+        float moveX = (app.keys[KEY_D] ? 1.0f : 0.0f) - (app.keys[KEY_A] ? 1.0f : 0.0f) + stickStrafe;
         float moveZ = (app.keys[KEY_S] ? 1.0f : 0.0f) - (app.keys[KEY_W] ? 1.0f : 0.0f) + app.stickY;
         // Right (key or stick) turns the view to the right: a negative camera yaw.
-        float yaw = ((app.keys[KEY_LEFT] ? 1.0f : 0.0f) - (app.keys[KEY_RIGHT] ? 1.0f : 0.0f) - app.stickX) * 120.0f * dt
+        float yaw = ((app.keys[KEY_LEFT] ? 1.0f : 0.0f) - (app.keys[KEY_RIGHT] ? 1.0f : 0.0f) - stickTurn) * 120.0f * dt
                     + app.dragYaw;
         float pitch = ((app.keys[KEY_UP] ? 1.0f : 0.0f) - (app.keys[KEY_DOWN] ? 1.0f : 0.0f)) * 90.0f * dt + app.dragPitch;
         float zoom = ((app.keys[KEY_ZOOM_OUT] ? 1.0f : 0.0f) - (app.keys[KEY_ZOOM_IN] ? 1.0f : 0.0f)) * 30.0f * dt;
