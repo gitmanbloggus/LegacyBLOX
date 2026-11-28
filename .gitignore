@@ -22,3 +22,7 @@ C_Engine/Makefiles/build_pc/main
 # Place files are their authors' work: keep them local, never commit them
 *.rbxl
 *.rbxlx
+
+# N900 build output
+C_Engine/Makefiles/build_n900/
+C_Engine/Makefiles/build_n900_host/

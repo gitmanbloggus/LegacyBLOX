@@ -1,0 +1,13 @@
+# The N900 build (OpenGL ES 1.1 + EGL on X11), compiled for this PC to test it
+# against Mesa. OB_HOST_DESKTOP_GL: Mesa here has no OpenGL ES 1.1, so desktop GL stands in. Run: build_n900_host/openblox <place.rbxl>  (OB_WINDOWED=1 for a window)
+TARGET   := build_n900_host/openblox
+CXXFLAGS := -DOB_HOST_DESKTOP_GL -std=gnu++11 -O2 -g -Wall -Wno-unused-variable -Wno-unused-function -fno-exceptions \
+            -I.. -I../ThirdParty/khronos/include
+LIBS     := -lX11 -ldl -lm
+
+$(TARGET): ../main_n900.cpp $(wildcard ../CoreEngine/*/*.h ../Platform/N900/*.h ../*.h)
+	@mkdir -p build_n900_host
+	$(CXX) $(CXXFLAGS) ../main_n900.cpp $(LIBS) -o $(TARGET)
+
+clean:
+	rm -f $(TARGET)

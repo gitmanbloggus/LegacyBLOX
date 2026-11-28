@@ -1,4 +1,4 @@
-.PHONY: all ds ds-clean
+.PHONY: all ds ds-clean n900 n900-clean n900-dist n900-host n900-host-clean
 
 all: ds ds-clean pc pc-clean wii wii-clean
 
@@ -19,3 +19,18 @@ wii:
 
 wii-clean:
 	$(MAKE) -C ./Makefiles -f makefile_rvl clean
+
+n900:
+	$(MAKE) -C ./Makefiles -f makefile_n900
+
+n900-clean:
+	$(MAKE) -C ./Makefiles -f makefile_n900 clean
+
+n900-dist:
+	$(MAKE) -C ./Makefiles -f makefile_n900 dist
+
+n900-host:
+	$(MAKE) -C ./Makefiles -f makefile_n900_host
+
+n900-host-clean:
+	$(MAKE) -C ./Makefiles -f makefile_n900_host clean

@@ -28,17 +28,38 @@
 
 #define BATCH_CHUNK 64.0f
 
+// Texture combiner names (OpenGL ES spells the sources GL_SRCn_*, same values)
 #ifndef GL_COMBINE
-#define GL_COMBINE        0x8570
-#define GL_COMBINE_RGB    0x8571
-#define GL_COMBINE_ALPHA  0x8572
-#define GL_ADD_SIGNED     0x8574
-#define GL_PRIMARY_COLOR  0x8577
-#define GL_SOURCE0_RGB    0x8580
-#define GL_SOURCE1_RGB    0x8581
-#define GL_SOURCE0_ALPHA  0x8588
-#define GL_OPERAND0_RGB   0x8590
-#define GL_OPERAND1_RGB   0x8591
+#define GL_COMBINE 0x8570
+#endif
+#ifndef GL_COMBINE_RGB
+#define GL_COMBINE_RGB 0x8571
+#endif
+#ifndef GL_COMBINE_ALPHA
+#define GL_COMBINE_ALPHA 0x8572
+#endif
+#ifndef GL_ADD_SIGNED
+#define GL_ADD_SIGNED 0x8574
+#endif
+#ifndef GL_PRIMARY_COLOR
+#define GL_PRIMARY_COLOR 0x8577
+#endif
+#ifndef GL_SOURCE0_RGB
+#define GL_SOURCE0_RGB 0x8580
+#endif
+#ifndef GL_SOURCE1_RGB
+#define GL_SOURCE1_RGB 0x8581
+#endif
+#ifndef GL_SOURCE0_ALPHA
+#define GL_SOURCE0_ALPHA 0x8588
+#endif
+#ifndef GL_OPERAND0_RGB
+#define GL_OPERAND0_RGB 0x8590
+#endif
+#ifndef GL_OPERAND1_RGB
+#define GL_OPERAND1_RGB 0x8591
+#endif
+#ifndef GL_OPERAND0_ALPHA
 #define GL_OPERAND0_ALPHA 0x8598
 #endif
 
@@ -200,7 +221,9 @@ static float boxDistance(const float lo[3], const float hi[3], const float eye[3
 static void batchBeginState() {
     glEnable(GL_LIGHTING);
     glEnable(GL_COLOR_MATERIAL);
-    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+#ifndef OB_GLES
+    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);   // OpenGL ES always tracks these
+#endif
     GLfloat spec[] = {0.15f, 0.15f, 0.15f, 1.0f};
     glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, spec);
     glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 20.0f);

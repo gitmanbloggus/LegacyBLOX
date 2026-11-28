@@ -1,0 +1,13 @@
+#!/bin/sh
+# C++ wrapper for Maemo 5 (glibc 2.5): GCC's own C++ headers + static libstdc++/libgcc (copied from notPipe-N900;
+# adds maemo-cxx11-compat.h for C++11).
+# (the phone's libstdc++ is GCC 4.2.1), C headers/libs from the devkit sysroot. Gold linker.
+SR="${MAEMO_SYSROOT:-/project/sysroot}"
+CXX=arm-linux-gnueabi-g++
+GCCINC="$($CXX -print-file-name=include)"
+CXXINC=$(echo | $CXX -xc++ -E -v - 2>&1 | sed -n '/#include <...>/,/End of/p' | grep '/c++/' | sed 's/^ */-isystem /' | tr '\n' ' ')
+exec $CXX --sysroot="$SR" -B"$SR/usr/lib" -L"$SR/usr/lib" -L"$SR/lib" \
+    -nostdinc $CXXINC -isystem "$GCCINC" -isystem "$SR/usr/include" \
+    -include "$(dirname "$0")/maemo-cxx11-compat.h" \
+    -march=armv7-a -mfpu=neon -mfloat-abi=softfp -no-pie \
+    -fuse-ld=gold -Wl,--hash-style=both -static-libstdc++ -static-libgcc "$@"

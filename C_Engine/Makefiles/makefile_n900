@@ -1,0 +1,39 @@
+# OpenBLOX for the Nokia N900 (Maemo 5, armel, glibc 2.5), cross-compiled with
+# the n900-devkit sysroot. OpenGL ES 1.1 and EGL are opened at runtime, so the
+# only libraries linked are X11, libdl and libm (libstdc++ is static).
+#   make n900           -> build_n900/openblox
+SYSROOT ?= $(abspath ../../../n900-devkit/sysroot)
+CXX     := MAEMO_SYSROOT=$(SYSROOT) ../Platform/N900/toolchain/maemo-g++
+CC      := arm-linux-gnueabi-gcc
+TARGET  := build_n900/openblox
+CXXFLAGS := -std=gnu++11 -O2 -g -ffast-math -fno-threadsafe-statics -Wall -Wno-unused-variable -Wno-unused-function -fno-exceptions \
+            -I.. -I../ThirdParty/khronos/include
+LIBS    := -lX11 -ldl -lm
+
+$(TARGET): ../main_n900.cpp build_n900/glibc-compat.o $(wildcard ../CoreEngine/*/*.h ../Platform/N900/*.h ../*.h)
+	@mkdir -p build_n900
+	$(CXX) $(CXXFLAGS) ../main_n900.cpp build_n900/glibc-compat.o $(LIBS) -o $(TARGET)
+
+build_n900/glibc-compat.o: ../Platform/N900/toolchain/glibc-compat.c
+	@mkdir -p build_n900
+	MAEMO_SYSROOT=$(SYSROOT) $(SYSROOT)/../scripts/maemo-gcc -O2 -c $< -o $@
+
+clean:
+	rm -f $(TARGET) build_n900/glibc-compat.o
+
+# build_n900/dist/openblox: stripped binary, launcher, and the few client
+# content files the game reads (taken from CLIENT_CONTENT; not part of the repo).
+CLIENT_CONTENT ?= $(abspath ../../../roblox-2009-client/content)
+DIST := build_n900/dist/openblox
+CONTENT_FILES := textures/Surfaces.png textures/SpawnLocation.png textures/face.png fonts/character.rbxm \
+                 $(addprefix sky/null_plainsky512_,$(addsuffix .jpg,bk dn ft lf rt up))
+
+dist: $(TARGET)
+	mkdir -p $(DIST)
+	arm-linux-gnueabi-strip -o $(DIST)/openblox $(TARGET)
+	cp ../Platform/N900/openblox.sh $(DIST)/
+	@if [ -d "$(CLIENT_CONTENT)" ]; then \
+	    for f in $(CONTENT_FILES); do mkdir -p $(DIST)/content/$$(dirname $$f); cp "$(CLIENT_CONTENT)/$$f" $(DIST)/content/$$f; done; \
+	    echo "content copied from $(CLIENT_CONTENT)"; \
+	else echo "no client content at $(CLIENT_CONTENT): the game will use plain colours"; fi
+	@du -sh $(DIST)
