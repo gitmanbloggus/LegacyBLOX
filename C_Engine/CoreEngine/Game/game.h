@@ -66,6 +66,18 @@ static void gameApplyLights() {
     glLightfv(GL_LIGHT1, GL_SPECULAR, zero);
 }
 
+// Only Workspace is the live world, as in Roblox. Other services (Lighting,
+// ServerStorage, ...) hold parts that scripts copy in later; maps and disasters
+// in 2008+ places are often stored there. Files without a Workspace (models,
+// very old places) use the whole tree.
+static Node *gameWorld = nullptr;
+
+static Node *findWorkspace(Node *dataModel) {
+    for (size_t i = 0; i < dataModel->children.size(); i++)
+        if (!strcmp(dataModel->children[i]->type, "Workspace")) return dataModel->children[i];
+    return nullptr;
+}
+
 // Needs a GL context (textures are uploaded here).
 static void gameInit(Node *dataModel, Node *characterModel) {
     contentInit();
@@ -73,11 +85,16 @@ static void gameInit(Node *dataModel, Node *characterModel) {
     if (LightingNode *l = dataModel ? findLighting(dataModel) : nullptr) gameLighting = *l;
     gameLighting.children.clear();
 
-    physicsBuild(dataModel);        // marks parts of free assemblies as simulated
-    collideBuild(dataModel);        // static collision skips simulated parts
+    gameWorld = dataModel ? findWorkspace(dataModel) : nullptr;
+    if (!gameWorld) gameWorld = dataModel;
+    else print_message("World: Workspace (%d top-level items; other services are not part of the world)\n",
+                       (int)gameWorld->children.size());
+
+    physicsBuild(gameWorld);        // marks parts of free assemblies as simulated
+    collideBuild(gameWorld);        // static collision skips simulated parts
     physicsSyncParts();             // dynamic collision shapes
     physicsSettleOnLoad();
-    batchBuild(dataModel);          // static geometry skips simulated parts
+    batchBuild(gameWorld);          // static geometry skips simulated parts
 
     gameMovingParts.clear();
     for (size_t i = 0; i < physics.bodies.size(); i++)
@@ -85,25 +102,28 @@ static void gameInit(Node *dataModel, Node *characterModel) {
             gameMovingParts.push_back(physics.bodies[i].parts[k].part);
 
     characterSetModel(characterModel);
-    characterSpawn(dataModel);
+    characterSpawn(gameWorld);
     if (const char *yaw = getenv("OB_CAMYAW")) player.camYaw = atof(yaw);   // debug: starting camera angle
 }
 
 static void gameUpdate(Node *dataModel, float moveX, float moveZ, bool jumpHeld,
                        float camYawDelta, float camPitchDelta, float zoomDelta, float dt) {
+    physicsFocus = player.pos;
     physicsUpdate(dt);
-    characterUpdate(dataModel, moveX, moveZ, jumpHeld, dt);
+    (void)dataModel;
+    characterUpdate(gameWorld, moveX, moveZ, jumpHeld, dt);
     characterCamera(camYawDelta, camPitchDelta, zoomDelta);
 }
 
 // Call with the camera already applied to the modelview matrix.
 static void gameRender() {
     float eye[3] = {player.camEye.x, player.camEye.y, player.camEye.z};
-    skyDraw(eye);
     gameApplyLights();
-    batchDrawWorld(eye);
+    batchDrawOpaque(eye);
     drawPartsBatched(gameMovingParts);
+    skyDraw(eye);               // only where nothing opaque was drawn
     characterRender();
+    batchDrawTransparent();
 }
 
 #endif // _GAME_H_

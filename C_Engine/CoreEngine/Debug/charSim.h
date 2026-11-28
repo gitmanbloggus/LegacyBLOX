@@ -22,6 +22,13 @@ static void charSimIfAsked(Node *dataModel) {
                 player.grounded, player.forcefield, player.yaw, physicsAwakeCount(),
                 v3len(v3sub(player.camEye, player.camTarget)));
     }
+    for (size_t i = 0; i < physics.bodies.size(); i++) {          // bodies still awake at the end
+        Body &b = physics.bodies[i];
+        if (b.removed || b.asleep) continue;
+        printf("awake %zu parts=%zu pos=(%.1f,%.1f,%.1f) v=%.2f w=%.2f sz=%.1fx%.1fx%.1f sh=%d\n", i, b.parts.size(),
+            b.pos.x, b.pos.y, b.pos.z, v3len(b.vel), v3len(b.angVel),
+            b.parts[0].part->scale.x, b.parts[0].part->scale.y, b.parts[0].part->scale.z, b.parts[0].part->shape);
+    }
     printf("average update: %.3f ms per frame\n", simMs / (6 * 60 + 1));
     exit(0);
 }

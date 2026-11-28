@@ -19,6 +19,7 @@
 #include <strings.h>
 #include <string>
 #include <map>
+#include <vector>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -71,19 +72,55 @@ static bool contentResolve(const char *url, char *out, size_t outSize) {
     return true;
 }
 
-// Upload RGBA pixels as a mipmapped texture.
-static GLuint textureUpload(const unsigned char *rgba, int w, int h, bool repeat) {
+// Upload pixels as a texture. format: GL_RGBA (rgba bytes), GL_LUMINANCE (one byte
+// per texel) or GL_RGB with type GL_UNSIGNED_SHORT_5_6_5 (16-bit, from rgba bytes).
+static GLuint textureUploadFmt(const unsigned char *rgba, int w, int h, bool repeat, GLenum format, bool mipmaps) {
+    std::vector<unsigned char> conv;
+    GLenum type = GL_UNSIGNED_BYTE;
+    const void *data = rgba;
+    if (format == GL_LUMINANCE) {
+        conv.resize(w * h);
+        for (int i = 0; i < w * h; i++) conv[i] = rgba[i * 4];
+        data = conv.data();
+    } else if (format == GL_RGB) {
+        conv.resize(w * h * 2);
+        unsigned short *o = (unsigned short *)conv.data();
+        for (int i = 0; i < w * h; i++)
+            o[i] = (unsigned short)(((rgba[i*4] >> 3) << 11) | ((rgba[i*4+1] >> 2) << 5) | (rgba[i*4+2] >> 3));
+        type = GL_UNSIGNED_SHORT_5_6_5;
+        data = conv.data();
+    }
     GLuint tex = 0;
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mipmaps ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, mipmaps ? GL_TRUE : GL_FALSE);
+    glTexImage2D(GL_TEXTURE_2D, 0, format, w, h, 0, format, type, data);
     glBindTexture(GL_TEXTURE_2D, 0);
     return tex;
+}
+
+static GLuint textureUpload(const unsigned char *rgba, int w, int h, bool repeat) {
+    return textureUploadFmt(rgba, w, h, repeat, GL_RGBA, true);
+}
+
+// Halve an RGBA image (box filter) until it is at most maxSize wide and high.
+static void imageShrink(unsigned char *px, int *w, int *h, int maxSize) {
+    while ((*w > maxSize || *h > maxSize) && *w > 1 && *h > 1) {
+        int nw = *w / 2, nh = *h / 2;
+        for (int y = 0; y < nh; y++)
+            for (int x = 0; x < nw; x++)
+                for (int c = 0; c < 4; c++) {
+                    int s = px[((2*y) * *w + 2*x) * 4 + c] + px[((2*y) * *w + 2*x+1) * 4 + c] +
+                            px[((2*y+1) * *w + 2*x) * 4 + c] + px[((2*y+1) * *w + 2*x+1) * 4 + c];
+                    px[(y * nw + x) * 4 + c] = (unsigned char)((s + 2) / 4);
+                }
+        *w = nw; *h = nh;
+    }
 }
 
 // Load a whole image file (cached). Returns 0 if it can't be loaded.
@@ -112,7 +149,7 @@ static GLuint textureForUrl(const char *url) {
 }
 
 // ---------------------------------------------------------------------------
-// Surface textures: textures/Surfaces.png is a 64-pixel-wide strip of 64x64
+// Surface textures: textures/Surfaces.png (uploaded as 8-bit greyscale) is a 64-pixel-wide strip of 64x64
 // tiles, two tiles per surface type, each tile covering 2x2 studs:
 // studs, inlet, weld, glue, universal.
 
@@ -135,7 +172,7 @@ static void texturesInit() {
     if (px && w == 64 && h >= 640) {
         const int firstTile[MAT_COUNT] = {-1, 0, 2, 4, 6, 8};
         for (int m = 1; m < MAT_COUNT; m++)
-            surfaceTex[m] = textureUpload(px + firstTile[m] * 64 * 64 * 4, 64, 64, true);
+            surfaceTex[m] = textureUploadFmt(px + firstTile[m] * 64 * 64 * 4, 64, 64, true, GL_LUMINANCE, true);
     } else {
         print_message("Texture: %s is missing or not the expected 64x640 strip\n", path);
     }
@@ -149,7 +186,13 @@ static void texturesInit() {
     const char *sides[6] = {"ft", "bk", "lf", "rt", "up", "dn"};
     for (int i = 0; i < 6; i++) {
         snprintf(path, sizeof(path), "%s/sky/null_plainsky512_%s.jpg", contentDir, sides[i]);
-        skyTex[i] = textureLoad(path, false);
+        // The sky covers the whole screen: 256 pixels in 16-bit colour, no mipmaps.
+        unsigned char *sky = stbi_load(path, &w, &h, &n, 4);
+        if (sky) {
+            imageShrink(sky, &w, &h, 256);
+            skyTex[i] = textureUploadFmt(sky, w, h, false, GL_RGB, false);
+            stbi_image_free(sky);
+        }
     }
 }
 

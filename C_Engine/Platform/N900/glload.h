@@ -21,6 +21,13 @@
 
 // name, return type, arguments
 #define OB_GL_FUNCS(X) \
+    X(glBindBuffer, void, (GLenum, GLuint)) \
+    X(glBufferData, void, (GLenum, GLsizeiptr, const void *, GLenum)) \
+    X(glDeleteBuffers, void, (GLsizei, const GLuint *)) \
+    X(glDepthRangef, void, (GLfloat, GLfloat)) \
+    X(glGenBuffers, void, (GLsizei, GLuint *)) \
+    X(glPixelStorei, void, (GLenum, GLint)) \
+    X(glScalef, void, (GLfloat, GLfloat, GLfloat)) \
     X(glActiveTexture, void, (GLenum)) \
     X(glBindTexture, void, (GLenum, GLuint)) \
     X(glBlendFunc, void, (GLenum, GLenum)) \
@@ -36,6 +43,7 @@
     X(glDrawArrays, void, (GLenum, GLint, GLsizei)) \
     X(glEnable, void, (GLenum)) \
     X(glEnableClientState, void, (GLenum)) \
+    X(glFinish, void, (void)) \
     X(glFrustumf, void, (GLfloat, GLfloat, GLfloat, GLfloat, GLfloat, GLfloat)) \
     X(glGenTextures, void, (GLsizei, GLuint *)) \
     X(glGetError, GLenum, (void)) \
@@ -72,6 +80,7 @@
     X(eglDestroySurface, EGLBoolean, (EGLDisplay, EGLSurface)) \
     X(eglGetDisplay, EGLDisplay, (EGLNativeDisplayType)) \
     X(eglGetError, EGLint, (void)) \
+    X(eglGetProcAddress, void *, (const char *)) \
     X(eglBindAPI, EGLBoolean, (EGLenum)) \
     X(eglInitialize, EGLBoolean, (EGLDisplay, EGLint *, EGLint *)) \
     X(eglMakeCurrent, EGLBoolean, (EGLDisplay, EGLSurface, EGLSurface, EGLContext)) \
@@ -100,6 +109,8 @@ static void *obOpenFirst(const char *const *names) {
 // calls go to desktop OpenGL instead (a superset of ES 1.1 apart from these two).
 static void (*p_glFrustumd)(double, double, double, double, double, double);
 static void (*p_glClearDepthd)(double);
+static void (*p_glDepthRanged)(double, double);
+static void hostDepthRangef(GLfloat n, GLfloat f) { p_glDepthRanged(n, f); }
 static void hostFrustumf(GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f) { p_glFrustumd(l, r, b, t, n, f); }
 static void hostClearDepthf(GLfloat d) { p_glClearDepthd(d); }
 #endif
@@ -123,29 +134,40 @@ static bool glLoad() {
 #ifdef OB_HOST_DESKTOP_GL
     p_glFrustumd = (decltype(p_glFrustumd))dlsym(gles, "glFrustum");
     p_glClearDepthd = (decltype(p_glClearDepthd))dlsym(gles, "glClearDepth");
-#define OB_HOST_SKIP(name) (!strcmp(#name, "glFrustumf") || !strcmp(#name, "glClearDepthf"))
+    p_glDepthRanged = (decltype(p_glDepthRanged))dlsym(gles, "glDepthRange");
+#define OB_HOST_SKIP(name) (!strcmp(#name, "glFrustumf") || !strcmp(#name, "glClearDepthf") || !strcmp(#name, "glDepthRangef"))
 #else
 #define OB_HOST_SKIP(name) false
 #endif
 #define OB_LOAD(lib, name) \
     p_##name = OB_HOST_SKIP(name) ? nullptr : (decltype(p_##name))dlsym(lib, #name); \
+    if (!p_##name && !OB_HOST_SKIP(name) && p_eglGetProcAddress && lib == gles) \
+        p_##name = (decltype(p_##name))p_eglGetProcAddress(#name); \
     if (!p_##name && !OB_HOST_SKIP(name)) { fprintf(stderr, "GL: missing %s\n", #name); ok = false; }
 #define OB_LOAD_GL(name, ret, args) OB_LOAD(gles, name)
 #define OB_LOAD_EGL(name, ret, args) OB_LOAD(egl, name)
-    OB_GL_FUNCS(OB_LOAD_GL)
     OB_EGL_FUNCS(OB_LOAD_EGL)
+    OB_GL_FUNCS(OB_LOAD_GL)
 #undef OB_LOAD_GL
 #undef OB_LOAD_EGL
 #undef OB_LOAD
 #ifdef OB_HOST_DESKTOP_GL
     p_glFrustumf = hostFrustumf;
     p_glClearDepthf = hostClearDepthf;
+    p_glDepthRangef = hostDepthRangef;
 #endif
     return ok;
 }
 
 // From here on, calls use the loaded pointers.
 #define glActiveTexture p_glActiveTexture
+#define glBindBuffer p_glBindBuffer
+#define glBufferData p_glBufferData
+#define glDeleteBuffers p_glDeleteBuffers
+#define glDepthRangef p_glDepthRangef
+#define glGenBuffers p_glGenBuffers
+#define glPixelStorei p_glPixelStorei
+#define glScalef p_glScalef
 #define glBindTexture p_glBindTexture
 #define glBlendFunc p_glBlendFunc
 #define glClear p_glClear
@@ -160,6 +182,7 @@ static bool glLoad() {
 #define glDrawArrays p_glDrawArrays
 #define glEnable p_glEnable
 #define glEnableClientState p_glEnableClientState
+#define glFinish p_glFinish
 #define glFrustumf p_glFrustumf
 #define glGenTextures p_glGenTextures
 #define glGetError p_glGetError
@@ -194,6 +217,7 @@ static bool glLoad() {
 #define eglDestroySurface p_eglDestroySurface
 #define eglGetDisplay p_eglGetDisplay
 #define eglGetError p_eglGetError
+#define eglGetProcAddress p_eglGetProcAddress
 #define eglBindAPI p_eglBindAPI
 #define eglInitialize p_eglInitialize
 #define eglMakeCurrent p_eglMakeCurrent

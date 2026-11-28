@@ -118,6 +118,8 @@ struct ShapeOut {
     unsigned char c[4];
     int uvFace;             // FaceId for UV_FACE
     UvMode uvMode;
+    int skip;               // FaceId bits of box faces not to emit (hidden by a neighbour)
+    bool shown(int f) const { return !(skip & (1 << f)); }
 
     void face(int f, UvMode mode = UV_FACE) {
         cur = bucket[(f >= 0) ? faceMat[f] : MAT_SMOOTH];
@@ -174,12 +176,12 @@ static void emitBox(ShapeOut &o, float hx, float hy, float hz) {
         v[i][1] = (i & 2) ? hy : -hy;
         v[i][2] = (i & 4) ? hz : -hz;
     }
-    o.face(FACE_RIGHT);  o.quad(v[1], v[3], v[7], v[5]);
-    o.face(FACE_LEFT);   o.quad(v[0], v[4], v[6], v[2]);
-    o.face(FACE_TOP);    o.quad(v[2], v[6], v[7], v[3]);
-    o.face(FACE_BOTTOM); o.quad(v[0], v[1], v[5], v[4]);
-    o.face(FACE_BACK);   o.quad(v[4], v[5], v[7], v[6]);
-    o.face(FACE_FRONT);  o.quad(v[0], v[2], v[3], v[1]);
+    if (o.shown(FACE_RIGHT))  { o.face(FACE_RIGHT);  o.quad(v[1], v[3], v[7], v[5]); }
+    if (o.shown(FACE_LEFT))   { o.face(FACE_LEFT);   o.quad(v[0], v[4], v[6], v[2]); }
+    if (o.shown(FACE_TOP))    { o.face(FACE_TOP);    o.quad(v[2], v[6], v[7], v[3]); }
+    if (o.shown(FACE_BOTTOM)) { o.face(FACE_BOTTOM); o.quad(v[0], v[1], v[5], v[4]); }
+    if (o.shown(FACE_BACK))   { o.face(FACE_BACK);   o.quad(v[4], v[5], v[7], v[6]); }
+    if (o.shown(FACE_FRONT))  { o.face(FACE_FRONT);  o.quad(v[0], v[2], v[3], v[1]); }
 }
 
 static void emitWedge(ShapeOut &o, float hx, float hy, float hz) {
@@ -263,8 +265,9 @@ static void emitCylinder(ShapeOut &o, int axis, float h, float r, int segs) {
 // surface: the part's six surface types (FaceId order), or null for all smooth.
 // Faces go to buckets[material]; a null bucket falls back to buckets[MAT_SMOOTH].
 static void emitShape(ShapeBuckets buckets, VisualKind kind, const float size[3], const float offset[3],
-                      const Xform &x, const unsigned char rgba[4], const unsigned char *surface) {
+                      const Xform &x, const unsigned char rgba[4], const unsigned char *surface, int skipMask = 0) {
     ShapeOut o;
+    o.skip = skipMask;
     for (int m = 0; m < MAT_COUNT; m++) o.bucket[m] = buckets[m];
     for (int f = 0; f < 6; f++) o.faceMat[f] = surface ? surfaceMaterial(surface[f]) : MAT_SMOOTH;
     o.x = x;

@@ -26,16 +26,31 @@
 #include <algorithm>
 
 #define PHYS_GRAVITY        196.2f
+#ifdef OB_GLES
+// N900: a 600 MHz CPU. Fewer, larger steps and fewer solver passes.
+#define PHYS_STEP           (1.0f / 60.0f)
+#define PHYS_MAX_STEPS      2
+#define PHYS_ITERATIONS     5
+#else
 #define PHYS_STEP           (1.0f / 120.0f)
 #define PHYS_MAX_STEPS      4
 #define PHYS_ITERATIONS     10
+#endif
 #define PHYS_FRICTION       0.3f        // Roblox default Friction
 #define PHYS_ELASTICITY     0.3f
 #define PHYS_SLOP           0.02f
 #define PHYS_BAUMGARTE      0.15f
-#define PHYS_SLEEP_SPEED    0.3f
+#define PHYS_SLEEP_SPEED    0.5f
 #define PHYS_SLEEP_TIME     0.5f
 #define PHYS_FALLEN_HEIGHT  -500.0f
+#define PHYS_WAKE_SPEED     1.0f        // a sleeping body only wakes when hit faster than this
+#ifdef OB_GLES
+#define PHYS_ACTIVE_RADIUS  200.0f      // N900: loose parts further from the player pause
+#else
+#define PHYS_ACTIVE_RADIUS  0.0f        // 0 = simulate everything
+#endif
+#define PHYS_JITTER_TIME    1.0f        // seconds
+#define PHYS_JITTER_DIST    0.5f        // studs
 #define PHYS_BOUNCE_SPEED   10.0f       // impacts faster than this bounce
 #define PHYS_LIN_DAMPING    0.05f       // per second
 #define PHYS_ANG_DAMPING    0.6f        // per second (rolling resistance for balls)
@@ -209,8 +224,12 @@ struct Body {
     M3 invInertiaWorld;
     float bound;        // radius around pos containing every part
     bool asleep = false;
+    bool frozen = false;    // paused: too far from the player (PHYS_ACTIVE_RADIUS)
     float sleepTimer = 0;
     bool removed = false;
+    int shapeFirst = 0, shapeCount = 0;     // this body's shapes in collideWorld.dynamic
+    V3 restPos;                             // where it was at the start of the jitter check
+    float restTimer = 0;
 };
 
 struct Contact {
@@ -230,6 +249,12 @@ struct PhysicsWorld {
 };
 
 static PhysicsWorld physics;
+static V3 physicsFocus = {0, 0, 0};     // the player: bodies near it are simulated
+
+static inline bool bodyIdle(const Body &b) { return b.asleep || b.frozen; }
+static inline bool bodyMovingFast(const Body &b) {
+    return v3len(b.vel) > PHYS_WAKE_SPEED || v3len(b.angVel) > PHYS_WAKE_SPEED;
+}
 
 static void physicsCollectParts(Node *n, std::vector<Part*> &out) {
     if (Part *p = dynamic_cast<Part*>(n)) out.push_back(p);
@@ -347,6 +372,7 @@ static void physicsBuild(Node *dataModel) {
             if (reach > body.bound) body.bound = reach;
         }
         body.invInertiaLocal = m3inverse(I);
+        body.restPos = body.pos;
         bodyUpdateWorldInertia(body);
         physics.bodies.push_back(body);
     }
@@ -359,6 +385,8 @@ static void physicsSyncParts() {
     collideWorld.dynamic.clear();
     for (size_t bi = 0; bi < physics.bodies.size(); bi++) {
         Body &b = physics.bodies[bi];
+        b.shapeFirst = (int)collideWorld.dynamic.size();
+        b.shapeCount = 0;
         if (b.removed) continue;
         for (size_t i = 0; i < b.parts.size(); i++) {
             BodyPart &bp = b.parts[i];
@@ -370,34 +398,10 @@ static void physicsSyncParts() {
                 collideShapeFromPart(s, bp.part, bp.part->cf);
                 s.body = (int)bi;
                 collideWorld.dynamic.push_back(s);
+                b.shapeCount++;
             }
         }
     }
-}
-
-// Corner points of a shape (vertices of its solid), world space.
-static int shapeCorners(const CollideShape &s, V3 out[8]) {
-    if (s.kind == CK_SPHERE) return 0;
-    float hx = s.h[0], hy = s.h[1], hz = s.h[2];
-    float local[8][3];
-    int count = 0;
-    if (s.part && s.part->shape == SHAPE_WEDGE) {
-        float w[6][3] = {{-hx,-hy,-hz},{hx,-hy,-hz},{-hx,-hy,hz},{hx,-hy,hz},{-hx,hy,hz},{hx,hy,hz}};
-        memcpy(local, w, sizeof(w)); count = 6;
-    } else if (s.part && s.part->shape == SHAPE_CORNERWEDGE) {
-        float w[5][3] = {{hx,hy,-hz},{-hx,-hy,-hz},{hx,-hy,-hz},{hx,-hy,hz},{-hx,-hy,hz}};
-        memcpy(local, w, sizeof(w)); count = 5;
-    } else {
-        for (int i = 0; i < 8; i++) {
-            local[i][0] = (i & 1) ? hx : -hx;
-            local[i][1] = (i & 2) ? hy : -hy;
-            local[i][2] = (i & 4) ? hz : -hz;
-        }
-        count = 8;
-    }
-    for (int i = 0; i < count; i++)
-        out[i] = v3add(s.c, collideToWorldDir(s, v3(local[i][0], local[i][1], local[i][2])));
-    return count;
 }
 
 // Contacts for the shape pair being tested, reduced before they are kept.
@@ -444,8 +448,8 @@ static void physicsFlushPair() {
 
 // Contacts between shape s (of body a) and other shape o (body o.body or static).
 static void physicsCollideShapes(int a, const CollideShape &s, const CollideShape &o) {
-    float reach = s.bound + o.bound;
-    if (v3dot(v3sub(s.c, o.c), v3sub(s.c, o.c)) > reach * reach) return;
+    if (s.lo[0] > o.hi[0] || o.lo[0] > s.hi[0] || s.lo[1] > o.hi[1] || o.lo[1] > s.hi[1] ||
+        s.lo[2] > o.hi[2] || o.lo[2] > s.hi[2]) return;
     V3 n; float depth;
     if (s.kind == CK_SPHERE) {
         if (collideSphere(o, s.c, s.h[0], &n, &depth))
@@ -453,14 +457,11 @@ static void physicsCollideShapes(int a, const CollideShape &s, const CollideShap
         physicsFlushPair();
         return;
     }
-    V3 pts[8];
-    int count = shapeCorners(s, pts);
-    for (int i = 0; i < count; i++)
-        if (collideSphere(o, pts[i], 0.02f, &n, &depth)) physicsAddContact(a, o.body, pts[i], n, depth);
+    for (int i = 0; i < s.cornerCount; i++)
+        if (collideSphere(o, s.corners[i], 0.02f, &n, &depth)) physicsAddContact(a, o.body, s.corners[i], n, depth);
     // And the other shape's corners inside this one (a small post under a plank)
-    count = shapeCorners(o, pts);
-    for (int i = 0; i < count; i++)
-        if (collideSphere(s, pts[i], 0.02f, &n, &depth)) physicsAddContact(a, o.body, pts[i], v3mul(n, -1), depth);
+    for (int i = 0; i < o.cornerCount; i++)
+        if (collideSphere(s, o.corners[i], 0.02f, &n, &depth)) physicsAddContact(a, o.body, o.corners[i], v3mul(n, -1), depth);
     physicsFlushPair();
 }
 
@@ -468,21 +469,30 @@ static void physicsFindContacts() {
     physics.contacts.clear();
     static std::vector<int> scratch;
     std::vector<CollideShape> &dyn = collideWorld.dynamic;
-    for (size_t i = 0; i < dyn.size(); i++) {
-        const CollideShape &s = dyn[i];
-        Body &body = physics.bodies[s.body];
-        bool awake = !body.asleep;
+    std::vector<Body> &bodies = physics.bodies;
+    for (size_t ai = 0; ai < bodies.size(); ai++) {
+        Body &A = bodies[ai];
+        if (A.removed) continue;
 
-        if (awake) {
-            collideQuery(s.c, s.bound, scratch);
-            for (size_t k = 0; k < scratch.size(); k++)
-                physicsCollideShapes(s.body, s, collideWorld.shapes[scratch[k]]);
+        // Against the static world (awake bodies only)
+        if (!bodyIdle(A)) {
+            for (int i = 0; i < A.shapeCount; i++) {
+                const CollideShape &s = dyn[A.shapeFirst + i];
+                collideQuery(s.c, s.bound, scratch);
+                for (size_t k = 0; k < scratch.size(); k++)
+                    physicsCollideShapes((int)ai, s, collideWorld.shapes[scratch[k]]);
+            }
         }
-        for (size_t j = i + 1; j < dyn.size(); j++) {
-            const CollideShape &o = dyn[j];
-            if (o.body == s.body) continue;
-            if (!awake && physics.bodies[o.body].asleep) continue;
-            physicsCollideShapes(s.body, s, o);
+        // Against other bodies: whole-body bounding spheres first
+        for (size_t bi = ai + 1; bi < bodies.size(); bi++) {
+            Body &B = bodies[bi];
+            if (B.removed || (bodyIdle(A) && bodyIdle(B))) continue;
+            V3 d = v3sub(A.pos, B.pos);
+            float r = A.bound + B.bound;
+            if (v3dot(d, d) > r * r) continue;
+            for (int i = 0; i < A.shapeCount; i++)
+                for (int j = 0; j < B.shapeCount; j++)
+                    physicsCollideShapes((int)ai, dyn[A.shapeFirst + i], dyn[B.shapeFirst + j]);
         }
     }
 }
@@ -507,8 +517,8 @@ static void physicsSolve(float dt) {
         Contact &c = cs[i];
         Body *A = &physics.bodies[c.a];
         Body *B = c.b >= 0 ? &physics.bodies[c.b] : nullptr;
-        if (B && B->asleep && !A->asleep) { B->asleep = false; B->sleepTimer = 0; }
-        if (A->asleep && B && !B->asleep) { A->asleep = false; A->sleepTimer = 0; }
+        if (B && B->asleep && !B->frozen && !bodyIdle(*A) && bodyMovingFast(*A)) { B->asleep = false; B->sleepTimer = 0; }
+        if (A->asleep && !A->frozen && B && !bodyIdle(*B) && bodyMovingFast(*B)) { A->asleep = false; A->sleepTimer = 0; }
         V3 ra = v3sub(c.p, A->pos), rb = B ? v3sub(c.p, B->pos) : v3(0, 0, 0);
         V3 rel = v3sub(bodyPointVel(*A, ra), B ? bodyPointVel(*B, rb) : v3(0, 0, 0));
         float vn = v3dot(rel, c.n);
@@ -524,7 +534,7 @@ static void physicsSolve(float dt) {
             Contact &c = cs[i];
             Body *A = &physics.bodies[c.a];
             Body *B = c.b >= 0 ? &physics.bodies[c.b] : nullptr;
-            if (A->asleep && (!B || B->asleep)) continue;
+            if (bodyIdle(*A) && (!B || bodyIdle(*B))) continue;
             V3 ra = v3sub(c.p, A->pos), rb = B ? v3sub(c.p, B->pos) : v3(0, 0, 0);
 
             // Normal
@@ -560,7 +570,7 @@ static void physicsSolve(float dt) {
 static void physicsIntegrate(float dt) {
     for (size_t i = 0; i < physics.bodies.size(); i++) {
         Body &b = physics.bodies[i];
-        if (b.removed || b.asleep) continue;
+        if (b.removed || bodyIdle(b)) continue;
         b.vel = v3mul(b.vel, 1.0f / (1.0f + PHYS_LIN_DAMPING * dt));
         b.angVel = v3mul(b.angVel, 1.0f / (1.0f + PHYS_ANG_DAMPING * dt));
         b.pos = v3add(b.pos, v3mul(b.vel, dt));
@@ -585,6 +595,18 @@ static void physicsIntegrate(float dt) {
         } else {
             b.sleepTimer = 0;
         }
+        // A body that is awake but hasn't really gone anywhere in a second is just
+        // jittering against its neighbours: put it to sleep.
+        b.restTimer += dt;
+        if (b.restTimer >= PHYS_JITTER_TIME) {
+            V3 moved = v3sub(b.pos, b.restPos);
+            if (v3dot(moved, moved) < PHYS_JITTER_DIST * PHYS_JITTER_DIST) {
+                b.asleep = true;
+                b.vel = b.angVel = v3(0, 0, 0);
+            }
+            b.restPos = b.pos;
+            b.restTimer = 0;
+        }
         if (b.pos.y < PHYS_FALLEN_HEIGHT) {
             // Workspace.FallenPartsDestroyHeight: the parts are gone
             b.removed = true;
@@ -596,7 +618,12 @@ static void physicsIntegrate(float dt) {
 static void physicsStep(float dt) {
     for (size_t i = 0; i < physics.bodies.size(); i++) {
         Body &b = physics.bodies[i];
-        if (!b.removed && !b.asleep) b.vel.y -= PHYS_GRAVITY * dt;
+        if (PHYS_ACTIVE_RADIUS > 0) {
+            V3 d = v3sub(b.pos, physicsFocus);
+            float r = PHYS_ACTIVE_RADIUS + b.bound;
+            b.frozen = v3dot(d, d) > r * r;
+        }
+        if (!b.removed && !bodyIdle(b)) b.vel.y -= PHYS_GRAVITY * dt;
     }
     physicsFindContacts();
     physicsSolve(dt);
@@ -649,7 +676,7 @@ static void physicsPush(int bodyIndex, V3 p, V3 j) {
 static int physicsAwakeCount() {
     int n = 0;
     for (size_t i = 0; i < physics.bodies.size(); i++)
-        if (!physics.bodies[i].removed && !physics.bodies[i].asleep) n++;
+        if (!physics.bodies[i].removed && !bodyIdle(physics.bodies[i])) n++;
     return n;
 }
 

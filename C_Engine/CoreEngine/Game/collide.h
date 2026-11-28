@@ -14,6 +14,7 @@
 #define _COLLIDE_H_
 
 #include <math.h>
+#include <string.h>
 #include <vector>
 #include <unordered_map>
 
@@ -49,6 +50,9 @@ struct CollideShape {
     float bound;        // bounding sphere radius
     Part *part;         // source part
     int body;           // physics body, -1 for static
+    float lo[3], hi[3]; // world-space bounding box
+    V3 corners[8];      // vertices of the solid (none for spheres), for the physics
+    int cornerCount;
 };
 
 struct CollideWorld {
@@ -125,6 +129,38 @@ static void collideShapeFromPart(CollideShape &s, Part *p, const CFrame &cf) {
         }
     }
     s.bound = sqrtf(hx * hx + hy * hy + hz * hz);
+
+    float e[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        e[0] += fabsf(s.ax[i].x) * s.h[i];
+        e[1] += fabsf(s.ax[i].y) * s.h[i];
+        e[2] += fabsf(s.ax[i].z) * s.h[i];
+    }
+    s.lo[0] = s.c.x - e[0]; s.lo[1] = s.c.y - e[1]; s.lo[2] = s.c.z - e[2];
+    s.hi[0] = s.c.x + e[0]; s.hi[1] = s.c.y + e[1]; s.hi[2] = s.c.z + e[2];
+
+    // Corners: box, wedge (6) or corner wedge (5) vertices
+    float local[8][3];
+    int count = 0;
+    if (s.kind == CK_SPHERE) {
+        count = 0;
+    } else if (p->shape == SHAPE_WEDGE) {
+        float w[6][3] = {{-hx,-hy,-hz},{hx,-hy,-hz},{-hx,-hy,hz},{hx,-hy,hz},{-hx,hy,hz},{hx,hy,hz}};
+        memcpy(local, w, sizeof(w)); count = 6;
+    } else if (p->shape == SHAPE_CORNERWEDGE) {
+        float w[5][3] = {{hx,hy,-hz},{-hx,-hy,-hz},{hx,-hy,-hz},{hx,-hy,hz},{-hx,-hy,hz}};
+        memcpy(local, w, sizeof(w)); count = 5;
+    } else {
+        for (int i = 0; i < 8; i++) {
+            local[i][0] = (i & 1) ? hx : -hx;
+            local[i][1] = (i & 2) ? hy : -hy;
+            local[i][2] = (i & 4) ? hz : -hz;
+        }
+        count = 8;
+    }
+    for (int i = 0; i < count; i++)
+        s.corners[i] = v3add(s.c, collideToWorldDir(s, v3(local[i][0], local[i][1], local[i][2])));
+    s.cornerCount = count;
 }
 
 static void collideAddStatic(Part *p) {
