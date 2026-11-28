@@ -16,3 +16,9 @@
 C_Engine/Makefiles/build_ds
 C_Engine/Makefiles/build_pc
 
+
+# Built PC binary
+C_Engine/Makefiles/build_pc/main
+# Place files are their authors' work: keep them local, never commit them
+*.rbxl
+*.rbxlx

@@ -5,7 +5,7 @@
 #include "CoreEngine/gameGlobalVariables.h"
 #include "CoreEngine/mathHelper.h"
 #include "CoreEngine/timing.h"
-#include "ThirdParty/xml/include/xml.h"
+// (XML is parsed by rbxl_xmlstream.h)
 
 // Physics
 #include "ThirdParty/TinyPhysicsEngine/tinyphysicsengine.h"

@@ -1,6 +1,7 @@
 #include <stdio.h>
 
 #include "./importantIncludes.h"
+#include "./CoreEngine/Debug/dumpTree.h"
 Node *dataModel, *characterModel;
 
 int main(int argc, char *argv[])
@@ -24,6 +25,7 @@ int main(int argc, char *argv[])
             print_message("Loading...\n");
             loadFiles(&dataModel, &characterModel, argc, argv);
             print_message("Done.\n");
+            obDumpIfAsked(dataModel);
         }
 
         initOpenGL();
