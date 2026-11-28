@@ -99,8 +99,17 @@ struct TransPart {
     int first[MAT_COUNT], count[MAT_COUNT];     // vertex ranges in BatchWorld::transLists
 };
 
+// Where a baked part's triangles are, so it can be blanked when a script starts
+// changing it (it is then drawn per frame instead) without a rebuild.
+struct BakedRange {
+    int chunk;                  // opaque chunk, or -1
+    int trans;                  // index in transParts, or -1
+    int first[MAT_COUNT], count[MAT_COUNT];
+};
+
 struct BatchWorld {
     std::vector<BatchChunk> chunks;
+    std::unordered_map<Part*, BakedRange> baked;
     MatLists transLists;
     std::vector<TransPart> transParts;
     std::map<GLuint, std::vector<BVtx> > decals;    // static decals by texture
@@ -242,6 +251,7 @@ static void batchAddTree(Node *n, std::unordered_map<long long, int> &index) {
         float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
         bool transparent = rgba[3] < 255;
         MatLists *dst;
+        int chunkIndex = -1;
         if (transparent) {
             dst = &batchWorld.transLists;
         } else {
@@ -260,6 +270,7 @@ static void batchAddTree(Node *n, std::unordered_map<long long, int> &index) {
                 ci = it->second;
             }
             dst = &batchWorld.chunks[ci].opaque;
+            chunkIndex = ci;
         }
         ShapeBuckets buckets;
         size_t before[MAT_COUNT];
@@ -273,6 +284,14 @@ static void batchAddTree(Node *n, std::unordered_map<long long, int> &index) {
                 }
             }
         }
+        BakedRange br;
+        br.chunk = chunkIndex;
+        br.trans = transparent ? (int)batchWorld.transParts.size() : -1;
+        for (int m = 0; m < MAT_COUNT; m++) {
+            br.first[m] = (int)before[m];
+            br.count[m] = (int)(dst->m[m].size() - before[m]);
+        }
+        batchWorld.baked[p] = br;
         if (transparent) {
             TransPart tp;
             for (int k = 0; k < 3; k++) { tp.lo[k] = lo[k]; tp.hi[k] = hi[k]; }
@@ -327,12 +346,83 @@ static void batchUpload(MatLists &l) {
 }
 #endif
 
+// Ranges of GPU buffers to blank, gathered during a frame and uploaded together
+// before drawing: one update per merged run instead of one per part (each
+// update can stall the GPU on the N900's SGX).
+struct PendingHide { GLuint vbo; int first, count; };
+static std::vector<PendingHide> batchPendingHides;
+
+static void batchFlushHides() {
+#ifdef OB_GLES
+    if (batchPendingHides.empty()) return;
+    std::sort(batchPendingHides.begin(), batchPendingHides.end(), [](const PendingHide &a, const PendingHide &b) {
+        return a.vbo != b.vbo ? a.vbo < b.vbo : a.first < b.first;
+    });
+    static std::vector<GVtx> zeros;
+    size_t i = 0;
+    while (i < batchPendingHides.size()) {
+        GLuint vbo = batchPendingHides[i].vbo;
+        int first = batchPendingHides[i].first, end = first + batchPendingHides[i].count;
+        size_t j = i + 1;
+        // Merge runs that touch or are close (rewriting a few live vertices with
+        // zeros would hide them, so only merge exact neighbours and overlaps)
+        while (j < batchPendingHides.size() && batchPendingHides[j].vbo == vbo && batchPendingHides[j].first <= end) {
+            int e = batchPendingHides[j].first + batchPendingHides[j].count;
+            if (e > end) end = e;
+            j++;
+        }
+        if (zeros.size() < (size_t)(end - first)) {
+            zeros.resize(end - first);
+            memset(zeros.data(), 0, zeros.size() * sizeof(GVtx));
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferSubData(GL_ARRAY_BUFFER, first * sizeof(GVtx), (end - first) * sizeof(GVtx), zeros.data());
+        i = j;
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    batchPendingHides.clear();
+#endif
+}
+
+// Blank a baked part's triangles (they collapse to a point) so the part can be
+// drawn per frame instead. No rebuild; the buffer update happens before the
+// next draw (batchFlushHides).
+static void batchHidePart(Part *p) {
+    std::unordered_map<Part*, BakedRange>::iterator it = batchWorld.baked.find(p);
+    if (it == batchWorld.baked.end()) return;
+    BakedRange r = it->second;
+    batchWorld.baked.erase(it);
+    if (r.trans >= 0) {
+        TransPart &t = batchWorld.transParts[r.trans];
+        for (int m = 0; m < MAT_COUNT; m++) t.count[m] = 0;
+        return;
+    }
+    if (r.chunk < 0) return;
+    MatLists &l = batchWorld.chunks[r.chunk].opaque;
+    for (int m = 0; m < MAT_COUNT; m++) {
+        if (!r.count[m]) continue;
+#ifdef OB_GLES
+        if (l.vbo[m]) {
+            PendingHide h = {l.vbo[m], r.first[m], r.count[m]};
+            batchPendingHides.push_back(h);
+            continue;
+        }
+#endif
+        for (int i = 0; i < r.count[m]; i++) {
+            BVtx &v = l.m[m][r.first[m] + i];
+            v.p[0] = v.p[1] = v.p[2] = 0;
+        }
+    }
+}
+
 // Bake every part that is not simulated.
 static void batchBuild(Node *dataModel) {
     batchWorld.chunks.clear();
     batchWorld.decals.clear();
     batchWorld.transLists = MatLists();
     batchWorld.transParts.clear();
+    batchWorld.baked.clear();
+    batchPendingHides.clear();         // their buffers are being replaced
     batchHiddenFaces = 0;
     occluders.clear();
     occGrid.clear();
@@ -601,6 +691,7 @@ static float batchEye[3];
 // Draw the static world's opaque parts and decals. eye is the camera position
 // (for distance culling). Call batchDrawTransparent() later in the frame.
 static void batchDrawOpaque(const float eye[3]) {
+    batchFlushHides();
     batchFrustum = frustumFromGL();
     batchEye[0] = eye[0]; batchEye[1] = eye[1]; batchEye[2] = eye[2];
     batchWorld.lastChunksDrawn = 0;

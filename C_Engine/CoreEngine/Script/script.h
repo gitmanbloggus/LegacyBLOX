@@ -15,8 +15,9 @@
     - Instances are userdata. Indexing looks up, in order: property, method,
       event, child with that name, then the same name with a capital first
       letter (so script.parent works), else "X is not a valid member of Y".
-    - Changes scripts make to parts set scriptWorldDirty; the game rebuilds
-      the static world from it (see gameUpdate).
+    - Changes scripts make to parts (properties, parent, new parts, moves)
+      go to scriptOnPartsChanged: the game draws those parts live and bakes
+      them back into the static world once scripts leave them alone.
 */
 
 #ifndef _SCRIPT_H_
@@ -34,6 +35,7 @@ extern "C" {
 #include <string>
 #include <vector>
 #include <map>
+#include <unordered_map>
 
 #define SCRIPT_MIN_WAIT     (1.0 / 30.0)    // wait() with no time: one 2007 heartbeat
 #define SCRIPT_TIME_BUDGET  0.004           // seconds of script time per frame before resuming waits next frame
@@ -67,12 +69,14 @@ struct ScriptRuntime {
     double time = 0;
     std::vector<WaitingThread> waiting;
     std::vector<Connection> connections;
+    std::unordered_map<Node*, std::vector<int> > connectionsByNode;   // indexes into connections
     int nextConnection = 1;
     int scriptsRun = 0, errors = 0;
 };
 
 static ScriptRuntime scripts;
-static bool scriptWorldDirty = false;       // a script changed parts of the static world
+// Called with an instance (and everything under it) a script changed in the world.
+static void (*scriptOnPartsChanged)(Node *n) = nullptr;
 static Node *scriptCharacter = nullptr;      // the local character model (set by the game)
 static void (*scriptTeleportCharacter)(double x, double y, double z) = nullptr;
 
@@ -99,8 +103,15 @@ static bool inWorld(Node *n) {
     return false;
 }
 
-static void markDirty(Node *n) {
-    if (inWorld(n) || dynamic_cast<Part*>(n)) scriptWorldDirty = true;
+// OB_SCRIPTLOG=1: log what makes scripts dirty the world (for finding lag)
+static bool scriptLogDirty = getenv("OB_SCRIPTLOG") != nullptr;
+static std::map<std::string, int> scriptDirtyReasons;
+
+static void markDirty(Node *n, const char *why = "parent") {
+    if (inWorld(n)) {
+        if (scriptOnPartsChanged) scriptOnPartsChanged(n);
+        if (scriptLogDirty) scriptDirtyReasons[std::string(why) + " " + n->name]++;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -119,20 +130,31 @@ struct LBrickColor { int number; };
 #define MT_SIGNAL "RBXScriptSignal"
 #define MT_CONNECTION "RBXScriptConnection"
 
+// Registry references to the metatables, for fast type checks (no lookup by name)
+static int metaRefVec3 = LUA_NOREF, metaRefInstance = LUA_NOREF;
+
+static inline bool hasMeta(lua_State *L, int i, int ref) {
+    if (!lua_getmetatable(L, i)) return false;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+    bool ok = lua_rawequal(L, -1, -2) != 0;
+    lua_pop(L, 2);
+    return ok;
+}
+
 static void pushVec3(lua_State *L, double x, double y, double z) {
     LVec3 *v = (LVec3 *)lua_newuserdata(L, sizeof(LVec3));
     v->x = x; v->y = y; v->z = z;
     luaL_getmetatable(L, MT_VECTOR3);
     lua_setmetatable(L, -2);
 }
-static LVec3 *checkVec3(lua_State *L, int i) { return (LVec3 *)luaL_checkudata(L, i, MT_VECTOR3); }
 static LVec3 *toVec3(lua_State *L, int i) {
     void *p = lua_touserdata(L, i);
-    if (!p || !lua_getmetatable(L, i)) return nullptr;
-    luaL_getmetatable(L, MT_VECTOR3);
-    bool ok = lua_rawequal(L, -1, -2);
-    lua_pop(L, 2);
-    return ok ? (LVec3 *)p : nullptr;
+    return (p && hasMeta(L, i, metaRefVec3)) ? (LVec3 *)p : nullptr;
+}
+static LVec3 *checkVec3(lua_State *L, int i) {
+    LVec3 *v = toVec3(L, i);
+    if (!v) luaL_typerror(L, i, MT_VECTOR3);
+    return v;
 }
 
 static LCFrame cframeIdentity() {
@@ -384,8 +406,20 @@ static void pushInstance(lua_State *L, Node *n) {
 
 static Node *toInstance(lua_State *L, int i) {
     if (lua_isnil(L, i)) return nullptr;
-    Node **u = (Node **)luaL_checkudata(L, i, MT_INSTANCE);
-    return *u;
+    void *p = lua_touserdata(L, i);
+    if (!p || !hasMeta(L, i, metaRefInstance)) luaL_typerror(L, i, "Instance");
+    return *(Node **)p;
+}
+
+enum NodeKind { K_NODE, K_PART, K_SCRIPT, K_TEXT, K_VALUE, K_HUMANOID, K_PLAYER };
+// The class, worked out once per object (dynamic_cast is slow on the N900's ARM)
+static inline int nodeKind(Node *n) {
+    if (n->scriptKind < 0) {
+        n->scriptKind = dynamic_cast<Part*>(n) ? K_PART : dynamic_cast<ScriptNode*>(n) ? K_SCRIPT :
+                        dynamic_cast<TextNode*>(n) ? K_TEXT : dynamic_cast<ValueNode*>(n) ? K_VALUE :
+                        dynamic_cast<HumanoidNode*>(n) ? K_HUMANOID : dynamic_cast<PlayerNode*>(n) ? K_PLAYER : K_NODE;
+    }
+    return n->scriptKind;
 }
 
 static const char *className(Node *n) { return n->type[0] ? n->type : "Instance"; }
@@ -536,7 +570,7 @@ static int mMoveTo(lua_State *L) {
         parts[i]->cf.Y += (float)(t->y - c[1]);
         parts[i]->cf.Z += (float)(t->z - c[2]);
     }
-    markDirty(n);
+    markDirty(n, "MoveTo");
     return 0;
 }
 static int mDebrisAddItem(lua_State *L);
@@ -564,6 +598,7 @@ static int sigConnect(lua_State *L) {
     c.event = s->event;
     c.funcRef = luaL_ref(L, LUA_REGISTRYINDEX);
     c.connected = true;
+    scripts.connectionsByNode[c.node].push_back((int)scripts.connections.size());
     scripts.connections.push_back(c);
     LConnection *lc = (LConnection *)lua_newuserdata(L, sizeof(LConnection));
     lc->id = c.id;
@@ -594,9 +629,12 @@ static bool resumeThread(lua_State *thread, int nargs, const char *where);
 template <typename PushArg>
 static void fireEventWith(Node *n, int event, PushArg pushArg) {
     if (!scripts.L) return;
-    for (size_t i = 0; i < scripts.connections.size(); i++) {
-        Connection c = scripts.connections[i];      // copy: handlers may connect more
-        if (!c.connected || c.node != n || c.event != event) continue;
+    std::unordered_map<Node*, std::vector<int> >::iterator it = scripts.connectionsByNode.find(n);
+    if (it == scripts.connectionsByNode.end()) return;
+    std::vector<int> list = it->second;             // copy: handlers may connect more
+    for (size_t li = 0; li < list.size(); li++) {
+        Connection c = scripts.connections[list[li]];
+        if (!c.connected || c.event != event) continue;
         lua_State *th = lua_newthread(scripts.L);
         int ref = luaL_ref(scripts.L, LUA_REGISTRYINDEX);
         lua_rawgeti(th, LUA_REGISTRYINDEX, c.funcRef);
@@ -610,115 +648,169 @@ static void fireEventString(Node *n, int event, const char *arg) {
     fireEventWith(n, event, [&](lua_State *th) { lua_pushstring(th, arg); });
 }
 
-// Properties
-static bool getProperty(lua_State *L, Node *n, const char *k) {
-    if (!strcmp(k, "Name")) { lua_pushstring(L, n->name); return true; }
-    if (!strcmp(k, "ClassName") || !strcmp(k, "className")) { lua_pushstring(L, className(n)); return true; }
-    if (!strcmp(k, "Parent")) { pushInstance(L, n->parent); return true; }
-    if (!strcmp(k, "Archivable") || !strcmp(k, "archivable")) { lua_pushboolean(L, 1); return true; }
-    if (Part *p = dynamic_cast<Part*>(n)) {
-        if (!strcmp(k, "Position")) { pushVec3(L, p->cf.X, p->cf.Y, p->cf.Z); return true; }
-        if (!strcmp(k, "Size") || !strcmp(k, "size")) { pushVec3(L, p->scale.x, p->scale.y, p->scale.z); return true; }
-        if (!strcmp(k, "CFrame")) { LCFrame c; partToCFrame(p, c); pushCFrame(L, c); return true; }
-        if (!strcmp(k, "BrickColor")) { pushBrickColor(L, p->color); return true; }
-        if (!strcmp(k, "Transparency")) { lua_pushnumber(L, p->transparency); return true; }
-        if (!strcmp(k, "Reflectance")) { lua_pushnumber(L, 0); return true; }
-        if (!strcmp(k, "Anchored")) { lua_pushboolean(L, p->anchored); return true; }
-        if (!strcmp(k, "CanCollide")) { lua_pushboolean(L, p->canCollide); return true; }
-        if (!strcmp(k, "Locked")) { lua_pushboolean(L, p->locked); return true; }
-        if (!strcmp(k, "Velocity") || !strcmp(k, "RotVelocity")) { pushVec3(L, 0, 0, 0); return true; }
-    }
-    if (ScriptNode *s = dynamic_cast<ScriptNode*>(n))
-        if (!strcmp(k, "Disabled")) { lua_pushboolean(L, s->disabled); return true; }
-    if (TextNode *t = dynamic_cast<TextNode*>(n))
-        if (!strcmp(k, "Text")) { lua_pushstring(L, t->text.c_str()); return true; }
-    if (ValueNode *v = dynamic_cast<ValueNode*>(n)) {
-        if (!strcmp(k, "Value")) {
-            if (v->kind == VALUE_STRING) lua_pushstring(L, v->str.c_str());
-            else if (v->kind == VALUE_BOOL) lua_pushboolean(L, v->number != 0);
-            else if (v->kind == VALUE_OBJECT) pushInstance(L, v->object);
-            else lua_pushnumber(L, v->number);
-            return true;
-        }
-    }
-    if (HumanoidNode *h = dynamic_cast<HumanoidNode*>(n)) {
-        if (!strcmp(k, "Health")) { lua_pushnumber(L, h->health); return true; }
-        if (!strcmp(k, "MaxHealth")) { lua_pushnumber(L, h->maxHealth); return true; }
-        if (!strcmp(k, "WalkSpeed")) { lua_pushnumber(L, h->walkSpeed); return true; }
-    }
-    if (PlayerNode *pl = dynamic_cast<PlayerNode*>(n)) {
-        if (!strcmp(k, "Character")) { pushInstance(L, pl->character); return true; }
-        if (!strcmp(k, "DataReady")) { lua_pushboolean(L, 1); return true; }     // solo: always ready
-        if (!strcmp(k, "userId") || !strcmp(k, "UserId")) { lua_pushinteger(L, pl->userId); return true; }
-    }
-    if (n == scripts.players && !strcmp(k, "LocalPlayer")) {
-        pushInstance(L, findChildOfType(n, "Player"));
-        return true;
-    }
-    if (n == scripts.game && !strcmp(k, "Workspace")) { pushInstance(L, scripts.workspace); return true; }
-    return false;
+// Members: every name scripts can index is looked up once in a hash table
+enum PropId {
+    P_NONE, P_NAME, P_CLASSNAME, P_PARENT, P_ARCHIVABLE, P_POSITION, P_SIZE, P_CFRAME, P_BRICKCOLOR,
+    P_TRANSPARENCY, P_REFLECTANCE, P_ANCHORED, P_CANCOLLIDE, P_LOCKED, P_VELOCITY, P_ROTVELOCITY,
+    P_SURFACE, P_DISABLED, P_TEXT, P_VALUE, P_HEALTH, P_MAXHEALTH, P_WALKSPEED, P_CHARACTER,
+    P_DATAREADY, P_USERID, P_LOCALPLAYER, P_WORKSPACE
+};
+enum MemberType { M_PROP, M_METHOD, M_EVENT };
+struct Member { int type, id; };
+
+static const std::unordered_map<std::string, Member> &memberTable() {
+    static std::unordered_map<std::string, Member> t;
+    if (!t.empty()) return t;
+    const struct { const char *name; int id; } props[] = {
+        {"Name", P_NAME}, {"ClassName", P_CLASSNAME}, {"className", P_CLASSNAME}, {"Parent", P_PARENT},
+        {"Archivable", P_ARCHIVABLE}, {"archivable", P_ARCHIVABLE}, {"Position", P_POSITION}, {"Size", P_SIZE},
+        {"size", P_SIZE}, {"CFrame", P_CFRAME}, {"BrickColor", P_BRICKCOLOR}, {"Transparency", P_TRANSPARENCY},
+        {"Reflectance", P_REFLECTANCE}, {"Anchored", P_ANCHORED}, {"CanCollide", P_CANCOLLIDE}, {"Locked", P_LOCKED},
+        {"Velocity", P_VELOCITY}, {"RotVelocity", P_ROTVELOCITY}, {"TopSurface", P_SURFACE},
+        {"BottomSurface", P_SURFACE}, {"LeftSurface", P_SURFACE}, {"RightSurface", P_SURFACE},
+        {"FrontSurface", P_SURFACE}, {"BackSurface", P_SURFACE}, {"Disabled", P_DISABLED}, {"Text", P_TEXT},
+        {"Value", P_VALUE}, {"Health", P_HEALTH}, {"MaxHealth", P_MAXHEALTH}, {"WalkSpeed", P_WALKSPEED},
+        {"Character", P_CHARACTER}, {"DataReady", P_DATAREADY}, {"userId", P_USERID}, {"UserId", P_USERID},
+        {"LocalPlayer", P_LOCALPLAYER}, {"Workspace", P_WORKSPACE}, {nullptr, 0}};
+    for (int i = 0; props[i].name; i++) t[props[i].name] = Member{M_PROP, props[i].id};
+    for (int i = 0; instanceMethods[i].name; i++) t[instanceMethods[i].name] = Member{M_METHOD, i};
+    for (int e = 0; e < EV_COUNT; e++) t[scriptEventNames[e]] = Member{M_EVENT, e};
+    return t;
 }
 
-static bool setProperty(lua_State *L, Node *n, const char *k) {
-    if (!strcmp(k, "Name")) {
-        snprintf(n->name, sizeof(n->name), "%s", luaL_checkstring(L, 3));
-        return true;
+static const Member *findMember(const char *k) {
+    const std::unordered_map<std::string, Member> &t = memberTable();
+    std::unordered_map<std::string, Member>::const_iterator it = t.find(k);
+    return it == t.end() ? nullptr : &it->second;
+}
+
+static bool getProperty(lua_State *L, Node *n, int id) {
+    int kind = nodeKind(n);
+    switch (id) {
+        case P_NAME: lua_pushstring(L, n->name); return true;
+        case P_CLASSNAME: lua_pushstring(L, className(n)); return true;
+        case P_PARENT: pushInstance(L, n->parent); return true;
+        case P_ARCHIVABLE: lua_pushboolean(L, 1); return true;
+        case P_WORKSPACE: if (n != scripts.game) return false; pushInstance(L, scripts.workspace); return true;
+        case P_LOCALPLAYER: if (n != scripts.players) return false; pushInstance(L, findChildOfType(n, "Player")); return true;
     }
-    if (!strcmp(k, "Parent")) { setParent(n, toInstance(L, 3)); return true; }
-    if (Part *p = dynamic_cast<Part*>(n)) {
-        bool changed = true;
-        if (!strcmp(k, "Position")) { LVec3 *v = checkVec3(L, 3); p->cf.X = (float)v->x; p->cf.Y = (float)v->y; p->cf.Z = (float)v->z; }
-        else if (!strcmp(k, "Size") || !strcmp(k, "size")) {
-            LVec3 *v = checkVec3(L, 3);
-            p->scale.x = (float)fmax(v->x, 0.2); p->scale.y = (float)fmax(v->y, 0.2); p->scale.z = (float)fmax(v->z, 0.2);
+    if (kind == K_PART) {
+        Part *p = static_cast<Part*>(n);
+        switch (id) {
+            case P_POSITION: pushVec3(L, p->cf.X, p->cf.Y, p->cf.Z); return true;
+            case P_SIZE: pushVec3(L, p->scale.x, p->scale.y, p->scale.z); return true;
+            case P_CFRAME: { LCFrame c; partToCFrame(p, c); pushCFrame(L, c); return true; }
+            case P_BRICKCOLOR: pushBrickColor(L, p->color); return true;
+            case P_TRANSPARENCY: lua_pushnumber(L, p->transparency); return true;
+            case P_REFLECTANCE: lua_pushnumber(L, 0); return true;
+            case P_ANCHORED: lua_pushboolean(L, p->anchored); return true;
+            case P_CANCOLLIDE: lua_pushboolean(L, p->canCollide); return true;
+            case P_LOCKED: lua_pushboolean(L, p->locked); return true;
+            case P_VELOCITY: case P_ROTVELOCITY: pushVec3(L, 0, 0, 0); return true;
+            case P_SURFACE: lua_pushinteger(L, 0); return true;
         }
-        else if (!strcmp(k, "CFrame")) cframeToPart(*checkCFrame(L, 3), p);
-        else if (!strcmp(k, "BrickColor")) p->color = ((LBrickColor *)luaL_checkudata(L, 3, MT_BRICKCOLOR))->number;
-        else if (!strcmp(k, "Transparency")) p->transparency = (float)luaL_checknumber(L, 3);
-        else if (!strcmp(k, "Anchored")) p->anchored = lua_toboolean(L, 3) != 0;
-        else if (!strcmp(k, "CanCollide")) p->canCollide = lua_toboolean(L, 3) != 0;
-        else if (!strcmp(k, "Locked")) p->locked = lua_toboolean(L, 3) != 0;
-        else if (!strcmp(k, "Reflectance") || !strcmp(k, "Velocity") || !strcmp(k, "RotVelocity") ||
-                 !strcmp(k, "TopSurface") || !strcmp(k, "BottomSurface")) { /* not modelled yet */ }
-        else changed = false;
-        if (changed) { markDirty(p); fireEventString(p, EV_CHANGED, k); return true; }
+        return false;
     }
-    if (ScriptNode *s = dynamic_cast<ScriptNode*>(n))
-        if (!strcmp(k, "Disabled")) { s->disabled = lua_toboolean(L, 3) != 0; return true; }
-    if (TextNode *t = dynamic_cast<TextNode*>(n))
-        if (!strcmp(k, "Text")) { t->text = luaL_checkstring(L, 3); return true; }
-    if (ValueNode *v = dynamic_cast<ValueNode*>(n)) {
-        if (!strcmp(k, "Value")) {
-            if (v->kind == VALUE_STRING) v->str = luaL_checkstring(L, 3);
-            else if (v->kind == VALUE_BOOL) v->number = lua_toboolean(L, 3);
-            else if (v->kind == VALUE_OBJECT) v->object = toInstance(L, 3);
-            else { v->number = luaL_checknumber(L, 3); if (v->integer) v->number = floor(v->number + 0.5); }
-            fireEventString(v, EV_CHANGED, "Value");
-            return true;
+    switch (kind) {
+        case K_SCRIPT: if (id == P_DISABLED) { lua_pushboolean(L, static_cast<ScriptNode*>(n)->disabled); return true; } break;
+        case K_TEXT: if (id == P_TEXT) { lua_pushstring(L, static_cast<TextNode*>(n)->text.c_str()); return true; } break;
+        case K_VALUE:
+            if (id == P_VALUE) {
+                ValueNode *v = static_cast<ValueNode*>(n);
+                if (v->kind == VALUE_STRING) lua_pushstring(L, v->str.c_str());
+                else if (v->kind == VALUE_BOOL) lua_pushboolean(L, v->number != 0);
+                else if (v->kind == VALUE_OBJECT) pushInstance(L, v->object);
+                else lua_pushnumber(L, v->number);
+                return true;
+            }
+            break;
+        case K_HUMANOID: {
+            HumanoidNode *h = static_cast<HumanoidNode*>(n);
+            if (id == P_HEALTH) { lua_pushnumber(L, h->health); return true; }
+            if (id == P_MAXHEALTH) { lua_pushnumber(L, h->maxHealth); return true; }
+            if (id == P_WALKSPEED) { lua_pushnumber(L, h->walkSpeed); return true; }
+            break;
         }
-    }
-    if (HumanoidNode *h = dynamic_cast<HumanoidNode*>(n)) {
-        if (!strcmp(k, "Health")) {
-            float before = h->health;
-            h->health = (float)fmax(0.0, fmin(luaL_checknumber(L, 3), (double)h->maxHealth));
-            if (before > 0 && h->health <= 0) fireEvent(h, EV_DIED, nullptr);
-            return true;
+        case K_PLAYER: {
+            PlayerNode *pl = static_cast<PlayerNode*>(n);
+            if (id == P_CHARACTER) { pushInstance(L, pl->character); return true; }
+            if (id == P_DATAREADY) { lua_pushboolean(L, 1); return true; }     // solo: always ready
+            if (id == P_USERID) { lua_pushinteger(L, pl->userId); return true; }
+            break;
         }
-        if (!strcmp(k, "MaxHealth")) { h->maxHealth = (float)luaL_checknumber(L, 3); return true; }
-        if (!strcmp(k, "WalkSpeed")) { h->walkSpeed = (float)luaL_checknumber(L, 3); return true; }
     }
     return false;
 }
 
+static bool setProperty(lua_State *L, Node *n, int id, const char *k) {
+    int kind = nodeKind(n);
+    if (id == P_NAME) { snprintf(n->name, sizeof(n->name), "%s", luaL_checkstring(L, 3)); return true; }
+    if (id == P_PARENT) { setParent(n, toInstance(L, 3)); return true; }
+    if (kind == K_PART) {
+        Part *p = static_cast<Part*>(n);
+        switch (id) {
+            case P_POSITION: { LVec3 *v = checkVec3(L, 3); p->cf.X = (float)v->x; p->cf.Y = (float)v->y; p->cf.Z = (float)v->z; break; }
+            case P_SIZE: {
+                LVec3 *v = checkVec3(L, 3);
+                p->scale.x = (float)fmax(v->x, 0.2); p->scale.y = (float)fmax(v->y, 0.2); p->scale.z = (float)fmax(v->z, 0.2);
+                break;
+            }
+            case P_CFRAME: cframeToPart(*checkCFrame(L, 3), p); break;
+            case P_BRICKCOLOR: p->color = ((LBrickColor *)luaL_checkudata(L, 3, MT_BRICKCOLOR))->number; break;
+            case P_TRANSPARENCY: p->transparency = (float)luaL_checknumber(L, 3); break;
+            case P_ANCHORED: p->anchored = lua_toboolean(L, 3) != 0; break;
+            case P_CANCOLLIDE: p->canCollide = lua_toboolean(L, 3) != 0; break;
+            case P_LOCKED: p->locked = lua_toboolean(L, 3) != 0; return true;
+            case P_REFLECTANCE: case P_VELOCITY: case P_ROTVELOCITY: case P_SURFACE:
+                return true;     // not modelled yet: accepted, nothing changes, nothing to redraw
+            default: return false;
+        }
+        markDirty(p, k);
+        fireEventString(p, EV_CHANGED, k);
+        return true;
+    }
+    switch (kind) {
+        case K_SCRIPT: if (id == P_DISABLED) { static_cast<ScriptNode*>(n)->disabled = lua_toboolean(L, 3) != 0; return true; } break;
+        case K_TEXT: if (id == P_TEXT) { static_cast<TextNode*>(n)->text = luaL_checkstring(L, 3); return true; } break;
+        case K_VALUE:
+            if (id == P_VALUE) {
+                ValueNode *v = static_cast<ValueNode*>(n);
+                if (v->kind == VALUE_STRING) v->str = luaL_checkstring(L, 3);
+                else if (v->kind == VALUE_BOOL) v->number = lua_toboolean(L, 3);
+                else if (v->kind == VALUE_OBJECT) v->object = toInstance(L, 3);
+                else { v->number = luaL_checknumber(L, 3); if (v->integer) v->number = floor(v->number + 0.5); }
+                fireEventString(v, EV_CHANGED, "Value");
+                return true;
+            }
+            break;
+        case K_HUMANOID: {
+            HumanoidNode *h = static_cast<HumanoidNode*>(n);
+            if (id == P_HEALTH) {
+                float before = h->health;
+                h->health = (float)fmax(0.0, fmin(luaL_checknumber(L, 3), (double)h->maxHealth));
+                if (before > 0 && h->health <= 0) fireEvent(h, EV_DIED, nullptr);
+                return true;
+            }
+            if (id == P_MAXHEALTH) { h->maxHealth = (float)luaL_checknumber(L, 3); return true; }
+            if (id == P_WALKSPEED) { h->walkSpeed = (float)luaL_checknumber(L, 3); return true; }
+            break;
+        }
+    }
+    return false;
+}
+
+// 2007 lookup order: property, method, event, child with that name.
 static int instIndexName(lua_State *L, Node *n, const char *k) {
-    if (getProperty(L, n, k)) return 1;
-    for (int i = 0; instanceMethods[i].name; i++)
-        if (!strcmp(instanceMethods[i].name, k)) { lua_pushcfunction(L, instanceMethods[i].fn); return 1; }
-    for (int e = 0; e < EV_COUNT; e++) {
-        if (!strcmp(scriptEventNames[e], k)) {
-            LSignal *s = (LSignal *)lua_newuserdata(L, sizeof(LSignal));
-            s->node = n;
-            s->event = e;
+    if (const Member *m = findMember(k)) {
+        if (m->type == M_PROP) {
+            if (getProperty(L, n, m->id)) return 1;
+        } else if (m->type == M_METHOD) {
+            lua_pushcfunction(L, instanceMethods[m->id].fn);
+            return 1;
+        } else {
+            LSignal *sg = (LSignal *)lua_newuserdata(L, sizeof(LSignal));
+            sg->node = n;
+            sg->event = m->id;
             luaL_getmetatable(L, MT_SIGNAL);
             lua_setmetatable(L, -2);
             return 1;
@@ -726,6 +818,11 @@ static int instIndexName(lua_State *L, Node *n, const char *k) {
     }
     if (Node *c = findChildNamed(n, k)) { pushInstance(L, c); return 1; }
     return 0;
+}
+
+static bool instSetName(lua_State *L, Node *n, const char *k) {
+    const Member *m = findMember(k);
+    return m && m->type == M_PROP && setProperty(L, n, m->id, k);
 }
 
 static int instIndex(lua_State *L) {
@@ -744,11 +841,11 @@ static int instIndex(lua_State *L) {
 static int instNewIndex(lua_State *L) {
     Node *n = toInstance(L, 1);
     const char *k = luaL_checkstring(L, 2);
-    if (setProperty(L, n, k)) return 0;
+    if (instSetName(L, n, k)) return 0;
     if (k[0] >= 'a' && k[0] <= 'z') {
         std::string cap = k;
         cap[0] = (char)(cap[0] - 'a' + 'A');
-        if (setProperty(L, n, cap.c_str())) return 0;
+        if (instSetName(L, n, cap.c_str())) return 0;
     }
     return luaL_error(L, "%s is not a valid member of %s", k, className(n));
 }
@@ -960,6 +1057,10 @@ static void scriptInit(Node *game, Node *workspace) {
     registerMeta(L, MT_INSTANCE, instMeta);
     registerMeta(L, MT_SIGNAL, sigMeta);
     registerMeta(L, MT_CONNECTION, connMeta);
+    luaL_getmetatable(L, MT_VECTOR3);
+    metaRefVec3 = luaL_ref(L, LUA_REGISTRYINDEX);
+    luaL_getmetatable(L, MT_INSTANCE);
+    metaRefInstance = luaL_ref(L, LUA_REGISTRYINDEX);
 
     static const luaL_Reg vecLib[] = {{"new", vecNew}, {nullptr, nullptr}};
     static const luaL_Reg cfLib[] = {{"new", cfNew}, {"Angles", cfAngles}, {"fromEulerAnglesXYZ", cfAngles}, {nullptr, nullptr}};
@@ -1033,7 +1134,24 @@ static void scriptStep(double dt) {
         } else {                                     // a new thread from delay/spawn/Debris
             nargs = lua_gettop(w.thread) - 1;
         }
+        double r0 = scriptLogDirty ? platformTime() : 0;
+        char from[160] = "";
+        if (scriptLogDirty) {
+            lua_Debug ar;
+            if (lua_getstack(w.thread, 1, &ar) && lua_getinfo(w.thread, "Sl", &ar))
+                snprintf(from, sizeof(from), "%s:%d", ar.short_src, ar.currentline);
+        }
         resumeThread(w.thread, nargs, "wait");
+        if (scriptLogDirty) {
+            double ms = (platformTime() - r0) * 1000;
+            if (ms > 20) {
+                char to[160] = "finished";
+                lua_Debug ar;
+                if (lua_status(w.thread) == LUA_YIELD && lua_getstack(w.thread, 1, &ar) && lua_getinfo(w.thread, "Sl", &ar))
+                    snprintf(to, sizeof(to), "%s:%d", ar.short_src, ar.currentline);
+                print_message("Scripts: %.1f ms from %s to %s\n", ms, from[0] ? from : "start", to);
+            }
+        }
         luaL_unref(scripts.L, LUA_REGISTRYINDEX, w.ref);
     }
 }

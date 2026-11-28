@@ -481,6 +481,8 @@ static void physicsFindContacts() {
                 collideQuery(s.c, s.bound, scratch);
                 for (size_t k = 0; k < scratch.size(); k++)
                     physicsCollideShapes((int)ai, s, collideWorld.shapes[scratch[k]]);
+                for (size_t k = 0; k < collideWorld.scripted.size(); k++)       // parts scripts are moving
+                    physicsCollideShapes((int)ai, s, collideWorld.scripted[k]);
             }
         }
         // Against other bodies: whole-body bounding spheres first

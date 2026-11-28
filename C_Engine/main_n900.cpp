@@ -157,7 +157,9 @@ int main(int argc, char **argv) {
     double last = platformTime(), reportAt = last + 5;
     double frameTime = 0;
     int frames = 0;
+    double quitAt = getenv("OB_QUITAFTER") ? platformTime() + atof(getenv("OB_QUITAFTER")) : 0;   // debug: clean exit (profiling)
     while (!plat.quit && !app.quit) {
+        if (quitAt && platformTime() >= quitAt) break;
         platformPollEvents();
         double now = platformTime();
         float dt = (float)(now - last);

@@ -81,6 +81,7 @@ public:
     bool raycastAble = true; // Blockland Specific, ROBLOX Levels will ignore this
     bool canCollide = true;
     bool visible = true;
+    signed char scriptKind = -1;    // the script runtime's cached class (see nodeKind in script.h)
 
     void SetParent(Node *newParent)
     {
@@ -133,6 +134,8 @@ public:
     CFrame cf = {0,0,0, 1,0,0, 0,1,0, 0,0,1};
     unsigned char surface[6] = {SURF_SMOOTH, SURF_STUDS, SURF_SMOOTH, SURF_SMOOTH, SURF_INLET, SURF_SMOOTH};
     bool simulated = false;     // moved by the physics each frame (not baked into the static world)
+    bool scriptDynamic = false; // being changed by scripts: drawn live until they settle
+    double scriptChangedAt = 0; // script clock time of the last change
 
     void render() {
         render_cf(cf, scale, color, transparency, shape);

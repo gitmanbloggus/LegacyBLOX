@@ -23,6 +23,7 @@
 #define OB_GL_FUNCS(X) \
     X(glBindBuffer, void, (GLenum, GLuint)) \
     X(glBufferData, void, (GLenum, GLsizeiptr, const void *, GLenum)) \
+    X(glBufferSubData, void, (GLenum, GLintptr, GLsizeiptr, const void *)) \
     X(glDeleteBuffers, void, (GLsizei, const GLuint *)) \
     X(glDepthRangef, void, (GLfloat, GLfloat)) \
     X(glGenBuffers, void, (GLsizei, GLuint *)) \
@@ -169,6 +170,7 @@ static bool glLoad() {
 #define glActiveTexture p_glActiveTexture
 #define glBindBuffer p_glBindBuffer
 #define glBufferData p_glBufferData
+#define glBufferSubData p_glBufferSubData
 #define glDeleteBuffers p_glDeleteBuffers
 #define glDepthRangef p_glDepthRangef
 #define glGenBuffers p_glGenBuffers

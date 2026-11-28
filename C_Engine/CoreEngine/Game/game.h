@@ -156,7 +156,15 @@ static Node *gameCharacterModel = nullptr;     // the character as an instance i
 static HumanoidNode *gameHumanoid = nullptr;
 static std::vector<Part*> gameTouchingBefore;
 static float gameRespawnTimer = 0;
-static float gameRebuildTimer = 0;
+
+// Parts scripts are changing: drawn and collided live every frame instead of
+// baked, so a moving or flickering part costs nothing extra. Parts that scripts
+// have left alone for a few seconds are baked back in (one rebuild, at most every
+// SCRIPTED_REBAKE_GAP seconds); parts that keep changing (rising water) stay live.
+#define SCRIPTED_SETTLE_TIME 3.0
+#define SCRIPTED_REBAKE_GAP 10.0
+static std::vector<Part*> gameScriptedParts;
+static double gameLastRebake = -1e9;
 
 // Scripts changed the static world: bake it again (render and collision).
 static void gameRebuildStatic() {
@@ -176,6 +184,76 @@ static void gameTeleportCharacter(double x, double y, double z) {
 static void markSimulated(Node *n) {
     if (Part *p = dynamic_cast<Part*>(n)) p->simulated = true;     // never baked into the static world
     for (size_t i = 0; i < n->children.size(); i++) markSimulated(n->children[i]);
+}
+
+static void gameMakeScripted(Node *n) {
+    if (Part *p = dynamic_cast<Part*>(n)) {
+        p->scriptChangedAt = scripts.time;
+        if (!p->scriptDynamic && !p->simulated) {       // physics parts are already live
+            p->scriptDynamic = true;
+            p->simulated = true;                        // the static bake skips it from now on
+            batchHidePart(p);
+            gameScriptedParts.push_back(p);
+        }
+    }
+    for (size_t i = 0; i < n->children.size(); i++) gameMakeScripted(n->children[i]);
+}
+
+static void gameScriptChanged(Node *n) {
+    gameMakeScripted(n);
+}
+
+static bool gameInWorld(Node *n) {
+    for (; n; n = n->parent) if (n == gameWorld) return true;
+    return false;
+}
+
+// Every frame: collision shapes for the scripted parts; bake them back once settled.
+static void gameUpdateScriptedParts() {
+    collideWorld.scripted.clear();
+    // Parts scripts took out of Workspace (lightning bolts, old maps) leave the list.
+    for (size_t i = 0; i < gameScriptedParts.size();) {
+        if (!gameInWorld(gameScriptedParts[i])) {
+            gameScriptedParts[i]->scriptDynamic = false;
+            gameScriptedParts[i]->simulated = false;
+            gameScriptedParts[i] = gameScriptedParts.back();
+            gameScriptedParts.pop_back();
+        } else {
+            i++;
+        }
+    }
+    if (gameScriptedParts.empty()) return;
+    if (scripts.time - gameLastRebake >= SCRIPTED_REBAKE_GAP) {
+        // Bake back the parts scripts have stopped changing
+        size_t settled = 0;
+        for (size_t i = 0; i < gameScriptedParts.size(); i++)
+            if (scripts.time - gameScriptedParts[i]->scriptChangedAt >= SCRIPTED_SETTLE_TIME) settled++;
+        if (settled > 0) {
+            double t0 = platformTime();
+            std::vector<Part*> still;
+            for (size_t i = 0; i < gameScriptedParts.size(); i++) {
+                Part *p = gameScriptedParts[i];
+                if (scripts.time - p->scriptChangedAt >= SCRIPTED_SETTLE_TIME) {
+                    p->scriptDynamic = false;
+                    p->simulated = false;
+                } else {
+                    still.push_back(p);
+                }
+            }
+            gameScriptedParts.swap(still);
+            gameRebuildStatic();
+            gameLastRebake = scripts.time;
+            print_message("Scripts settled: %d parts baked back in %.0f ms, %d still live\n", (int)settled,
+                          (platformTime() - t0) * 1000, (int)gameScriptedParts.size());
+        }
+    }
+    for (size_t i = 0; i < gameScriptedParts.size(); i++) {
+        Part *p = gameScriptedParts[i];
+        if (!p->canCollide || p->transparency >= 1.0f) continue;
+        CollideShape sh;
+        collideShapeFromPart(sh, p, p->cf);
+        collideWorld.scripted.push_back(sh);
+    }
 }
 
 // Players service, the local player and its character model, then the scripts.
@@ -233,7 +311,7 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
     pl->SetParent(players);                     // after the scripts started, as in 2007 solo play
     fireEvent(players, EV_CHILD_ADDED, pl);
     fireEvent(players, EV_PLAYER_ADDED, pl);
-    scriptWorldDirty = false;                   // the first bake happens below anyway
+    scriptOnPartsChanged = gameScriptChanged;
 }
 
 // Touched events, death and respawn, script time, and world rebuilds.
@@ -248,7 +326,12 @@ static void gameScriptUpdate(float dt) {
     }
     gameTouchingBefore = characterTouching;
 
+    double s0 = platformTime();
     scriptStep(dt);
+    if (scriptLogDirty) {
+        double ms = (platformTime() - s0) * 1000;
+        if (ms > 8) print_message("Scripts: slow step %.1f ms\n", ms);
+    }
 
     if (gameHumanoid && gameHumanoid->health <= 0) {
         if ((gameRespawnTimer += dt) >= 5.0f) {         // 2007: respawn about five seconds after dying
@@ -258,18 +341,14 @@ static void gameScriptUpdate(float dt) {
         }
     }
 
-    if (scriptWorldDirty && (gameRebuildTimer += dt) >= 0.25f) {
-        gameRebuildTimer = 0;
-        scriptWorldDirty = false;
-        gameRebuildStatic();
-    }
-}
+    gameUpdateScriptedParts();}
 #endif
 
 // Free everything gameInit() built, and the place itself.
 static void gameUnload(Node *dataModel) {
 #ifdef OB_SCRIPTS
     scriptShutdown();
+    gameScriptedParts.clear();
     gameCharacterModel = nullptr;
     gameHumanoid = nullptr;
 #endif
@@ -308,6 +387,9 @@ static void gameRender() {
     gameApplyLights();
     batchDrawOpaque(eye);
     drawPartsBatched(gameMovingParts);
+#ifdef OB_SCRIPTS
+    drawPartsBatched(gameScriptedParts);
+#endif
     if (renderSky) skyDraw(eye);    // only where nothing opaque was drawn
     characterRender();
     batchDrawTransparent();

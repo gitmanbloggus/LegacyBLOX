@@ -62,6 +62,7 @@ struct CollideWorld {
     std::vector<int> stamp;
     int stampNow = 0;
     std::vector<CollideShape> dynamic;          // moved by the physics, rebuilt every step
+    std::vector<CollideShape> scripted;         // parts scripts are changing, rebuilt every frame
 };
 
 static CollideWorld collideWorld;
@@ -297,6 +298,13 @@ static void collideForEachNear(V3 p, float r, F fn) {
     collideQuery(p, r, scratch);
     for (size_t i = 0; i < scratch.size(); i++) fn(collideWorld.shapes[scratch[i]]);
     for (size_t i = 0; i < collideWorld.dynamic.size(); i++) fn(collideWorld.dynamic[i]);
+    float r2;
+    for (size_t i = 0; i < collideWorld.scripted.size(); i++) {
+        const CollideShape &s = collideWorld.scripted[i];
+        V3 d = v3sub(p, s.c);
+        r2 = s.bound + r;
+        if (v3dot(d, d) <= r2 * r2) fn(s);
+    }
 }
 
 // Ray against one shape: entry distance along unit dir, or -1.
@@ -382,6 +390,12 @@ static float collideRaycast(V3 o, V3 dir, float maxT, Skip skip) {
     }
     for (size_t i = 0; i < collideWorld.big.size(); i++) {
         const CollideShape &s = collideWorld.shapes[collideWorld.big[i]];
+        if (skip(s)) continue;
+        float hit = collideRayShape(s, o, dir, best);
+        if (hit >= 0 && hit < best) best = hit;
+    }
+    for (size_t i = 0; i < collideWorld.scripted.size(); i++) {
+        const CollideShape &s = collideWorld.scripted[i];
         if (skip(s)) continue;
         float hit = collideRayShape(s, o, dir, best);
         if (hit >= 0 && hit < best) best = hit;
