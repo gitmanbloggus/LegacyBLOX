@@ -67,6 +67,7 @@ static void platformOnKey(KeySym k, bool down, unsigned int modifiers) {
 }
 
 static void platformOnText(char c) { appChar(c); }
+static void platformOnFocusLost() { appFocusLost(); }
 
 static void platformOnPointer(int what, float x, float y) {
     if (what == POINTER_DOWN) appPointerDown(x, y);

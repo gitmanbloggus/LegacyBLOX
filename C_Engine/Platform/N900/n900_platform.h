@@ -48,6 +48,7 @@ struct Platform {
 // Implemented by the program (main_n900.cpp): input events as they arrive.
 static void platformOnKey(KeySym key, bool down, unsigned int modifiers);
 static void platformOnText(char c);     // a typed character
+static void platformOnFocusLost();      // forget held keys
 enum { POINTER_DOWN, POINTER_MOVE, POINTER_UP };
 static void platformOnPointer(int what, float x, float y);
 
@@ -128,6 +129,14 @@ static bool platformInit() {
                              depth, InputOutput, visual, CWColormap | CWBorderPixel | CWEventMask, &swa);
     if (vi) XFree(vi);
     XStoreName(plat.dpy, plat.win, "OpenBLOX");
+    // Hildon's window manager only gives keyboard focus to windows that say
+    // they take input; without this the N900's keyboard never reaches us.
+    XWMHints hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.flags = InputHint | StateHint;
+    hints.input = True;
+    hints.initial_state = NormalState;
+    XSetWMHints(plat.dpy, plat.win, &hints);
     plat.wmDelete = XInternAtom(plat.dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(plat.dpy, plat.win, &plat.wmDelete, 1);
     if (!windowed) {
@@ -174,9 +183,27 @@ static void platformShutdown() {
 
 
 static void platformPollEvents() {
+    static bool inputLog = getenv("OB_INPUTLOG") != nullptr;   // OB_INPUTLOG=1: print every input event
     while (XPending(plat.dpy)) {
         XEvent e;
         XNextEvent(plat.dpy, &e);
+        if (inputLog) {
+            if (e.type == KeyPress || e.type == KeyRelease) {
+                KeySym k0 = XLookupKeysym(&e.xkey, 0), k1 = XLookupKeysym(&e.xkey, 1);
+                const char *n0 = XKeysymToString(k0), *n1 = XKeysymToString(k1);
+                printf("INPUT %s keycode=%u state=0x%x keysym0=%s keysym1=%s time=%lu\n",
+                       e.type == KeyPress ? "KeyPress" : "KeyRelease", e.xkey.keycode, e.xkey.state,
+                       n0 ? n0 : "-", n1 ? n1 : "-", (unsigned long)e.xkey.time);
+            } else if (e.type == ButtonPress || e.type == ButtonRelease) {
+                printf("INPUT %s button=%u x=%d y=%d time=%lu\n", e.type == ButtonPress ? "ButtonPress" : "ButtonRelease",
+                       e.xbutton.button, e.xbutton.x, e.xbutton.y, (unsigned long)e.xbutton.time);
+            } else if (e.type == MotionNotify) {
+                printf("INPUT Motion x=%d y=%d state=0x%x\n", e.xmotion.x, e.xmotion.y, e.xmotion.state);
+            } else if (e.type == FocusIn || e.type == FocusOut) {
+                printf("INPUT %s\n", e.type == FocusIn ? "FocusIn" : "FocusOut");
+            }
+            fflush(stdout);
+        }
         switch (e.type) {
             case KeyPress:
             case KeyRelease: {
@@ -215,6 +242,13 @@ static void platformPollEvents() {
                 break;
             case MotionNotify:
                 platformOnPointer(POINTER_MOVE, (float)e.xmotion.x, (float)e.xmotion.y);
+                break;
+            case MapNotify:
+                // Ask for the keyboard once the window is on screen.
+                XSetInputFocus(plat.dpy, plat.win, RevertToParent, CurrentTime);
+                break;
+            case FocusOut:
+                platformOnFocusLost();
                 break;
             case ConfigureNotify:
                 plat.width = e.xconfigure.width;

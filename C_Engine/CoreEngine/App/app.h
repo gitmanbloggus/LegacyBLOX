@@ -204,6 +204,11 @@ static void appKey(AppKey k, bool down) {
     }
 }
 
+// The window lost the keyboard: releases may never arrive, so forget held keys.
+static void appFocusLost() {
+    memset(app.keys, 0, sizeof(app.keys));
+}
+
 // Typed characters (for the search box)
 static void appChar(char c) {
     if (!app.searchActive || app.screen != SCREEN_PICKER) return;
