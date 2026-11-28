@@ -288,7 +288,8 @@ static void appTouch(int id, TouchAction what, float x, float y) {
         switch (f->role) {
             case ROLE_UI:     uiPointerMove(x, y); break;
             case ROLE_STICK:  app.stickPX = x; app.stickPY = y; break;
-            case ROLE_CAMERA: app.dragYaw += (x - f->x) * 0.4f; app.dragPitch += (y - f->y) * 0.4f; break;
+            // Dragging right turns the view right, dragging up looks up.
+            case ROLE_CAMERA: app.dragYaw -= (x - f->x) * 0.4f; app.dragPitch -= (y - f->y) * 0.4f; break;
             default: break;
         }
         f->x = x; f->y = y;
