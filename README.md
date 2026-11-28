@@ -1,60 +1,105 @@
-[OpenBLOX, By Digi-Space Productions](https://www.youtube.com/@DigiSpaceProductions) (Todo, Fix thumbnail)
+# LegacyBLOX
 
-discord accounts:
-- @baserisk (Alt)
-- @digispaceproductions (Main)
+A player for old Roblox places on old devices. It combines
+[OpenBLOX](https://github.com/EGAMatsu/OpenBLOX) with gameplay rules ported from a decompilation of
+the 2007 Roblox client (RBXDecomp).
 
+LegacyBLOX is a fan project. It is not made or endorsed by Roblox.
 
-# About
-A project to make a new client for older ROBLOX Maps from 2005 to 2011
+## What it does
 
-And to make programs/games that can play ROBLOX Maps, aka something like a game in Unity that can play old ROBLOX games, or UE5
+- Loads XML place files (`.rbxl`, `.rbxlx`) from the Roblox Studio versions of roughly 2005-2011.
+  The binary place format is not supported.
+- Spawning, joints and character movement follow the 2007 client.
+- Runs place scripts with Lua 5.1.5 (a basic framework, see [docs/LUA.md](docs/LUA.md)).
+- Home screen with a places browser, settings and touch controls.
+- Avatar editor: body colours, face and player name.
+- Only solo play. Online play is planned ([docs/PLAN-server.md](docs/PLAN-server.md)).
 
-Or even to make maps playable in places like VRChat.
+## Platforms
 
-Pretty much, we want to make it so people know how the game works and to make their own ports of ROBLOX maps/ROBLOX itself.
+| Platform | Build | Tested on |
+|---|---|---|
+| Android 1.6+ (OpenGL ES 1.1) | `C_Engine/Platform/Android/build.sh` | Kindle Fire, Samsung Galaxy S (4.1.2) |
+| Nokia N900 (Maemo 5) | `make n900-dist` | Nokia N900 |
+| Linux PC (the N900 code, for development) | `make n900-host` | Linux |
 
-[OpenBLOX Discord Server](https://discord.gg/Wf2bbU5z5J)
- 
-# INFO ABOUT MAPS
-You cannot use any maps that use the binary ROBLOX Map Format; the map MUST have been made in any studio version from 2003 - 2012;
-though maps in latter versions (2010+) WILL have issues.\
-..Also you MUST add a spawnLocation if the map does not have one already, at least as of 2/4/2023 at 2:39 AM
+`make` commands are run inside `C_Engine`.
 
-# How to compile for DS/i:
-[Install devkitPro](https://devkitpro.org/wiki/Getting_Started)
+The original OpenBLOX targets (`make ds`, `make wii`, `make pc`) are still in the tree. They do not
+have the home screen, avatar editor or scripting, and the DS and Wii builds have not been tested
+here.
 
-Clone/Download this library
+## Client content
 
-Go into C_Engine, and run ``make ds`` (I personally run ``make ds-clean; make ds``).
+Textures, the sky, fonts and the character model come from a Roblox client's `content` folder.
+The game reads:
 
-# How to compile for Wii:
-[Install devkitPro](https://devkitpro.org/wiki/Getting_Started)
+- `textures/Surfaces.png`, `textures/SpawnLocation.png`, `textures/face.png`
+- `fonts/arial.fnt`, `fonts/character.rbxm`
+- `sky/null_plainsky512_{bk,dn,ft,lf,rt,up}.jpg`
+- optional: `ui/home_bkg.png`, `ui/placeholder.png`, `ui/roblox_logo.png`
+  (`C_Engine/tools/extract_apk_ui.sh` takes them from the ROBLOX 1.0 Android app)
+- optional: `textures/faces/*.png` for more faces in the avatar editor
 
-Install sdl-wii, and [this version of OpenGX](https://github.com/I-asked/opengx)
+## Building and installing
 
-Clone/Download this library
+### Android
 
-Go into C_Engine, and run ``make wii`` (I personally run ``make wii-clean; make wii``).
+You need Android NDK r10e, the API 4 `android.jar`, build-tools 30.0.3 and a JDK. The paths can be
+set with `ANDROID_NDK`, `ANDROID_JAR` and `BUILD_TOOLS`.
 
-# How to compile for Linux (Windows MINGW should be the same):
-Install SDL 1.2
+```sh
+sh C_Engine/Platform/Android/build.sh
+adb install -r C_Engine/Platform/Android/build/openblox.apk
+adb push content /sdcard/openblox/content
+adb push MyPlace.rbxl /sdcard/openblox/
+```
 
-Clone/Download this library
+Places go in `openblox/` or `openblox/places/` on the SD card.
 
-Go into C_Engine, and run ``make pc`` (I personally run ``make pc-clean; make pc``).
+### Nokia N900
 
-# Running the game on DS/i:
-[Timecode within a video by SharkBlox showing how to set this version up](https://youtu.be/Nzu9oocSujc?t=154)
+You need an armel cross compiler and a Maemo 5 sysroot (`SYSROOT`).
 
-On your Flashcard/SD Card, you MUST put the maps in a folder called OpenBLOX (case sensitive.) on the root of your card.
+```sh
+cd C_Engine
+make n900-dist CLIENT_CONTENT=/path/to/content
+```
 
-If you have access to a 2007 - 2011 client, look at the folder its located in and copy the folder called: "content".
+Copy `Makefiles/build_n900/dist/openblox` to the phone and run `./openblox.sh`. Run it from a
+folder that allows programs to execute (`MyDocs` does not). Places can go in `MyDocs/openblox` or
+`MyDocs`.
 
-Place the content folder in the OpenBLOX Folder.
+### Linux
 
-For the game, put it in the root of your SD Card.
+```sh
+cd C_Engine
+make n900-host
+OB_CONTENT=/path/to/content OB_WINDOWED=1 Makefiles/build_n900_host/openblox /path/to/places
+```
 
-Now, find a map from 2005 - 2008, make sure its up to 1kb - 800kb if using a Nintendo DS, and 1kb - 1mb if using a Nintendo DSi; then place the map in the OpenBLOX folder.
+## Controls
 
-Now load the game and play.
+| Action | Touch | Keyboard |
+|---|---|---|
+| Walk | joystick | W A S D |
+| Jump | Jump button, or push the single-touch joystick past its top | Space |
+| Turn the camera | drag the screen | arrow keys |
+| Zoom | | I / O |
+| Menu | Menu button | Backspace or Escape (Back on Android) |
+
+Tap the player button at the top right of the home screen to open the avatar editor.
+
+## Credits
+
+- [OpenBLOX](https://github.com/EGAMatsu/OpenBLOX) by EGAMatsu, Digi-Space Productions and its
+  contributors: the engine this is built on.
+- [Lua](https://www.lua.org/) 5.1.5.
+- [TinyPhysicsEngine](https://gitlab.com/drummyfish/tinyphysicsengine) by drummyfish, and
+  [stb_image](https://github.com/nothings/stb).
+
+## License
+
+The upstream OpenBLOX repository has no license, so no license is granted here for that code. Roblox
+names and client assets belong to Roblox Corporation. Third-party libraries keep their own licenses.
