@@ -71,8 +71,12 @@ struct App {
     bool keys[KEY_COUNT];
 
     // Touch controls
+    // Built for single-touch screens (the N900's resistive one, older Android
+    // phones): the stick alone walks (up/down), turns (left/right) and jumps
+    // (pushed past the top of its ring).
     bool stickActive = false;
     float stickX = 0, stickY = 0;   // -1..1
+    bool stickJump = false;
     bool jumpTouch = false;
     bool cameraDrag = false;
     float dragYaw = 0, dragPitch = 0;
@@ -221,6 +225,7 @@ static void appPointerUp(float x, float y) {
     app.stickActive = false;
     app.jumpTouch = false;
     app.stickX = app.stickY = 0;
+    app.stickJump = false;
 }
 
 // ---- screens -------------------------------------------------------------------
@@ -472,14 +477,28 @@ static void appHud() {
             ui.pointerUsed = true;
         }
         float kx = cx, ky = cy;
+        app.stickJump = false;
         if (app.stickActive && ui.pointerDown) {
             float dx = ui.px - cx, dy = ui.py - cy, l = sqrtf(dx * dx + dy * dy);
+            app.stickJump = dy < -r * 1.25f;           // pushed past the top of the ring
             if (l > r) { dx *= r / l; dy *= r / l; }
-            app.stickX = dx / r;
+            // A small dead zone so walking straight doesn't also turn
+            app.stickX = fabsf(dx) < r * 0.15f ? 0 : dx / r;
             app.stickY = dy / r;
             kx = cx + dx; ky = cy + dy;
         }
         uiCircle(cx, cy, r, uiRGBA(0, 0, 0, 90));
+        // Jump marker above the ring
+        float my = cy - r * 1.25f;
+        UiColor mc = app.stickJump ? uiRGBA(255, 210, 60, 230) : uiRGBA(255, 255, 255, 120);
+        uiPush(0);
+        {
+            UiVtx tri[3] = {{cx, my - 14 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}},
+                            {cx - 14 * s, my + 4 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}},
+                            {cx + 14 * s, my + 4 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}}};
+            ui.verts.insert(ui.verts.end(), tri, tri + 3);
+            ui.segments.back().count += 3;
+        }
         uiCircle(kx, ky, r * 0.45f, uiRGBA(255, 255, 255, app.stickActive ? 170 : 110));
         uiCircle(jx, jy, jr, uiRGBA(0, 0, 0, app.jumpTouch ? 150 : 90));
         uiText(jx, jy - 13 * s, 24 * s, "Jump", UI_TEXT, UI_CENTER);
@@ -525,12 +544,14 @@ static void appFrame(float dt, int width, int height) {
         else appSettings();
 
         bool playing = app.screen == SCREEN_GAME;
-        float moveX = (app.keys[KEY_D] ? 1.0f : 0.0f) - (app.keys[KEY_A] ? 1.0f : 0.0f) + app.stickX;
+        // Keyboard: WASD walk, arrows turn/tilt. Stick: up/down walks, left/right turns.
+        float moveX = (app.keys[KEY_D] ? 1.0f : 0.0f) - (app.keys[KEY_A] ? 1.0f : 0.0f);
         float moveZ = (app.keys[KEY_S] ? 1.0f : 0.0f) - (app.keys[KEY_W] ? 1.0f : 0.0f) + app.stickY;
-        float yaw = ((app.keys[KEY_RIGHT] ? 1.0f : 0.0f) - (app.keys[KEY_LEFT] ? 1.0f : 0.0f)) * 120.0f * dt + app.dragYaw;
+        float yaw = ((app.keys[KEY_RIGHT] ? 1.0f : 0.0f) - (app.keys[KEY_LEFT] ? 1.0f : 0.0f) + app.stickX) * 120.0f * dt
+                    + app.dragYaw;
         float pitch = ((app.keys[KEY_UP] ? 1.0f : 0.0f) - (app.keys[KEY_DOWN] ? 1.0f : 0.0f)) * 90.0f * dt + app.dragPitch;
         float zoom = ((app.keys[KEY_ZOOM_OUT] ? 1.0f : 0.0f) - (app.keys[KEY_ZOOM_IN] ? 1.0f : 0.0f)) * 30.0f * dt;
-        bool jump = app.keys[KEY_JUMP] || app.jumpTouch;
+        bool jump = app.keys[KEY_JUMP] || app.jumpTouch || app.stickJump;
         app.dragYaw = app.dragPitch = 0;
         if (!playing) { moveX = moveZ = yaw = pitch = zoom = 0; jump = false; }
         if (app.screen == SCREEN_GAME || app.screen == SCREEN_MENU)
