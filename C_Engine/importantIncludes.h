@@ -7,9 +7,6 @@
 #include "CoreEngine/timing.h"
 // (XML is parsed by rbxl_xmlstream.h)
 
-// Physics
-#include "ThirdParty/TinyPhysicsEngine/tinyphysicsengine.h"
-TPE_World world;    // The physical world.
 
 float distanceBetweenPoints(float x1, float y1, float z1, float x2, float y2, float z2);
 float averageSize(float x, float y, float z);

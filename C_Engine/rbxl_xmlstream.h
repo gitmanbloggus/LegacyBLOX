@@ -320,6 +320,18 @@ static void xs_applyProp(Node *node, XsProp *p) {
         if (!strcmp(n, "Transparency")) { part->transparency = atof(p->text); return; }
         if (!strcmp(n, "CanCollide"))   { part->canCollide = !strcmp(p->text, "true"); return; }
 
+        // Surfaces: <token name="TopSurface">3</token>, in RBX::NormalId order
+        static const char *surfNames[6] = { "RightSurface", "TopSurface", "BackSurface",
+                                            "LeftSurface", "BottomSurface", "FrontSurface" };
+        for (int i = 0; i < 6; i++) {
+            if (!strcmp(n, surfNames[i])) {
+                int v = 0;
+                xmlserialize_token(&v, p->text, p->name);
+                part->surface[i] = (unsigned char)v;
+                return;
+            }
+        }
+
         if (SpawnLocation *spawn = dynamic_cast<SpawnLocation*>(part)) {
             if (!strcmp(n, "Neutral"))   { spawn->neutral = !strcmp(p->text, "true"); return; }
             if (!strcmp(n, "TeamColor")) { spawn->teamColor = atoi(p->text); return; }
@@ -327,14 +339,42 @@ static void xs_applyProp(Node *node, XsProp *p) {
         }
     }
 
+    if (Mesh *mesh = dynamic_cast<Mesh*>(node)) {
+        if (!strcmp(n, "MeshType")) { mesh->meshType = atoi(p->text); return; }
+        if (!strcmp(n, "Scale"))  { mesh->meshScale.x = p->comp[0]; mesh->meshScale.y = p->comp[1]; mesh->meshScale.z = p->comp[2]; return; }
+        if (!strcmp(n, "Offset")) { mesh->offset.x = p->comp[0]; mesh->offset.y = p->comp[1]; mesh->offset.z = p->comp[2]; return; }
+    }
+
     if (xs_verbose()) print_message("ns: %s %s\n", n, p->text);
 }
 
 static Node *xs_newNodeForClass(const char *className) {
     Node *node;
-    if (!strcmp(className, "Part"))               node = new Part;
-    else if (!strcmp(className, "SpawnLocation")) node = new SpawnLocation;
-    else                                          node = new Node;
+    if (!strcmp(className, "SpawnLocation")) {
+        node = new SpawnLocation;
+    } else if (!strcmp(className, "Part") || !strcmp(className, "TrussPart") || !strcmp(className, "Seat") ||
+               !strcmp(className, "VehicleSeat") || !strcmp(className, "SkateboardPlatform") ||
+               !strcmp(className, "FlagStand") || !strcmp(className, "Platform")) {
+        node = new Part;    // all of these are blocks with extra behaviour
+    } else if (!strcmp(className, "WedgePart")) {
+        Part *p = new Part;
+        p->shape = SHAPE_WEDGE;
+        node = p;
+    } else if (!strcmp(className, "CornerWedgePart")) {
+        Part *p = new Part;
+        p->shape = SHAPE_CORNERWEDGE;
+        node = p;
+    } else if (!strcmp(className, "SpecialMesh")) {
+        node = new Mesh;
+    } else if (!strcmp(className, "CylinderMesh")) {
+        Mesh *m = new Mesh;
+        m->meshType = MESH_CYLINDER_Y;
+        node = m;
+    } else if (!strcmp(className, "BlockMesh")) {
+        node = new Mesh;    // MESH_BRICK
+    } else {
+        node = new Node;
+    }
     node->name[0] = 0;
     strncpy(node->type, className, sizeof(node->type) - 1);
     node->type[sizeof(node->type) - 1] = 0;
@@ -403,22 +443,15 @@ static void xs_readItemChildren(XsReader *r, XsEvent *ev, Node *parent);
 // Read one <Item> whose OPEN event is in ev, up to its CLOSE.
 static Node *xs_readItem(XsReader *r, XsEvent *ev) {
     Node *node = xs_newNodeForClass(xs_attr(ev, "class"));
-    bool propsDone = false;
 
     for (;;) {
         switch (xs_next(r, ev)) {
             case XS_EOF:
             case XS_CLOSE:
-                if (!propsDone) {
-                    if (Part *part = dynamic_cast<Part*>(node)) part->makePhysicsPart();
-                }
                 return node;
             case XS_OPEN:
                 if (!strcmp(ev->name, "Properties")) {
                     xs_readProperties(r, ev, node);
-                    // Build the physics body from the loaded size and CFrame.
-                    if (Part *part = dynamic_cast<Part*>(node)) part->makePhysicsPart();
-                    propsDone = true;
                 } else if (!strcmp(ev->name, "Item")) {
                     Node *child = xs_readItem(r, ev);
                     child->SetParent(node);

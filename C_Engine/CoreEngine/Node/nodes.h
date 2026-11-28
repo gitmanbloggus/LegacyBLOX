@@ -5,7 +5,6 @@
 #ifndef _NODES_H_
 #define _NODES_H_
 
-#include "../../ThirdParty/TinyPhysicsEngine/tinyphysicsengine.h"
 
 void render_cube_transform(float x, float y, float z, float rx, float ry, float rz, float sx, float sy, float sz, int color); 
 
@@ -88,47 +87,39 @@ public:
     }
 };
 
+// Surface types (RBX::SurfaceType) and face order (RBX::NormalId)
+enum SurfaceKind { SURF_SMOOTH = 0, SURF_GLUE, SURF_WELD, SURF_STUDS, SURF_INLET, SURF_SPAWN_OLD,
+                   SURF_ROTATE, SURF_ROTATE_V, SURF_ROTATE_P };
+enum FaceId { FACE_RIGHT = 0, FACE_TOP, FACE_BACK, FACE_LEFT, FACE_BOTTOM, FACE_FRONT };  // +X +Y +Z -X -Y -Z
+
+// Part shapes: Part.shape tokens, then the wedge classes
+enum PartShape { SHAPE_BALL = 0, SHAPE_BLOCK = 1, SHAPE_CYLINDER = 2, SHAPE_WEDGE = 3, SHAPE_CORNERWEDGE = 4 };
+
 // Part
 class Part : public Node {
 public:
-    int color = 2;
+    int color = 194;
     float transparency = 0;
-    int shape; // Maybe make -1 force the engine to find a SpecialMesh?
+    int shape = SHAPE_BLOCK;
     int partMode = 0; // 0 = ROBLOX, 1 = BlockLand
-    vec3 scale;
-    CFrame cf;
+    vec3 scale = {4, 1.2f, 2};
+    CFrame cf = {0,0,0, 1,0,0, 0,1,0, 0,0,1};
+    unsigned char surface[6] = {SURF_SMOOTH, SURF_STUDS, SURF_SMOOTH, SURF_SMOOTH, SURF_INLET, SURF_SMOOTH};
+    bool simulated = false;     // moved by the physics each frame (not baked into the static world)
 
-    TPE_Joint joints[16];
-    TPE_Connection connections[32];
-    TPE_Body body;
-    bool hasBeenPositioned = false;
-    
-    
     void render() {
         render_cf(cf, scale, color, transparency, shape);
-        
-        if (anchored) {
-            TPE_bodyMoveTo(&body,TPE_vec3(cf.X*512,cf.Y*512,cf.Z*512));
-        } else {
-            if (!hasBeenPositioned) {
-                TPE_bodyMoveTo(&body,TPE_vec3(cf.X*512,cf.Y*512,cf.Z*512));
-                hasBeenPositioned = true;
-            } else {
-                TPE_bodyApplyGravity(&body,TPE_F / 100);
-            }
-        }
-        TPE_Vec3 position = TPE_bodyGetCenterOfMass(&body);
-        cf.X = position.x/512.0;
-        cf.Y = position.y/512.0;
-        cf.Z = position.z/512.0;
     }
-    void makePhysicsPart() {
-        TPE_makeBox(joints, connections, scale.x*512, scale.y*512, scale.z*512, 0.1);
-        vec3 rotation = cf.toEulerAngles();
-        TPE_bodyInit(&body, joints, 16, connections, 32, 1);
-        TPE_bodyRotateByAxis(&body, TPE_vec3(rotation.x*512, rotation.y*512, rotation.z*512));
-        TPE_bodyMoveTo(&body,TPE_vec3(cf.X*512,cf.Y*512,cf.Z*512));
-    }
+};
+
+// SpecialMesh / CylinderMesh / BlockMesh: change how the parent part looks (not how it collides)
+enum MeshKind { MESH_HEAD = 0, MESH_TORSO, MESH_WEDGE, MESH_SPHERE, MESH_CYLINDER, MESH_FILE, MESH_BRICK,
+                MESH_CYLINDER_Y = 100 };    // CylinderMesh
+class Mesh : public Node {
+public:
+    int meshType = MESH_BRICK;
+    vec3 meshScale = {1, 1, 1};
+    vec3 offset = {0, 0, 0};
 };
 
 // SpawnLocation

@@ -4,7 +4,7 @@ SOURCES     :=  ../src ../include
 INCLUDES    :=  ../include
 
 CFLAGS      := -Wall -ffunction-sections -fdata-sections $(INCLUDES:%=-I%)
-CXXFLAGS    := $(CFLAGS) -fno-exceptions -DPC_BUILD -g
+CXXFLAGS    := $(CFLAGS) -fno-exceptions -DPC_BUILD -g -O2
 
 LIBS        :=  -lSDL -lSDLmain -lGL -lGLU
 

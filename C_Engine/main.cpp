@@ -3,7 +3,7 @@
 #include "./importantIncludes.h"
 #include "./CoreEngine/Debug/dumpTree.h"
 #ifdef OB_CHARACTER
-    #include "./CoreEngine/Game/character.h"
+    #include "./CoreEngine/Game/game.h"
     #include "./CoreEngine/Debug/charSim.h"
 #endif
 Node *dataModel, *characterModel;
@@ -33,9 +33,7 @@ int main(int argc, char *argv[])
         }
 
         #ifdef OB_CHARACTER
-            collideBuild(dataModel);
-            characterSetModel(characterModel);
-            characterSpawn(dataModel);
+            gameInit(dataModel, characterModel);
             charSimIfAsked(dataModel);
         #endif
 
@@ -46,14 +44,13 @@ int main(int argc, char *argv[])
             processInput();
             #ifdef OB_CHARACTER
                 if (!freecam) {
-                    characterUpdate(dataModel, horizontal_axis, vertical_axis, jump, deltaTime);
-                    characterCamera((look_horizontal_axis * 120.0f * deltaTime) + mouse_look_x,
-                                    (look_vertical_axis * 90.0f * deltaTime) + mouse_look_y,
-                                    zoom_axis * 30.0f * deltaTime);
+                    gameUpdate(dataModel, horizontal_axis, vertical_axis, jump,
+                               (look_horizontal_axis * 120.0f * deltaTime) + mouse_look_x,
+                               (look_vertical_axis * 90.0f * deltaTime) + mouse_look_y,
+                               zoom_axis * 30.0f * deltaTime, deltaTime);
                 }
             #endif
             gameRenderLoop();
-            TPE_worldStep(&world);
 
             deltaTime = deltaTimeCalc();
         }
@@ -83,8 +80,7 @@ void gameRenderLoop() {
             gluLookAt(player.camEye.x, player.camEye.y, player.camEye.z,
                       player.camTarget.x, player.camTarget.y, player.camTarget.z,
                       0, 1, 0);
-            renderWorld(dataModel);
-            characterRender();
+            gameRender();
         } else
         #endif
         {
@@ -94,3 +90,4 @@ void gameRenderLoop() {
         }
     endFrame();
 }
+
