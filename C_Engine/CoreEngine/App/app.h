@@ -552,7 +552,8 @@ static void appFrame(float dt, int width, int height) {
         // Keyboard: WASD walk, arrows turn/tilt. Stick: up/down walks, left/right turns.
         float moveX = (app.keys[KEY_D] ? 1.0f : 0.0f) - (app.keys[KEY_A] ? 1.0f : 0.0f);
         float moveZ = (app.keys[KEY_S] ? 1.0f : 0.0f) - (app.keys[KEY_W] ? 1.0f : 0.0f) + app.stickY;
-        float yaw = ((app.keys[KEY_RIGHT] ? 1.0f : 0.0f) - (app.keys[KEY_LEFT] ? 1.0f : 0.0f) + app.stickX) * 120.0f * dt
+        // Right (key or stick) turns the view to the right: a negative camera yaw.
+        float yaw = ((app.keys[KEY_LEFT] ? 1.0f : 0.0f) - (app.keys[KEY_RIGHT] ? 1.0f : 0.0f) - app.stickX) * 120.0f * dt
                     + app.dragYaw;
         float pitch = ((app.keys[KEY_UP] ? 1.0f : 0.0f) - (app.keys[KEY_DOWN] ? 1.0f : 0.0f)) * 90.0f * dt + app.dragPitch;
         float zoom = ((app.keys[KEY_ZOOM_OUT] ? 1.0f : 0.0f) - (app.keys[KEY_ZOOM_IN] ? 1.0f : 0.0f)) * 30.0f * dt;
