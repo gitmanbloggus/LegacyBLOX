@@ -5,10 +5,8 @@
     PC with Mesa (build with makefile_n900_host). The window is fullscreen on
     the phone; set OB_WINDOWED=1 to get a normal window.
 
-    Controls
-    - keyboard: W A S D walk, Space jump, arrow keys turn and tilt the camera,
-      I / O zoom, Ctrl+Q quit
-    - touchscreen: drag to turn and tilt the camera
+    Input is passed on as it arrives through platformOnKey() / platformOnPointer(),
+    which the program implements. Ctrl+Q always quits.
 */
 
 #ifndef _N900_PLATFORM_H_
@@ -44,14 +42,14 @@ struct Platform {
     EGLContext context = EGL_NO_CONTEXT;
     int width = 800, height = 480;
     bool quit = false;
-
-    // Input state
-    bool keyW = false, keyA = false, keyS = false, keyD = false, keySpace = false;
-    bool keyLeft = false, keyRight = false, keyUp = false, keyDown = false, keyI = false, keyO = false;
-    bool dragging = false;
-    int lastX = 0, lastY = 0;
-    float dragYaw = 0, dragPitch = 0;      // accumulated since the last frame, degrees
+    bool pointerDown = false;
 };
+
+// Implemented by the program (main_n900.cpp): input events as they arrive.
+static void platformOnKey(KeySym key, bool down, unsigned int modifiers);
+static void platformOnText(char c);     // a typed character
+enum { POINTER_DOWN, POINTER_MOVE, POINTER_UP };
+static void platformOnPointer(int what, float x, float y);
 
 static Platform plat;
 
@@ -174,23 +172,6 @@ static void platformShutdown() {
     }
 }
 
-static void platformKey(KeySym k, bool down, unsigned int state) {
-    switch (k) {
-        case XK_w: case XK_W: plat.keyW = down; break;
-        case XK_a: case XK_A: plat.keyA = down; break;
-        case XK_s: case XK_S: plat.keyS = down; break;
-        case XK_d: case XK_D: plat.keyD = down; break;
-        case XK_space:        plat.keySpace = down; break;
-        case XK_Left:         plat.keyLeft = down; break;
-        case XK_Right:        plat.keyRight = down; break;
-        case XK_Up:           plat.keyUp = down; break;
-        case XK_Down:         plat.keyDown = down; break;
-        case XK_i: case XK_I: plat.keyI = down; break;
-        case XK_o: case XK_O: plat.keyO = down; break;
-        case XK_q: case XK_Q: if (down && (state & ControlMask)) plat.quit = true; break;
-        case XK_Escape:       if (down) plat.quit = true; break;
-    }
-}
 
 static void platformPollEvents() {
     while (XPending(plat.dpy)) {
@@ -209,26 +190,31 @@ static void platformPollEvents() {
                     }
                 }
                 KeySym k = XLookupKeysym(&e.xkey, 0);
-                platformKey(k, e.type == KeyPress, e.xkey.state);
+                if (e.type == KeyPress && (k == XK_q || k == XK_Q) && (e.xkey.state & ControlMask)) plat.quit = true;
+                platformOnKey(k, e.type == KeyPress, e.xkey.state);
+                if (e.type == KeyPress) {
+                    char text[8];
+                    KeySym sym;
+                    int n = XLookupString(&e.xkey, text, sizeof(text), &sym, nullptr);
+                    for (int i = 0; i < n; i++) platformOnText(text[i]);
+                }
                 break;
             }
             case ButtonPress:
+                // Button1: touchscreen / left mouse; Button3: right mouse (camera on a PC)
                 if (e.xbutton.button == Button1 || e.xbutton.button == Button3) {
-                    plat.dragging = true;
-                    plat.lastX = e.xbutton.x;
-                    plat.lastY = e.xbutton.y;
+                    plat.pointerDown = true;
+                    platformOnPointer(POINTER_DOWN, (float)e.xbutton.x, (float)e.xbutton.y);
                 }
                 break;
             case ButtonRelease:
-                plat.dragging = false;
+                if (plat.pointerDown && (e.xbutton.button == Button1 || e.xbutton.button == Button3)) {
+                    plat.pointerDown = false;
+                    platformOnPointer(POINTER_UP, (float)e.xbutton.x, (float)e.xbutton.y);
+                }
                 break;
             case MotionNotify:
-                if (plat.dragging) {
-                    plat.dragYaw += (e.xmotion.x - plat.lastX) * 0.4f;
-                    plat.dragPitch += (e.xmotion.y - plat.lastY) * 0.4f;
-                    plat.lastX = e.xmotion.x;
-                    plat.lastY = e.xmotion.y;
-                }
+                platformOnPointer(POINTER_MOVE, (float)e.xmotion.x, (float)e.xmotion.y);
                 break;
             case ConfigureNotify:
                 plat.width = e.xconfigure.width;

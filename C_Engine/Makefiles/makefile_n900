@@ -25,7 +25,7 @@ clean:
 # content files the game reads (taken from CLIENT_CONTENT; not part of the repo).
 CLIENT_CONTENT ?= $(abspath ../../../roblox-2009-client/content)
 DIST := build_n900/dist/openblox
-CONTENT_FILES := textures/Surfaces.png textures/SpawnLocation.png textures/face.png fonts/character.rbxm \
+CONTENT_FILES := textures/Surfaces.png textures/SpawnLocation.png textures/face.png fonts/character.rbxm fonts/arial.fnt \
                  $(addprefix sky/null_plainsky512_,$(addsuffix .jpg,bk dn ft lf rt up))
 
 dist: $(TARGET)

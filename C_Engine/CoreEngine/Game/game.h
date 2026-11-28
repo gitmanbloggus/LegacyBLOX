@@ -78,10 +78,18 @@ static Node *findWorkspace(Node *dataModel) {
     return nullptr;
 }
 
-// Needs a GL context (textures are uploaded here).
-static void gameInit(Node *dataModel, Node *characterModel) {
+// Find the content folder and upload the shared textures (once; needs a GL context).
+static void gameInitContent() {
+    static bool contentReady = false;
+    if (contentReady) return;
     contentInit();
     texturesInit();
+    contentReady = true;
+}
+
+static void gameInit(Node *dataModel, Node *characterModel) {
+    gameInitContent();
+    gameLighting = LightingNode();
     if (LightingNode *l = dataModel ? findLighting(dataModel) : nullptr) gameLighting = *l;
     gameLighting.children.clear();
 
@@ -103,7 +111,32 @@ static void gameInit(Node *dataModel, Node *characterModel) {
 
     characterSetModel(characterModel);
     characterSpawn(gameWorld);
-    if (const char *yaw = getenv("OB_CAMYAW")) player.camYaw = atof(yaw);   // debug: starting camera angle
+    if (const char *yaw = getenv("OB_CAMYAW")) player.camYaw = atof(yaw);       // debug: starting camera angle
+    if (const char *pitch = getenv("OB_CAMPITCH")) player.camPitch = atof(pitch);
+}
+
+static void deleteTree(Node *n) {
+    for (size_t i = 0; i < n->children.size(); i++) deleteTree(n->children[i]);
+    delete n;
+}
+
+// Free everything gameInit() built, and the place itself.
+static void gameUnload(Node *dataModel) {
+    for (size_t i = 0; i < batchWorld.chunks.size(); i++) {
+        MatLists *lists[2] = {&batchWorld.chunks[i].opaque, &batchWorld.chunks[i].transparent};
+        for (int l = 0; l < 2; l++)
+            for (int m = 0; m < MAT_COUNT; m++)
+                if (lists[l]->vbo[m]) glDeleteBuffers(1, &lists[l]->vbo[m]);
+    }
+    float drawDistance = batchWorld.drawDistance;
+    batchWorld = BatchWorld();
+    batchWorld.drawDistance = drawDistance;
+    physics = PhysicsWorld();
+    collideWorld = CollideWorld();
+    gameMovingParts.clear();
+    player.active = false;
+    gameWorld = nullptr;
+    if (dataModel) deleteTree(dataModel);
 }
 
 static void gameUpdate(Node *dataModel, float moveX, float moveZ, bool jumpHeld,
@@ -121,7 +154,7 @@ static void gameRender() {
     gameApplyLights();
     batchDrawOpaque(eye);
     drawPartsBatched(gameMovingParts);
-    skyDraw(eye);               // only where nothing opaque was drawn
+    if (renderSky) skyDraw(eye);    // only where nothing opaque was drawn
     characterRender();
     batchDrawTransparent();
 }

@@ -27,6 +27,7 @@
     X(glDepthRangef, void, (GLfloat, GLfloat)) \
     X(glGenBuffers, void, (GLsizei, GLuint *)) \
     X(glPixelStorei, void, (GLenum, GLint)) \
+    X(glOrthof, void, (GLfloat, GLfloat, GLfloat, GLfloat, GLfloat, GLfloat)) \
     X(glScalef, void, (GLfloat, GLfloat, GLfloat)) \
     X(glActiveTexture, void, (GLenum)) \
     X(glBindTexture, void, (GLenum, GLuint)) \
@@ -110,6 +111,8 @@ static void *obOpenFirst(const char *const *names) {
 static void (*p_glFrustumd)(double, double, double, double, double, double);
 static void (*p_glClearDepthd)(double);
 static void (*p_glDepthRanged)(double, double);
+static void (*p_glOrthod)(double, double, double, double, double, double);
+static void hostOrthof(GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f) { p_glOrthod(l, r, b, t, n, f); }
 static void hostDepthRangef(GLfloat n, GLfloat f) { p_glDepthRanged(n, f); }
 static void hostFrustumf(GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f) { p_glFrustumd(l, r, b, t, n, f); }
 static void hostClearDepthf(GLfloat d) { p_glClearDepthd(d); }
@@ -135,7 +138,8 @@ static bool glLoad() {
     p_glFrustumd = (decltype(p_glFrustumd))dlsym(gles, "glFrustum");
     p_glClearDepthd = (decltype(p_glClearDepthd))dlsym(gles, "glClearDepth");
     p_glDepthRanged = (decltype(p_glDepthRanged))dlsym(gles, "glDepthRange");
-#define OB_HOST_SKIP(name) (!strcmp(#name, "glFrustumf") || !strcmp(#name, "glClearDepthf") || !strcmp(#name, "glDepthRangef"))
+    p_glOrthod = (decltype(p_glOrthod))dlsym(gles, "glOrtho");
+#define OB_HOST_SKIP(name) (!strcmp(#name, "glFrustumf") || !strcmp(#name, "glClearDepthf") || !strcmp(#name, "glDepthRangef") || !strcmp(#name, "glOrthof"))
 #else
 #define OB_HOST_SKIP(name) false
 #endif
@@ -155,6 +159,7 @@ static bool glLoad() {
     p_glFrustumf = hostFrustumf;
     p_glClearDepthf = hostClearDepthf;
     p_glDepthRangef = hostDepthRangef;
+    p_glOrthof = hostOrthof;
 #endif
     return ok;
 }
@@ -167,6 +172,7 @@ static bool glLoad() {
 #define glDepthRangef p_glDepthRangef
 #define glGenBuffers p_glGenBuffers
 #define glPixelStorei p_glPixelStorei
+#define glOrthof p_glOrthof
 #define glScalef p_glScalef
 #define glBindTexture p_glBindTexture
 #define glBlendFunc p_glBlendFunc

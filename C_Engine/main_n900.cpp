@@ -1,9 +1,12 @@
 /*
     OpenBLOX for the Nokia N900 (Maemo 5): OpenGL ES 1.1 through EGL on X11.
 
-    Usage: openblox <place.rbxl>
-    The client content folder (textures, sky, fonts/character.rbxm) is found
-    through $OB_CONTENT, then ./content.
+    Usage: openblox [place.rbxl | folder ...]
+    With a place file it starts straight in that place; otherwise it shows the
+    place picker for the given folders, $OB_PLACES, the current folder,
+    ~/MyDocs/openblox and ~/MyDocs.
+    The client content folder (textures, sky, fonts) is found through
+    $OB_CONTENT, then ./content.
 */
 
 #include <stdio.h>
@@ -23,6 +26,7 @@ float maxPartDist = 256;
 #include "CoreEngine/Game/game.h"
 #include "CoreEngine/Debug/dumpTree.h"
 #include "CoreEngine/Debug/charSim.h"
+#include "CoreEngine/App/app.h"
 
 // The legacy immediate-mode renderer and level menu are not used on the N900.
 void render_cf(CFrame, vec3, int, float, int) {}
@@ -40,22 +44,83 @@ static Node *loadPlace(const char *path, bool place) {
     return n;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: %s <place.rbxl>\n", argv[0]);
-        return 1;
+// X11 keys -> app keys
+static void platformOnKey(KeySym k, bool down, unsigned int modifiers) {
+    (void)modifiers;
+    AppKey key = KEY_NONE;
+    switch (k) {
+        case XK_w: case XK_W: key = KEY_W; break;
+        case XK_a: case XK_A: key = KEY_A; break;
+        case XK_s: case XK_S: key = KEY_S; break;
+        case XK_d: case XK_D: key = KEY_D; break;
+        case XK_space:        key = KEY_JUMP; break;
+        case XK_Left:         key = KEY_LEFT; break;
+        case XK_Right:        key = KEY_RIGHT; break;
+        case XK_Up:           key = KEY_UP; break;
+        case XK_Down:         key = KEY_DOWN; break;
+        case XK_i: case XK_I: key = KEY_ZOOM_IN; break;
+        case XK_o: case XK_O: key = KEY_ZOOM_OUT; break;
+        case XK_Return: case XK_KP_Enter: key = KEY_ENTER; break;
+        case XK_BackSpace: case XK_Escape: key = KEY_BACK; break;
     }
+    appKey(key, down);
+}
 
-    Node *dataModel = loadPlace(argv[1], true);
-    if (!dataModel) return 1;
-    obDumpIfAsked(dataModel);
+static void platformOnText(char c) { appChar(c); }
+
+static void platformOnPointer(int what, float x, float y) {
+    if (what == POINTER_DOWN) appPointerDown(x, y);
+    else if (what == POINTER_MOVE) appPointerMove(x, y);
+    else appPointerUp(x, y);
+}
+
+static bool isDirectory(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) return false;
+    closedir(d);
+    return true;
+}
+
+int main(int argc, char **argv) {
+    // Debug tools that work on one place file without the UI
+    if (argc >= 2 && (getenv("OB_DUMP") || getenv("OB_CHARSIM")) && !isDirectory(argv[1])) {
+        Node *dataModel = loadPlace(argv[1], true);
+        if (!dataModel) return 1;
+        obDumpIfAsked(dataModel);
+        if (!platformInit()) { platformShutdown(); return 1; }
+        contentInit();
+        Node *characterModel = nullptr;
+        if (contentDir[0]) {
+            char path[1200];
+            snprintf(path, sizeof(path), "%s/fonts/character.rbxm", contentDir);
+            characterModel = loadPlace(path, false);
+        }
+        gameInit(dataModel, characterModel);
+        charSimIfAsked(dataModel);
+        platformShutdown();
+        return 0;
+    }
 
     if (!platformInit()) {
         platformShutdown();
         return 1;
     }
 
-    // The character model comes with the client content.
+    // Folders to look for places in
+    std::vector<std::string> dirs;
+    std::string startPlace;
+    for (int i = 1; i < argc; i++) {
+        if (isDirectory(argv[i])) dirs.push_back(argv[i]);
+        else startPlace = argv[i];
+    }
+    if (getenv("OB_PLACES")) dirs.push_back(getenv("OB_PLACES"));
+    dirs.push_back(".");
+    if (const char *home = getenv("HOME")) {
+        dirs.push_back(std::string(home) + "/MyDocs/openblox");
+        dirs.push_back(std::string(home) + "/MyDocs");
+    }
+
+    // The character model and font come with the client content.
     contentInit();
     Node *characterModel = nullptr;
     if (contentDir[0]) {
@@ -63,12 +128,17 @@ int main(int argc, char **argv) {
         snprintf(path, sizeof(path), "%s/fonts/character.rbxm", contentDir);
         characterModel = loadPlace(path, false);
     }
+    appInit(dirs, characterModel);
 
-    // The N900 can't afford the PC's draw distance.
-    batchWorld.drawDistance = getenv("OB_DRAWDIST") ? atof(getenv("OB_DRAWDIST")) : 350.0f;
-
-    gameInit(dataModel, characterModel);
-    charSimIfAsked(dataModel);
+    if (!startPlace.empty()) {
+        PlaceEntry p;
+        p.path = startPlace;
+        p.name = startPlace.substr(startPlace.find_last_of('/') + 1);
+        p.name = p.name.substr(0, p.name.rfind('.'));
+        p.size = 0;
+        app.places.insert(app.places.begin(), p);
+        appStartLoading(0);
+    }
 
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
@@ -78,63 +148,36 @@ int main(int argc, char **argv) {
     glCullFace(GL_BACK);
     glShadeModel(GL_SMOOTH);
     glHint(GL_PERSPECTIVE_CORRECTION_HINT, GL_FASTEST);
-
-    // OB_PROFILE=1: wait for the GPU each frame and report where the time goes.
-    // OB_VSYNC=0: don't wait for the display's refresh.
-    bool profile = getenv("OB_PROFILE") != nullptr;
     if (getenv("OB_VSYNC")) eglSwapInterval(plat.eglDpy, atoi(getenv("OB_VSYNC")));
-    double updateTime = 0, renderTime = 0, swapTime = 0;
 
-    double last = platformTime(), fpsTimer = last;
+    // OB_PROFILE=1: report frame rate and where the time goes every 5 seconds.
+    bool profile = getenv("OB_PROFILE") != nullptr;
+    double last = platformTime(), reportAt = last + 5;
+    double frameTime = 0;
     int frames = 0;
-    while (!plat.quit) {
+    while (!plat.quit && !app.quit) {
         platformPollEvents();
         double now = platformTime();
         float dt = (float)(now - last);
         last = now;
         if (dt > 0.1f) dt = 0.1f;
 
-        float moveX = (plat.keyD ? 1.0f : 0.0f) - (plat.keyA ? 1.0f : 0.0f);
-        float moveZ = (plat.keyS ? 1.0f : 0.0f) - (plat.keyW ? 1.0f : 0.0f);
-        float yaw = ((plat.keyRight ? 1.0f : 0.0f) - (plat.keyLeft ? 1.0f : 0.0f)) * 120.0f * dt + plat.dragYaw;
-        float pitch = ((plat.keyUp ? 1.0f : 0.0f) - (plat.keyDown ? 1.0f : 0.0f)) * 90.0f * dt + plat.dragPitch;
-        float zoom = ((plat.keyO ? 1.0f : 0.0f) - (plat.keyI ? 1.0f : 0.0f)) * 30.0f * dt;
-        plat.dragYaw = plat.dragPitch = 0;
-        double t0 = platformTime();
-        gameUpdate(dataModel, moveX, moveZ, plat.keySpace, yaw, pitch, zoom, dt);
-        double t1 = platformTime();
-
-        glViewport(0, 0, plat.width, plat.height);
-        glClearColor(0.5f, 0.6f, 0.8f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        glMatrixMode(GL_PROJECTION);
-        glLoadIdentity();
-        platformPerspective(70.0f, (float)plat.width / plat.height, 0.5f, 1024.0f);
-        glMatrixMode(GL_MODELVIEW);
-        glLoadIdentity();
-        platformLookAt(player.camEye.x, player.camEye.y, player.camEye.z,
-                       player.camTarget.x, player.camTarget.y, player.camTarget.z, 0, 1, 0);
-        gameRender();
+        appFrame(dt, plat.width, plat.height);
         if (profile) glFinish();
-        double t2 = platformTime();
+        frameTime += platformTime() - now;
         platformSwap();
-        double t3 = platformTime();
-        updateTime += t1 - t0; renderTime += t2 - t1; swapTime += t3 - t2;
 
         frames++;
-        if (now - fpsTimer >= 5.0) {
-            print_message("%.1f fps, %d chunks, %d triangles, %d bodies awake", frames / (now - fpsTimer),
-                batchWorld.lastChunksDrawn, batchWorld.lastTriangles, physicsAwakeCount());
-            if (profile)
-                print_message(" | update %.1f ms, render %.1f ms, swap %.1f ms",
-                    updateTime * 1000 / frames, renderTime * 1000 / frames, swapTime * 1000 / frames);
-            print_message("\n");
-            updateTime = renderTime = swapTime = 0;
+        if (profile && now >= reportAt) {
+            print_message("%.1f fps, frame %.1f ms, %d chunks, %d triangles, %d bodies awake\n", frames / 5.0,
+                frameTime * 1000 / frames, batchWorld.lastChunksDrawn, batchWorld.lastTriangles, physicsAwakeCount());
             frames = 0;
-            fpsTimer = now;
+            frameTime = 0;
+            reportAt = now + 5;
         }
     }
 
+    if (app.dataModel) gameUnload(app.dataModel);
     platformShutdown();
     return 0;
 }

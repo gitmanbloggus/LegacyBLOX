@@ -410,7 +410,12 @@ static void batchEndState() {
 }
 
 // Texture mode for surfaces: lit colour + (texture - 0.5)
+// Settings
+static bool renderSky = true;
+static bool renderTextures = true;
+
 static void useSurfaceTexture(GLuint tex) {
+    if (!renderTextures) tex = 0;
     if (!tex) {
         glDisable(GL_TEXTURE_2D);
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -521,8 +526,13 @@ static void skyDraw(const float eye[3]) {
         const float sr[4] = {-1, 1, 1, -1}, su[4] = {-1, -1, 1, 1};
         for (int i = 0; i < 4; i++) {
             for (int a = 0; a < 3; a++) v[i][a] = (d[a] + r[a] * sr[i] + u[a] * su[i]) * S;
-            t[i][0] = (sr[i] + 1) * 0.5f;
-            t[i][1] = (1 - su[i]) * 0.5f;
+            float u = (sr[i] + 1) * 0.5f, v = (1 - su[i]) * 0.5f;
+            // The client's up and down images are turned relative to the sides
+            // (found by matching their edges to the side images' edges).
+            if (f == 4) { float tu = u; u = v; v = 1 - tu; }            // up: rotated 90 degrees
+            else if (f == 5) { float tu = u; u = 1 - v; v = 1 - tu; }   // down: flipped across the diagonal
+            t[i][0] = u;
+            t[i][1] = v;
         }
         glBindTexture(GL_TEXTURE_2D, skyTex[f]);
         glVertexPointer(3, GL_FLOAT, 0, v);

@@ -1,0 +1,557 @@
+/*
+    OpenBLOX app: screens and controls shared by every platform.
+
+    Screens: place picker -> loading -> game, with a pause menu and settings.
+    The platform layer only creates the window and GL context, forwards
+    pointer and key events (appPointer*, appKey), calls appFrame() once per
+    frame and swaps buffers. It provides:
+        double platformTime();
+        void   platformCameraLook(...)  -- not needed; the camera is set up here
+    and the GL helpers platformPerspective() / platformLookAt().
+
+    Places are found in the folders given to appInit() (*.rbxl, *.rbxlx).
+    Settings are saved to $HOME/.openblox.cfg.
+*/
+
+#ifndef _APP_H_
+#define _APP_H_
+
+#include <ctype.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <string>
+#include <vector>
+#include <algorithm>
+
+#include "../UI/ui.h"
+
+// Game keys (held state) and menu keys, as sent by the platform
+enum AppKey {
+    KEY_NONE, KEY_W, KEY_A, KEY_S, KEY_D, KEY_JUMP,
+    KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_ZOOM_IN, KEY_ZOOM_OUT,
+    KEY_ENTER, KEY_BACK, KEY_COUNT
+};
+
+enum AppScreen { SCREEN_PICKER, SCREEN_LOADING, SCREEN_GAME, SCREEN_MENU, SCREEN_SETTINGS };
+
+struct AppSettings {
+    float drawDistance = 350;
+    bool textures = true;
+    bool sky = true;
+    bool showFps = false;
+    bool touchControls = true;
+};
+
+struct PlaceEntry {
+    std::string path, name;
+    long size;
+};
+
+struct App {
+    AppScreen screen = SCREEN_PICKER;
+    AppScreen settingsReturn = SCREEN_PICKER;
+    AppSettings settings;
+    std::vector<std::string> placeDirs;
+    std::vector<PlaceEntry> places;
+    float listScroll = 0;
+    std::string message;            // shown on the home screen (load errors)
+    std::string search;             // home screen search text
+    bool searchActive = false;      // typing goes into the search box
+    std::string playerName;
+    bool quit = false;
+
+    Node *dataModel = nullptr;
+    Node *characterModel = nullptr;
+    int loadingPlace = -1;
+    int loadingFramesShown = 0;
+    std::string placeName;
+
+    bool keys[KEY_COUNT];
+
+    // Touch controls
+    bool stickActive = false;
+    float stickX = 0, stickY = 0;   // -1..1
+    bool jumpTouch = false;
+    bool cameraDrag = false;
+    float dragYaw = 0, dragPitch = 0;
+    float lastPX = 0, lastPY = 0;
+
+    // FPS counter
+    double fpsTime = 0;
+    int fpsFrames = 0;
+    float fps = 0;
+};
+
+static App app;
+
+// ---- settings file -----------------------------------------------------------
+
+static std::string appSettingsPath() {
+    const char *home = getenv("HOME");
+    return std::string(home ? home : ".") + "/.openblox.cfg";
+}
+
+static void appLoadSettings() {
+    FILE *f = fopen(appSettingsPath().c_str(), "r");
+    if (!f) return;
+    char key[64];
+    float v;
+    while (fscanf(f, "%63s %f", key, &v) == 2) {
+        if (!strcmp(key, "drawDistance")) app.settings.drawDistance = v;
+        else if (!strcmp(key, "textures")) app.settings.textures = v != 0;
+        else if (!strcmp(key, "sky")) app.settings.sky = v != 0;
+        else if (!strcmp(key, "showFps")) app.settings.showFps = v != 0;
+        else if (!strcmp(key, "touchControls")) app.settings.touchControls = v != 0;
+    }
+    fclose(f);
+}
+
+static void appSaveSettings() {
+    FILE *f = fopen(appSettingsPath().c_str(), "w");
+    if (!f) return;
+    fprintf(f, "drawDistance %g\ntextures %d\nsky %d\nshowFps %d\ntouchControls %d\n",
+            app.settings.drawDistance, app.settings.textures, app.settings.sky,
+            app.settings.showFps, app.settings.touchControls);
+    fclose(f);
+}
+
+static void appApplySettings() {
+    batchWorld.drawDistance = app.settings.drawDistance;
+    renderTextures = app.settings.textures;
+    renderSky = app.settings.sky;
+}
+
+// ---- places --------------------------------------------------------------------
+
+static bool hasPlaceExtension(const char *name) {
+    size_t n = strlen(name);
+    return (n > 5 && !strcasecmp(name + n - 5, ".rbxl")) || (n > 6 && !strcasecmp(name + n - 6, ".rbxlx"));
+}
+
+static void appScanPlaces() {
+    app.places.clear();
+    for (size_t d = 0; d < app.placeDirs.size(); d++) {
+        DIR *dir = opendir(app.placeDirs[d].c_str());
+        if (!dir) continue;
+        while (struct dirent *e = readdir(dir)) {
+            if (!hasPlaceExtension(e->d_name)) continue;
+            PlaceEntry p;
+            p.path = app.placeDirs[d] + "/" + e->d_name;
+            p.name = e->d_name;
+            p.name = p.name.substr(0, p.name.rfind('.'));
+            FILE *f = fopen(p.path.c_str(), "rb");
+            p.size = 0;
+            if (f) { fseek(f, 0, SEEK_END); p.size = ftell(f); fclose(f); }
+            bool dup = false;
+            for (size_t i = 0; i < app.places.size() && !dup; i++) dup = app.places[i].name == p.name;
+            if (!dup) app.places.push_back(p);
+        }
+        closedir(dir);
+    }
+    std::sort(app.places.begin(), app.places.end(), [](const PlaceEntry &a, const PlaceEntry &b) {
+        return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+}
+
+static void appInit(const std::vector<std::string> &placeDirs, Node *characterModel) {
+    memset(app.keys, 0, sizeof(app.keys));
+    app.placeDirs = placeDirs;
+    app.characterModel = characterModel;
+    const char *user = getenv("USER");
+    app.playerName = (user && *user && strcmp(user, "user") && strcmp(user, "root")) ? user : "Player";
+    gameInitContent();
+    appLoadSettings();
+    appApplySettings();
+    appScanPlaces();
+    if (contentDir[0]) {
+        char path[1200];
+        snprintf(path, sizeof(path), "%s/fonts/arial.fnt", contentDir);
+        if (!fontLoad(ui.font, path)) print_message("UI: can't load the font %s\n", path);
+    }
+}
+
+// ---- input from the platform -----------------------------------------------------
+
+static void appKey(AppKey k, bool down) {
+    if (k <= KEY_NONE || k >= KEY_COUNT) return;
+    app.keys[k] = down;
+    if (!down) return;
+    bool inGame = app.screen == SCREEN_GAME;
+    switch (k) {
+        case KEY_UP:    if (!inGame) uiKey(UIKEY_UP); break;
+        case KEY_DOWN:  if (!inGame) uiKey(UIKEY_DOWN); break;
+        case KEY_LEFT:  if (!inGame) uiKey(UIKEY_LEFT); break;
+        case KEY_RIGHT: if (!inGame) uiKey(UIKEY_RIGHT); break;
+        case KEY_ENTER:
+            if (app.searchActive && app.screen == SCREEN_PICKER) app.searchActive = false;
+            else uiKey(UIKEY_ENTER);
+            break;
+        case KEY_BACK:
+            if (app.searchActive && app.screen == SCREEN_PICKER) {
+                if (!app.search.empty()) app.search.erase(app.search.size() - 1);
+                else app.searchActive = false;
+            } else {
+                uiKey(UIKEY_BACK);
+            }
+            break;
+        default: break;
+    }
+}
+
+// Typed characters (for the search box)
+static void appChar(char c) {
+    if (!app.searchActive || app.screen != SCREEN_PICKER) return;
+    if (c >= 32 && c < 127 && app.search.size() < 40) app.search += c;
+}
+
+static void appPointerDown(float x, float y) { uiPointerDown(x, y); app.lastPX = x; app.lastPY = y; }
+static void appPointerMove(float x, float y) {
+    uiPointerMove(x, y);
+    if (app.cameraDrag) {
+        app.dragYaw += (x - app.lastPX) * 0.4f;
+        app.dragPitch += (y - app.lastPY) * 0.4f;
+    }
+    app.lastPX = x; app.lastPY = y;
+}
+static void appPointerUp(float x, float y) {
+    uiPointerUp(x, y);
+    app.cameraDrag = false;
+    app.stickActive = false;
+    app.jumpTouch = false;
+    app.stickX = app.stickY = 0;
+}
+
+// ---- screens -------------------------------------------------------------------
+
+static void appTitle(const char *title) {
+    float s = uiScale();
+    uiText(ui.width * 0.5f, 18 * s, 40 * s, title, UI_TEXT, UI_CENTER);
+}
+
+static void appBackground() {
+    glClearColor(0.12f, 0.16f, 0.24f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+}
+
+// Switch to playing. Keys held in a menu are forgotten, so a key whose release
+// went to another screen can't keep the character walking or the camera turning.
+static void appEnterGame() {
+    memset(app.keys, 0, sizeof(app.keys));
+    app.stickActive = app.jumpTouch = app.cameraDrag = false;
+    app.stickX = app.stickY = 0;
+    app.dragYaw = app.dragPitch = 0;
+    app.screen = SCREEN_GAME;
+    ui.focus = -1;
+}
+
+static void appStartLoading(int index) {
+    app.loadingPlace = index;
+    app.loadingFramesShown = 0;
+    app.placeName = app.places[index].name;
+    app.screen = SCREEN_LOADING;
+}
+
+// The classic head: a yellow circle with the client's face on it.
+static void appAvatar(float cx, float cy, float r) {
+    uiCircle(cx, cy, r, uiRGBA(245, 205, 48));
+    if (faceTex) uiQuad(faceTex, cx - r, cy - r, cx + r, cy + r, 0, 0, 1, 1, uiRGBA(255, 255, 255));
+}
+
+// A placeholder thumbnail: a colour from the name, and its first letter.
+static void appThumb(float x, float y, float w, float h, const std::string &name) {
+    static const int palette[8][3] = {{196, 40, 28}, {13, 105, 172}, {75, 151, 75}, {245, 205, 48},
+                                      {218, 133, 65}, {107, 50, 124}, {39, 70, 45}, {99, 95, 98}};
+    unsigned int hsh = 0;
+    for (size_t i = 0; i < name.size(); i++) hsh = hsh * 31 + (unsigned char)name[i];
+    const int *c = palette[hsh % 8];
+    uiRect(x, y, w, h, uiRGBA(c[0], c[1], c[2]));
+    uiFrame(x, y, w, h, 2 * uiScale(), uiRGBA(0, 0, 0, 120));
+    char letter[2] = {name.empty() ? '?' : (char)toupper((unsigned char)name[0]), 0};
+    uiText(x + w * 0.5f, y + h * 0.5f - h * 0.3f, h * 0.6f, letter, uiRGBA(255, 255, 255, 220), UI_CENTER);
+}
+
+static bool appMatchesSearch(const std::string &name) {
+    if (app.search.empty()) return true;
+    std::string a = name, b = app.search;
+    for (size_t i = 0; i < a.size(); i++) a[i] = (char)tolower((unsigned char)a[i]);
+    for (size_t i = 0; i < b.size(); i++) b[i] = (char)tolower((unsigned char)b[i]);
+    return a.find(b) != std::string::npos;
+}
+
+// Home screen (from the "Roblox home screen" sketch): a top bar with
+// Settings | Search | the player, and a "Popular" grid of places on the right.
+static void appPicker() {
+    float s = uiScale(), w = (float)ui.width, h = (float)ui.height;
+    float barH = 58 * s;
+
+    // ---- place grid (drawn first so the top bar covers scrolled cards) ----
+    std::vector<int> shown;
+    for (size_t i = 0; i < app.places.size(); i++)
+        if (appMatchesSearch(app.places[i].name)) shown.push_back((int)i);
+
+    float gridX = w * 0.56f, gridW = w - gridX - 16 * s;
+    float gap = 18 * s, cardW = (gridW - gap) * 0.5f, thumbH = cardW * 0.55f, cardH = thumbH + 40 * s;
+    float top = barH + 54 * s, viewH = h - top;
+    int rows = ((int)shown.size() + 1) / 2;
+    float contentH = rows * (cardH + gap);
+    if (ui.pointerDown && ui.dragged && ui.pressX >= gridX && ui.pressY >= top) app.listScroll -= (ui.py - app.lastPY);
+    if (ui.focus >= 1 && ui.focus - 3 < (int)shown.size() && ui.focus >= 3) {        // keep the focused card visible
+        float fy = ((ui.focus - 3) / 2) * (cardH + gap);
+        if (fy < app.listScroll) app.listScroll = fy;
+        if (fy + cardH > app.listScroll + viewH) app.listScroll = fy + cardH - viewH;
+    }
+    app.listScroll = fmaxf(0, fminf(app.listScroll, fmaxf(0, contentH - viewH)));
+
+    // ---- cards (focus order: the three top bar buttons come first) ----
+    ui.widgetIndex = 3;
+    for (size_t k = 0; k < shown.size(); k++) {
+        const PlaceEntry &p = app.places[shown[k]];
+        float x = gridX + (k % 2) * (cardW + gap);
+        float y = top + (k / 2) * (cardH + gap) - app.listScroll;
+        if (y + cardH < barH || y > h) { ui.widgetIndex++; continue; }     // off screen, but keeps focus order
+        if (uiButton(x - 4 * s, y - 4 * s, cardW + 8 * s, cardH + 4 * s, "")) appStartLoading(shown[k]);
+        appThumb(x, y, cardW, thumbH, p.name);
+        uiTextFit(x + cardW * 0.5f, y + thumbH + 8 * s, 20 * s, p.name.c_str(), cardW, UI_TEXT, UI_CENTER);
+    }
+    int widgetsEnd = ui.widgetIndex;
+
+    // Cover cards scrolled under the heading and the bar
+    uiRect(gridX - 10 * s, barH, w - gridX + 10 * s, top - barH - 4 * s, uiRGBA(31, 41, 61, 255));
+    uiRect(0, 0, w, barH, uiRGBA(24, 32, 50, 255));
+    uiRect(0, barH - 3 * s, w, 3 * s, UI_TEXT);              // the underline in the sketch
+    uiText(gridX, barH + 10 * s, 34 * s, app.search.empty() ? "Popular" : "Results", UI_TEXT);
+
+    // ---- top bar: Settings | Search | player ----
+    ui.widgetIndex = 0;
+    float bx = 12 * s, by = 8 * s, bh = barH - 16 * s;
+    bool openSettings = uiButton(bx, by, 150 * s, bh, "Settings");
+    float sx = bx + 162 * s, sw = w * 0.5f - 20 * s;
+    std::string label = app.search.empty() && !app.searchActive ? "Search" : app.search + (app.searchActive ? "_" : "");
+    if (uiButton(sx, by, sw, bh, label.c_str(), app.searchActive)) app.searchActive = !app.searchActive;
+    float ux = sx + sw + 12 * s;
+    uiButton(ux, by, w - ux - 12 * s, bh, "");             // the player (nothing to open yet)
+    float ar = bh * 0.42f;
+    appAvatar(w - 12 * s - 8 * s - ar, by + bh * 0.5f, ar);
+    uiTextFit(ux + 12 * s, by + bh * 0.5f - 12 * s, 24 * s, app.playerName.c_str(), w - ux - 60 * s - 2 * ar, UI_TEXT);
+    ui.widgetIndex = widgetsEnd;
+
+    if (shown.empty()) {
+        const char *msg = app.places.empty() ? "No places yet: copy .rbxl files to" : "Nothing matches the search";
+        uiText(gridX, top + 10 * s, 18 * s, msg, UI_TEXT_DIM);
+        if (app.places.empty())
+            for (size_t i = 0; i < app.placeDirs.size() && i < 4; i++)
+                uiTextFit(gridX, top + (36 + 24 * i) * s, 16 * s, app.placeDirs[i].c_str(), gridW, UI_TEXT_DIM);
+    }
+    if (!app.message.empty()) uiText(w * 0.28f, h - 40 * s, 18 * s, app.message.c_str(), uiRGBA(255, 120, 100), UI_CENTER);
+
+    if (openSettings) { app.settingsReturn = SCREEN_PICKER; app.screen = SCREEN_SETTINGS; ui.focus = -1; }
+}
+
+static void appLoading() {
+    float s = uiScale();
+    appTitle("OpenBLOX");
+    char msg[300];
+    snprintf(msg, sizeof(msg), "Loading %s...", app.placeName.c_str());
+    uiText(ui.width * 0.5f, ui.height * 0.5f - 15 * s, 26 * s, msg, UI_TEXT, UI_CENTER);
+}
+
+// Load once the loading screen has been on screen for a frame.
+static void appDoLoading() {
+    if (app.loadingFramesShown++ < 2) return;
+    const PlaceEntry &p = app.places[app.loadingPlace];
+    FILE *f = fopen(p.path.c_str(), "rb");
+    Node *dm = f ? parseRBXL(f) : nullptr;
+    if (f) fclose(f);
+    if (!dm) {
+        app.message = "Couldn't load " + p.name;
+        app.screen = SCREEN_PICKER;
+        return;
+    }
+    app.dataModel = dm;
+    gameInit(dm, app.characterModel);
+    appApplySettings();
+    app.message.clear();
+    appEnterGame();
+}
+
+static void appLeavePlace() {
+    gameUnload(app.dataModel);
+    app.dataModel = nullptr;
+    app.screen = SCREEN_PICKER;
+    ui.focus = -1;
+}
+
+static void appSettings() {
+    float s = uiScale(), w = (float)ui.width;
+    uiRect(w * 0.5f - 280 * s, 10 * s, 560 * s, ui.height - 20 * s, UI_PANEL);
+    appTitle("Settings");
+    float x = w * 0.5f - 250 * s, bw = 500 * s, bh = 48 * s, y = 80 * s, gap = 58 * s;
+    char label[96];
+
+    snprintf(label, sizeof(label), "Draw distance: %d studs", (int)app.settings.drawDistance);
+    uiText(x, y + 12 * s, 22 * s, label, UI_TEXT);
+    if (uiButton(x + bw - 130 * s, y, 60 * s, bh, "-")) app.settings.drawDistance = fmaxf(100, app.settings.drawDistance - 50);
+    if (uiButton(x + bw - 60 * s, y, 60 * s, bh, "+")) app.settings.drawDistance = fminf(1000, app.settings.drawDistance + 50);
+    y += gap;
+    if (uiButton(x, y, bw, bh, app.settings.textures ? "Surface textures: on" : "Surface textures: off", app.settings.textures))
+        app.settings.textures = !app.settings.textures;
+    y += gap;
+    if (uiButton(x, y, bw, bh, app.settings.sky ? "Sky: on" : "Sky: off", app.settings.sky))
+        app.settings.sky = !app.settings.sky;
+    y += gap;
+    if (uiButton(x, y, bw, bh, app.settings.touchControls ? "Touch controls: on" : "Touch controls: off", app.settings.touchControls))
+        app.settings.touchControls = !app.settings.touchControls;
+    y += gap;
+    if (uiButton(x, y, bw, bh, app.settings.showFps ? "Show FPS: on" : "Show FPS: off", app.settings.showFps))
+        app.settings.showFps = !app.settings.showFps;
+    y += gap + 10 * s;
+    if (app.settingsReturn == SCREEN_PICKER) {
+        if (uiButton(x, y, bw * 0.32f, bh, "Back") || ui.keyPressed[UIKEY_BACK]) {
+            appSaveSettings();
+            app.screen = SCREEN_PICKER;
+            ui.focus = -1;
+        }
+        if (uiButton(x + bw * 0.34f, y, bw * 0.32f, bh, "Rescan places")) { appScanPlaces(); app.message.clear(); }
+        if (uiButton(x + bw * 0.68f, y, bw * 0.32f, bh, "Quit")) { appSaveSettings(); app.quit = true; }
+        appApplySettings();
+        return;
+    }
+    if (uiButton(x, y, bw, bh, "Back") || ui.keyPressed[UIKEY_BACK]) {
+        appSaveSettings();
+        app.screen = app.settingsReturn;
+        ui.focus = -1;
+    }
+    appApplySettings();
+}
+
+static void appMenu() {
+    float s = uiScale(), w = (float)ui.width;
+    float bw = 360 * s, bh = 52 * s, x = w * 0.5f - bw * 0.5f, y = 100 * s, gap = 64 * s;
+    uiRect(x - 20 * s, 20 * s, bw + 40 * s, 5 * gap + 100 * s, UI_PANEL);
+    appTitle(app.placeName.c_str());
+    if (uiButton(x, y, bw, bh, "Resume") || ui.keyPressed[UIKEY_BACK]) appEnterGame();
+    y += gap;
+    if (uiButton(x, y, bw, bh, "Reset character")) {
+        characterSpawn(gameWorld);
+        appEnterGame();
+    }
+    y += gap;
+    if (uiButton(x, y, bw, bh, "Settings")) { app.settingsReturn = SCREEN_MENU; app.screen = SCREEN_SETTINGS; ui.focus = -1; }
+    y += gap;
+    if (uiButton(x, y, bw, bh, "Leave place")) appLeavePlace();
+    y += gap;
+    if (uiButton(x, y, bw, bh, "Quit")) app.quit = true;
+}
+
+// In-game overlay: menu button, FPS, touch joystick and jump button.
+static void appHud() {
+    float s = uiScale(), w = (float)ui.width, h = (float)ui.height;
+    if (uiButton(10 * s, 10 * s, 110 * s, 44 * s, "Menu") || ui.keyPressed[UIKEY_BACK]) {
+        app.screen = SCREEN_MENU;
+        ui.focus = 0;
+        return;
+    }
+    if (app.settings.showFps) {
+        char t[32];
+        snprintf(t, sizeof(t), "%.0f fps", app.fps);
+        uiText(w - 10 * s, 12 * s, 20 * s, t, UI_TEXT, UI_RIGHT);
+    }
+
+    if (app.settings.touchControls) {
+        float r = 70 * s, cx = 30 * s + r, cy = h - 30 * s - r;
+        float jr = 50 * s, jx = w - 40 * s - jr, jy = h - 40 * s - jr;
+        // Presses: joystick, jump, or anywhere else drags the camera
+        if (ui.pressedThisFrame && !ui.pointerUsed) {
+            float dx = ui.pressX - cx, dy = ui.pressY - cy;
+            float jdx = ui.pressX - jx, jdy = ui.pressY - jy;
+            if (dx * dx + dy * dy < (r * 1.4f) * (r * 1.4f)) app.stickActive = true;
+            else if (jdx * jdx + jdy * jdy < (jr * 1.3f) * (jr * 1.3f)) app.jumpTouch = true;
+            else app.cameraDrag = true;
+            ui.pointerUsed = true;
+        }
+        float kx = cx, ky = cy;
+        if (app.stickActive && ui.pointerDown) {
+            float dx = ui.px - cx, dy = ui.py - cy, l = sqrtf(dx * dx + dy * dy);
+            if (l > r) { dx *= r / l; dy *= r / l; }
+            app.stickX = dx / r;
+            app.stickY = dy / r;
+            kx = cx + dx; ky = cy + dy;
+        }
+        uiCircle(cx, cy, r, uiRGBA(0, 0, 0, 90));
+        uiCircle(kx, ky, r * 0.45f, uiRGBA(255, 255, 255, app.stickActive ? 170 : 110));
+        uiCircle(jx, jy, jr, uiRGBA(0, 0, 0, app.jumpTouch ? 150 : 90));
+        uiText(jx, jy - 13 * s, 24 * s, "Jump", UI_TEXT, UI_CENTER);
+    } else if (ui.pressedThisFrame && !ui.pointerUsed) {
+        app.cameraDrag = true;
+        ui.pointerUsed = true;
+    }
+}
+
+static void appRenderWorld() {
+    glViewport(0, 0, ui.width, ui.height);
+    glClearColor(0.5f, 0.6f, 0.8f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    platformPerspective(70.0f, (float)ui.width / ui.height, 0.5f, 1024.0f);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    platformLookAt(player.camEye.x, player.camEye.y, player.camEye.z,
+                   player.camTarget.x, player.camTarget.y, player.camTarget.z, 0, 1, 0);
+    gameRender();
+}
+
+// One frame: update, draw the world (if any) and the UI.
+static void appFrame(float dt, int width, int height) {
+    double now = platformTime();
+    app.fpsFrames++;
+    if (now - app.fpsTime >= 1.0) {
+        app.fps = app.fpsFrames / (float)(now - app.fpsTime);
+        app.fpsFrames = 0;
+        app.fpsTime = now;
+    }
+
+    if (app.screen == SCREEN_LOADING) appDoLoading();
+
+    bool inPlace = app.dataModel && (app.screen == SCREEN_GAME || app.screen == SCREEN_MENU ||
+                                     (app.screen == SCREEN_SETTINGS && app.settingsReturn == SCREEN_MENU));
+    if (inPlace) {
+        // The HUD runs first so it can take the pointer from the camera.
+        uiBegin(width, height);
+        if (app.screen == SCREEN_GAME) appHud();
+        else if (app.screen == SCREEN_MENU) appMenu();
+        else appSettings();
+
+        bool playing = app.screen == SCREEN_GAME;
+        float moveX = (app.keys[KEY_D] ? 1.0f : 0.0f) - (app.keys[KEY_A] ? 1.0f : 0.0f) + app.stickX;
+        float moveZ = (app.keys[KEY_S] ? 1.0f : 0.0f) - (app.keys[KEY_W] ? 1.0f : 0.0f) + app.stickY;
+        float yaw = ((app.keys[KEY_RIGHT] ? 1.0f : 0.0f) - (app.keys[KEY_LEFT] ? 1.0f : 0.0f)) * 120.0f * dt + app.dragYaw;
+        float pitch = ((app.keys[KEY_UP] ? 1.0f : 0.0f) - (app.keys[KEY_DOWN] ? 1.0f : 0.0f)) * 90.0f * dt + app.dragPitch;
+        float zoom = ((app.keys[KEY_ZOOM_OUT] ? 1.0f : 0.0f) - (app.keys[KEY_ZOOM_IN] ? 1.0f : 0.0f)) * 30.0f * dt;
+        bool jump = app.keys[KEY_JUMP] || app.jumpTouch;
+        app.dragYaw = app.dragPitch = 0;
+        if (!playing) { moveX = moveZ = yaw = pitch = zoom = 0; jump = false; }
+        if (app.screen == SCREEN_GAME || app.screen == SCREEN_MENU)
+            gameUpdate(app.dataModel, moveX, moveZ, jump, yaw, pitch, zoom, playing ? dt : 0);
+
+        // Draw the world, then the UI queued above on top of it.
+        appRenderWorld();
+        uiEnd();
+        return;
+    }
+
+    glViewport(0, 0, width, height);
+    appBackground();
+    uiBegin(width, height);
+    switch (app.screen) {
+        case SCREEN_PICKER:   appPicker(); break;
+        case SCREEN_LOADING:  appLoading(); break;
+        case SCREEN_SETTINGS: appSettings(); break;
+        default: break;
+    }
+    uiEnd();
+}
+
+#endif // _APP_H_
