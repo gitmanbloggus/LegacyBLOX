@@ -100,6 +100,8 @@ static void gameReloadGL() {
     if (gameWorld) batchBuild(gameWorld);   // the old buffer ids are simply forgotten
 }
 
+static char gamePlayerName[24] = "Player";      // set by the avatar editor
+
 #ifdef OB_SCRIPTS
 static void gameStartScripts(Node *dataModel, Node *characterModel);
 #endif
@@ -267,7 +269,7 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
         players->SetParent(dataModel);
     }
     PlayerNode *pl = new PlayerNode;
-    snprintf(pl->name, sizeof(pl->name), "%s", "Player");
+    snprintf(pl->name, sizeof(pl->name), "%s", gamePlayerName);
     snprintf(pl->type, sizeof(pl->type), "Player");
     pl->parent = nullptr;
     const char *holders[2] = {"Backpack", "PlayerGui"};
@@ -287,7 +289,7 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
         delete model;
         model = inner;
     }
-    snprintf(model->name, sizeof(model->name), "Player");
+    snprintf(model->name, sizeof(model->name), "%s", gamePlayerName);
     snprintf(model->type, sizeof(model->type), "Model");
     markSimulated(model);
     gameHumanoid = dynamic_cast<HumanoidNode*>(findChildOfType(model, "Humanoid"));

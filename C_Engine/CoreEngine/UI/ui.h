@@ -206,12 +206,14 @@ static bool uiPressedIn(float x, float y, float w, float h) {
 }
 
 // A button: activated by a tap/click that starts and ends on it, or Enter when focused.
-static bool uiButton(float x, float y, float w, float h, const char *label, bool on = false) {
+// loose: a press and release inside the button count even if the finger moved
+// in between (for buttons where nothing scrolls; fingers and resistive screens wobble).
+static bool uiButton(float x, float y, float w, float h, const char *label, bool on = false, bool loose = false) {
     int index = ui.widgetIndex++;
     bool focused = ui.focus == index;
     bool hot = ui.pointerDown && uiInside(x, y, w, h, ui.pressX, ui.pressY) && uiInside(x, y, w, h, ui.px, ui.py);
     bool activated = false;
-    if (ui.releasedThisFrame && !ui.dragged && uiInside(x, y, w, h, ui.pressX, ui.pressY) && uiInside(x, y, w, h, ui.px, ui.py)) {
+    if (ui.releasedThisFrame && (loose || !ui.dragged) && uiInside(x, y, w, h, ui.pressX, ui.pressY) && uiInside(x, y, w, h, ui.px, ui.py)) {
         activated = true;
         ui.pointerUsed = true;
     }

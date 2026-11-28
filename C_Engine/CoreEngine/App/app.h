@@ -28,6 +28,7 @@
 
 #include "../UI/ui.h"
 #include "library.h"
+#include "avatar.h"
 
 // Game keys (held state) and menu keys, as sent by the platform
 enum AppKey {
@@ -36,7 +37,7 @@ enum AppKey {
     KEY_ENTER, KEY_BACK, KEY_COUNT
 };
 
-enum AppScreen { SCREEN_PICKER, SCREEN_LOADING, SCREEN_GAME, SCREEN_MENU, SCREEN_SETTINGS };
+enum AppScreen { SCREEN_PICKER, SCREEN_LOADING, SCREEN_GAME, SCREEN_MENU, SCREEN_SETTINGS, SCREEN_AVATAR };
 
 struct AppSettings {
     float drawDistance = 350;
@@ -69,7 +70,6 @@ struct App {
     std::string message;            // shown on the home screen (load errors)
     std::string search;             // home screen search text
     bool searchActive = false;      // typing goes into the search box
-    std::string playerName;
     int selected = -1;              // place shown in the detail panel
     int tab = TAB_POPULAR;
     UiImage background, defaultThumb, logo;
@@ -206,7 +206,7 @@ static void appInit(const std::vector<std::string> &placeDirs, Node *characterMo
     app.placeDirs = placeDirs;
     app.characterModel = characterModel;
     const char *user = getenv("USER");
-    app.playerName = (user && *user && strcmp(user, "user") && strcmp(user, "root")) ? user : "Player";
+    std::string defaultName = (user && *user && strcmp(user, "user") && strcmp(user, "root")) ? user : "Player";
     gameInitContent();
     appLoadSettings();
     appApplySettings();
@@ -218,6 +218,8 @@ static void appInit(const std::vector<std::string> &placeDirs, Node *characterMo
     }
     appLoadUiImages();
     libraryLoad();
+    avatarLoad(defaultName);
+    avatarApply(characterModel);
 }
 
 // ---- input from the platform -----------------------------------------------------
@@ -237,7 +239,10 @@ static void appKey(AppKey k, bool down) {
             else uiKey(UIKEY_ENTER);
             break;
         case KEY_BACK:
-            if (app.searchActive && app.screen == SCREEN_PICKER) {
+            // Typing a name on a real keyboard: Backspace deletes
+            if (app.screen == SCREEN_AVATAR && avatar.typing && !avatar.name.empty()) {
+                avatar.name.erase(avatar.name.size() - 1);
+            } else if (app.searchActive && app.screen == SCREEN_PICKER) {
                 if (!app.search.empty()) app.search.erase(app.search.size() - 1);
                 else app.searchActive = false;
             } else {
@@ -251,6 +256,10 @@ static void appKey(AppKey k, bool down) {
 
 // Typed characters (for the search box)
 static void appChar(char c) {
+    if (app.screen == SCREEN_AVATAR) {
+        if (avatar.tab == 2 && avatarNameChar(c)) { avatar.typing = true; avatarType(c); }
+        return;
+    }
     if (!app.searchActive || app.screen != SCREEN_PICKER) return;
     if (c >= 32 && c < 127 && app.search.size() < 40) app.search += c;
 }
@@ -584,7 +593,7 @@ static void appPicker() {
         if (by < ty + 30 * s) by = ty + 30 * s;
         // Play: the 2009 site's green
         bool hot = ui.pointerDown && uiInside(px, by, pw, bh, ui.pressX, ui.pressY);
-        if (uiButton(px, by, pw, bh, "")) appStartLoading(app.selected);
+        if (uiButton(px, by, pw, bh, "", false, true)) appStartLoading(app.selected);
         uiRect(px, by, pw, bh, hot ? uiRGBA(60, 190, 60) : uiRGBA(40, 160, 40));
         if (ui.focus == 3) uiFrame(px, by, pw, bh, 2 * s, UI_FOCUS);
         uiText(px + pw * 0.5f, by + (bh - 30 * s) * 0.5f, 30 * s, "Play", UI_TEXT, UI_CENTER);
@@ -606,14 +615,30 @@ static void appPicker() {
     std::string label = app.search.empty() && !app.searchActive ? "Search" : app.search + (app.searchActive ? "_" : "");
     if (uiButton(sx, by, sw, bh, label.c_str(), app.searchActive)) app.searchActive = !app.searchActive;
     float ux = sx + sw + 12 * s;
-    uiButton(ux, by, w - ux - 12 * s, bh, "");             // the player (nothing to open yet)
+    bool openAvatar = uiButton(ux, by, w - ux - 12 * s, bh, "");   // the player: avatar editor
     float ar = bh * 0.42f;
     appAvatar(w - 12 * s - 8 * s - ar, by + bh * 0.5f, ar);
-    uiTextFit(ux + 12 * s, by + bh * 0.5f - 12 * s, 24 * s, app.playerName.c_str(), w - ux - 60 * s - 2 * ar, UI_TEXT);
+    uiTextFit(ux + 12 * s, by + bh * 0.5f - 12 * s, 24 * s, avatar.name.c_str(), w - ux - 60 * s - 2 * ar, UI_TEXT);
     ui.widgetIndex = widgetsEnd;
 
     if (!app.message.empty()) uiText(w * 0.26f, h - 100 * s, 18 * s, app.message.c_str(), uiRGBA(255, 120, 100), UI_CENTER);
+    if (openAvatar) { avatarOpen(app.characterModel); app.screen = SCREEN_AVATAR; ui.focus = -1; }
     if (openSettings) { app.settingsReturn = SCREEN_PICKER; app.screen = SCREEN_SETTINGS; ui.focus = -1; }
+}
+
+static void appAvatarEditor() {
+    if (app.background.tex) {
+        appImageCover(app.background, 0, 0, (float)ui.width, (float)ui.height, uiRGBA(255, 255, 255));
+        uiRect(0, 0, (float)ui.width, (float)ui.height, uiRGBA(10, 20, 40, 150));
+    }
+    bool back = ui.keyPressed[UIKEY_BACK];
+    if (avatarScreen(app.characterModel) || back) {
+        if (avatar.name.empty()) avatar.name = "Player";
+        avatarSave();
+        avatarApply(app.characterModel);
+        app.screen = SCREEN_PICKER;
+        ui.focus = -1;
+    }
 }
 
 static void appLoading() {
@@ -864,9 +889,12 @@ static void appFrame(float dt, int width, int height) {
         case SCREEN_PICKER:   appPicker(); break;
         case SCREEN_LOADING:  appLoading(); break;
         case SCREEN_SETTINGS: appSettings(); break;
+        case SCREEN_AVATAR:   appAvatarEditor(); break;
         default: break;
     }
+    bool preview = app.screen == SCREEN_AVATAR;     // not on the frame the editor closes
     uiEnd();
+    if (preview) avatarRenderPreview(width, height);
 }
 
 #endif // _APP_H_

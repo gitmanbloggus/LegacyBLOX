@@ -64,6 +64,7 @@
     X(glPolygonOffset, void, (GLfloat, GLfloat)) \
     X(glPopMatrix, void, (void)) \
     X(glPushMatrix, void, (void)) \
+    X(glScissor, void, (GLint, GLint, GLsizei, GLsizei)) \
     X(glRotatef, void, (GLfloat, GLfloat, GLfloat, GLfloat)) \
     X(glShadeModel, void, (GLenum)) \
     X(glTexCoordPointer, void, (GLint, GLenum, GLsizei, const void *)) \
@@ -218,6 +219,7 @@ static bool glLoad() {
 #define glTexParameteri p_glTexParameteri
 #define glTranslatef p_glTranslatef
 #define glVertexPointer p_glVertexPointer
+#define glScissor p_glScissor
 #define glViewport p_glViewport
 #define eglChooseConfig p_eglChooseConfig
 #define eglCreateContext p_eglCreateContext
