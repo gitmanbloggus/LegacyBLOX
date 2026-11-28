@@ -73,8 +73,12 @@ Networks: home Wi-Fi to 3G-era mobile data. Everything below is sized for that.
 - **Transport: TLS on every client.**
   - The N900 already has a working modern TLS stack in this project: notPipe-N900 links libcurl
     with mbedTLS (TLS 1.3) statically.
-  - The same mbedTLS builds for Android 1.6 with the NDK, so the clients don't depend on their
-    systems' 2010-era OpenSSL.
+  - On Android, [Wolfius](https://github.com/gohoski/Wolfius) shows that wolfSSL brings TLS 1.3 to
+    Android 1.5+. OpenBLOX should still bundle its TLS library in the app (mbedTLS as on the N900,
+    or wolfSSL) rather than rely on Wolfius: Wolfius is a system-wide proxy that works best with
+    root and its own CA installed, which most players won't have. A phone that does run Wolfius
+    could still use the system's HTTPS through it. Either way the clients don't depend on their
+    systems' 2010-era TLS.
   - The API service serves TLS itself (Let's Encrypt) or sits behind a reverse proxy.
   - Plain HTTP is allowed only when the server is configured as LAN-only.
 - **Passwords:**
