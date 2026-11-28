@@ -88,13 +88,21 @@ struct GVtx {
 #define GVTX_UV_SCALE 32.0f
 
 struct BatchChunk {
-    MatLists opaque, transparent;
+    MatLists opaque;
     float lo[3], hi[3];
-    float cx, cz;           // chunk centre for back-to-front ordering of transparent chunks
+};
+
+// Transparent parts are kept one by one (in shared lists) so they can be sorted
+// far to near every frame; sorting whole chunks blended near glass under far glass.
+struct TransPart {
+    float lo[3], hi[3];
+    int first[MAT_COUNT], count[MAT_COUNT];     // vertex ranges in BatchWorld::transLists
 };
 
 struct BatchWorld {
     std::vector<BatchChunk> chunks;
+    MatLists transLists;
+    std::vector<TransPart> transParts;
     std::map<GLuint, std::vector<BVtx> > decals;    // static decals by texture
     float drawDistance = 1000.0f;
     int lastChunksDrawn = 0;
@@ -223,40 +231,61 @@ static int batchHiddenFaces = 0;
 static void batchAddTree(Node *n, std::unordered_map<long long, int> &index) {
     Part *p = dynamic_cast<Part*>(n);
     if (p && !p->simulated && p->transparency < 1.0f) {
-        int cx = (int)floorf(p->cf.X / BATCH_CHUNK), cz = (int)floorf(p->cf.Z / BATCH_CHUNK);
-        long long key = ((long long)cx << 32) ^ (unsigned int)cz;
-        std::unordered_map<long long, int>::iterator it = index.find(key);
-        int ci;
-        if (it == index.end()) {
-            ci = (int)batchWorld.chunks.size();
-            index[key] = ci;
-            batchWorld.chunks.push_back(BatchChunk());
-            BatchChunk &c = batchWorld.chunks.back();
-            c.lo[0] = c.lo[1] = c.lo[2] = FLT_MAX;
-            c.hi[0] = c.hi[1] = c.hi[2] = -FLT_MAX;
-            c.cx = (cx + 0.5f) * BATCH_CHUNK;
-            c.cz = (cz + 0.5f) * BATCH_CHUNK;
-        } else {
-            ci = it->second;
-        }
-        BatchChunk &c = batchWorld.chunks[ci];
         PartVisual vis = partVisual(p);
         unsigned char rgba[4];
         brickColorRGBA(p->color, p->transparency, rgba);
-        MatLists &dst = (rgba[3] < 255) ? c.transparent : c.opaque;
-        ShapeBuckets buckets;
-        size_t before[MAT_COUNT];
-        for (int m = 0; m < MAT_COUNT; m++) { buckets[m] = &dst.m[m]; before[m] = dst.m[m].size(); }
         Xform x = xformFromCFrame(p->cf);
         int hidden = hiddenFaceMask(p);
         for (int f = 0; f < 6; f++) if (hidden & (1 << f)) batchHiddenFaces++;
-        emitShape(buckets, vis.kind, vis.size, vis.offset, x, rgba, p->surface, hidden);
+
+        float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+        bool transparent = rgba[3] < 255;
+        MatLists *dst;
+        if (transparent) {
+            dst = &batchWorld.transLists;
+        } else {
+            int cx = (int)floorf(p->cf.X / BATCH_CHUNK), cz = (int)floorf(p->cf.Z / BATCH_CHUNK);
+            long long key = ((long long)cx << 32) ^ (unsigned int)cz;
+            std::unordered_map<long long, int>::iterator it = index.find(key);
+            int ci;
+            if (it == index.end()) {
+                ci = (int)batchWorld.chunks.size();
+                index[key] = ci;
+                batchWorld.chunks.push_back(BatchChunk());
+                BatchChunk &c = batchWorld.chunks.back();
+                c.lo[0] = c.lo[1] = c.lo[2] = FLT_MAX;
+                c.hi[0] = c.hi[1] = c.hi[2] = -FLT_MAX;
+            } else {
+                ci = it->second;
+            }
+            dst = &batchWorld.chunks[ci].opaque;
+        }
+        ShapeBuckets buckets;
+        size_t before[MAT_COUNT];
+        for (int m = 0; m < MAT_COUNT; m++) { buckets[m] = &dst->m[m]; before[m] = dst->m[m].size(); }
+        emitShape(buckets, vis.kind, vis.size, vis.offset, x, rgba, vis.hasMesh ? nullptr : p->surface, hidden);
         for (int m = 0; m < MAT_COUNT; m++) {
-            for (size_t i = before[m]; i < dst.m[m].size(); i++) {
+            for (size_t i = before[m]; i < dst->m[m].size(); i++) {
                 for (int k = 0; k < 3; k++) {
-                    if (dst.m[m][i].p[k] < c.lo[k]) c.lo[k] = dst.m[m][i].p[k];
-                    if (dst.m[m][i].p[k] > c.hi[k]) c.hi[k] = dst.m[m][i].p[k];
+                    if (dst->m[m][i].p[k] < lo[k]) lo[k] = dst->m[m][i].p[k];
+                    if (dst->m[m][i].p[k] > hi[k]) hi[k] = dst->m[m][i].p[k];
                 }
+            }
+        }
+        if (transparent) {
+            TransPart tp;
+            for (int k = 0; k < 3; k++) { tp.lo[k] = lo[k]; tp.hi[k] = hi[k]; }
+            for (int m = 0; m < MAT_COUNT; m++) {
+                tp.first[m] = (int)before[m];
+                tp.count[m] = (int)(dst->m[m].size() - before[m]);
+            }
+            batchWorld.transParts.push_back(tp);
+        } else {
+            BatchChunk &c = batchWorld.chunks[index[((long long)(int)floorf(p->cf.X / BATCH_CHUNK) << 32) ^
+                                                  (unsigned int)(int)floorf(p->cf.Z / BATCH_CHUNK)]];
+            for (int k = 0; k < 3; k++) {
+                if (lo[k] < c.lo[k]) c.lo[k] = lo[k];
+                if (hi[k] > c.hi[k]) c.hi[k] = hi[k];
             }
         }
         addPartDecals(p, vis, x, batchWorld.decals);
@@ -301,6 +330,8 @@ static void batchUpload(MatLists &l) {
 static void batchBuild(Node *dataModel) {
     batchWorld.chunks.clear();
     batchWorld.decals.clear();
+    batchWorld.transLists = MatLists();
+    batchWorld.transParts.clear();
     batchHiddenFaces = 0;
     occluders.clear();
     occGrid.clear();
@@ -313,24 +344,24 @@ static void batchBuild(Node *dataModel) {
     for (size_t i = 0; i < batchWorld.chunks.size(); i++) {
         for (int m = 0; m < MAT_COUNT; m++) {
             batchWorld.chunks[i].opaque.m[m].shrink_to_fit();
-            batchWorld.chunks[i].transparent.m[m].shrink_to_fit();
-            verts += batchWorld.chunks[i].opaque.m[m].size() + batchWorld.chunks[i].transparent.m[m].size();
+            verts += batchWorld.chunks[i].opaque.m[m].size();
         }
     }
+    for (int m = 0; m < MAT_COUNT; m++) verts += batchWorld.transLists.m[m].size();
     size_t decals = 0;
     for (std::map<GLuint, std::vector<BVtx> >::iterator it = batchWorld.decals.begin(); it != batchWorld.decals.end(); ++it)
         decals += it->second.size() / 6;
 #ifdef OB_GLES
     for (size_t i = 0; i < batchWorld.chunks.size(); i++) {
         batchUpload(batchWorld.chunks[i].opaque);
-        batchUpload(batchWorld.chunks[i].transparent);
     }
+    batchUpload(batchWorld.transLists);
     double mb = verts * sizeof(GVtx) / (1024.0 * 1024.0);
 #else
     double mb = verts * sizeof(BVtx) / (1024.0 * 1024.0);
 #endif
-    print_message("Renderer: %d chunks, %d triangles, %d hidden faces removed, %d decals, %.1f MB of vertices.\n",
-        (int)batchWorld.chunks.size(), (int)(verts / 3), batchHiddenFaces, (int)decals, mb);
+    print_message("Renderer: %d chunks, %d transparent parts, %d triangles, %d hidden faces removed, %d decals, %.1f MB of vertices.\n",
+        (int)batchWorld.chunks.size(), (int)batchWorld.transParts.size(), (int)(verts / 3), batchHiddenFaces, (int)decals, mb);
 }
 
 // ---------------------------------------------------------------------------
@@ -445,32 +476,43 @@ static void batchDrawArray(const std::vector<BVtx> &v) {
     batchWorld.lastTriangles += (int)v.size() / 3;
 }
 
+// Draw vertices [first, first + count) of one material list.
+static void batchDrawMat(const MatLists &l, int m, int first, int count) {
+    if (count <= 0) return;
+    useSurfaceTexture(m == MAT_SMOOTH ? 0 : surfaceTex[m]);
+#ifdef OB_GLES
+    if (l.vbo[m]) {
+        glBindBuffer(GL_ARRAY_BUFFER, l.vbo[m]);
+        glVertexPointer(3, GL_FLOAT, sizeof(GVtx), (const void *)offsetof(GVtx, p));
+        glNormalPointer(GL_BYTE, sizeof(GVtx), (const void *)offsetof(GVtx, n));
+        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(GVtx), (const void *)offsetof(GVtx, c));
+        glTexCoordPointer(2, GL_SHORT, sizeof(GVtx), (const void *)offsetof(GVtx, uv));
+        glMatrixMode(GL_TEXTURE);
+        glLoadIdentity();
+        glScalef(1.0f / GVTX_UV_SCALE, 1.0f / GVTX_UV_SCALE, 1.0f);
+        glMatrixMode(GL_MODELVIEW);
+        glDrawArrays(GL_TRIANGLES, first, count);
+        batchWorld.lastTriangles += count / 3;
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glMatrixMode(GL_TEXTURE);
+        glLoadIdentity();
+        glMatrixMode(GL_MODELVIEW);
+        return;
+    }
+#endif
+    const std::vector<BVtx> &v = l.m[m];
+    glVertexPointer(3, GL_FLOAT, sizeof(BVtx), v[0].p);
+    glNormalPointer(GL_FLOAT, sizeof(BVtx), v[0].n);
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(BVtx), v[0].c);
+    glTexCoordPointer(2, GL_FLOAT, sizeof(BVtx), v[0].uv);
+    glDrawArrays(GL_TRIANGLES, first, count);
+    batchWorld.lastTriangles += count / 3;
+}
+
 static void batchDrawLists(const MatLists &l) {
     for (int m = 0; m < MAT_COUNT; m++) {
-#ifdef OB_GLES
-        if (l.count[m]) {
-            useSurfaceTexture(m == MAT_SMOOTH ? 0 : surfaceTex[m]);
-            glBindBuffer(GL_ARRAY_BUFFER, l.vbo[m]);
-            glVertexPointer(3, GL_FLOAT, sizeof(GVtx), (const void *)offsetof(GVtx, p));
-            glNormalPointer(GL_BYTE, sizeof(GVtx), (const void *)offsetof(GVtx, n));
-            glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(GVtx), (const void *)offsetof(GVtx, c));
-            glTexCoordPointer(2, GL_SHORT, sizeof(GVtx), (const void *)offsetof(GVtx, uv));
-            glMatrixMode(GL_TEXTURE);
-            glLoadIdentity();
-            glScalef(1.0f / GVTX_UV_SCALE, 1.0f / GVTX_UV_SCALE, 1.0f);
-            glMatrixMode(GL_MODELVIEW);
-            glDrawArrays(GL_TRIANGLES, 0, l.count[m]);
-            batchWorld.lastTriangles += l.count[m] / 3;
-            glBindBuffer(GL_ARRAY_BUFFER, 0);
-            glMatrixMode(GL_TEXTURE);
-            glLoadIdentity();
-            glMatrixMode(GL_MODELVIEW);
-            continue;
-        }
-#endif
-        if (l.m[m].empty()) continue;
-        useSurfaceTexture(m == MAT_SMOOTH ? 0 : surfaceTex[m]);
-        batchDrawArray(l.m[m]);
+        int count = l.count[m] ? l.count[m] : (int)l.m[m].size();
+        batchDrawMat(l, m, 0, count);
     }
 }
 
@@ -552,13 +594,14 @@ static void skyDraw(const float eye[3]) {
     glPopMatrix();
 }
 
-static std::vector<std::pair<float, int> > transparentOrder;
+static Frustum batchFrustum;
+static float batchEye[3];
 
 // Draw the static world's opaque parts and decals. eye is the camera position
 // (for distance culling). Call batchDrawTransparent() later in the frame.
 static void batchDrawOpaque(const float eye[3]) {
-    Frustum f = frustumFromGL();
-    transparentOrder.clear();
+    batchFrustum = frustumFromGL();
+    batchEye[0] = eye[0]; batchEye[1] = eye[1]; batchEye[2] = eye[2];
     batchWorld.lastChunksDrawn = 0;
     batchWorld.lastTriangles = 0;
 
@@ -566,27 +609,36 @@ static void batchDrawOpaque(const float eye[3]) {
     for (size_t i = 0; i < batchWorld.chunks.size(); i++) {
         BatchChunk &c = batchWorld.chunks[i];
         float dist = boxDistance(c.lo, c.hi, eye);
-        if (dist > batchWorld.drawDistance || !frustumBox(f, c.lo, c.hi)) continue;
+        if (dist > batchWorld.drawDistance || !frustumBox(batchFrustum, c.lo, c.hi)) continue;
         batchWorld.lastChunksDrawn++;
         batchDrawLists(c.opaque);
-        bool hasTransparent = false;
-        for (int m = 0; m < MAT_COUNT; m++) hasTransparent |= !c.transparent.m[m].empty() || c.transparent.count[m] > 0;
-        if (hasTransparent) {
-            float dx = c.cx - eye[0], dz = c.cz - eye[2];
-            transparentOrder.push_back(std::make_pair(-(dx * dx + dz * dz), (int)i));
-        }
     }
     batchDrawDecals(batchWorld.decals);
     batchEndState();
 }
 
-// Transparent chunks found by batchDrawOpaque(), far to near, without writing depth.
+// Transparent parts, sorted far to near, without writing depth.
 static void batchDrawTransparent() {
+    static std::vector<std::pair<float, int> > order;
+    order.clear();
+    for (size_t i = 0; i < batchWorld.transParts.size(); i++) {
+        const TransPart &t = batchWorld.transParts[i];
+        if (boxDistance(t.lo, t.hi, batchEye) > batchWorld.drawDistance || !frustumBox(batchFrustum, t.lo, t.hi)) continue;
+        float d2 = 0;
+        for (int k = 0; k < 3; k++) {
+            float c = (t.lo[k] + t.hi[k]) * 0.5f - batchEye[k];
+            d2 += c * c;
+        }
+        order.push_back(std::make_pair(-d2, (int)i));
+    }
+    if (order.empty()) return;
+    std::sort(order.begin(), order.end());
     batchBeginState();
-    std::sort(transparentOrder.begin(), transparentOrder.end());
     glDepthMask(GL_FALSE);
-    for (size_t i = 0; i < transparentOrder.size(); i++)
-        batchDrawLists(batchWorld.chunks[transparentOrder[i].second].transparent);
+    for (size_t i = 0; i < order.size(); i++) {
+        const TransPart &t = batchWorld.transParts[order[i].second];
+        for (int m = 0; m < MAT_COUNT; m++) batchDrawMat(batchWorld.transLists, m, t.first[m], t.count[m]);
+    }
     glDepthMask(GL_TRUE);
     batchEndState();
 }
@@ -625,7 +677,7 @@ static void emitPartScratch(Part *p, const Xform &x) {
     PartVisual vis = partVisual(p);
     ShapeBuckets buckets;
     for (int m = 0; m < MAT_COUNT; m++) buckets[m] = &batchScratch.m[m];
-    emitShape(buckets, vis.kind, vis.size, vis.offset, x, rgba, p->surface);
+    emitShape(buckets, vis.kind, vis.size, vis.offset, x, rgba, vis.hasMesh ? nullptr : p->surface);
     addPartDecals(p, vis, x, decalScratch);
 }
 

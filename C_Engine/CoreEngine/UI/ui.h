@@ -286,6 +286,9 @@ static void uiEnd() {
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glDisable(GL_TEXTURE_2D);
         glEnable(GL_DEPTH_TEST);
+#ifdef OB_GLES
+        glEnable(GL_CULL_FACE);     // the world relies on back-face culling
+#endif
         glMatrixMode(GL_PROJECTION);
         glPopMatrix();
         glMatrixMode(GL_MODELVIEW);

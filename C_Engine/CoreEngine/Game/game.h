@@ -132,12 +132,14 @@ static void deleteTree(Node *n) {
 
 // Free everything gameInit() built, and the place itself.
 static void gameUnload(Node *dataModel) {
+#ifdef OB_GLES     // GPU buffers only exist on OpenGL ES builds
     for (size_t i = 0; i < batchWorld.chunks.size(); i++) {
-        MatLists *lists[2] = {&batchWorld.chunks[i].opaque, &batchWorld.chunks[i].transparent};
-        for (int l = 0; l < 2; l++)
-            for (int m = 0; m < MAT_COUNT; m++)
-                if (lists[l]->vbo[m]) glDeleteBuffers(1, &lists[l]->vbo[m]);
+        for (int m = 0; m < MAT_COUNT; m++)
+            if (batchWorld.chunks[i].opaque.vbo[m]) glDeleteBuffers(1, &batchWorld.chunks[i].opaque.vbo[m]);
     }
+    for (int m = 0; m < MAT_COUNT; m++)
+        if (batchWorld.transLists.vbo[m]) glDeleteBuffers(1, &batchWorld.transLists.vbo[m]);
+#endif
     float drawDistance = batchWorld.drawDistance;
     batchWorld = BatchWorld();
     batchWorld.drawDistance = drawDistance;

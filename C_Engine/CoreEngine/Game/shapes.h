@@ -57,12 +57,14 @@ struct PartVisual {
     VisualKind kind;
     float size[3];
     float offset[3];   // in the part's local space
+    bool hasMesh;      // parts with a mesh are drawn without surface textures, as in Roblox
 };
 
 static PartVisual partVisual(Part *p) {
     PartVisual v;
     v.size[0] = fabsf(p->scale.x); v.size[1] = fabsf(p->scale.y); v.size[2] = fabsf(p->scale.z);
     v.offset[0] = v.offset[1] = v.offset[2] = 0;
+    v.hasMesh = false;
     switch (p->shape) {
         case SHAPE_BALL:        v.kind = VIS_SPHERE; break;
         case SHAPE_CYLINDER:    v.kind = VIS_CYLINDER_X; break;
@@ -74,6 +76,7 @@ static PartVisual partVisual(Part *p) {
     for (size_t i = 0; i < p->children.size(); i++) {
         Mesh *m = dynamic_cast<Mesh*>(p->children[i]);
         if (!m) continue;
+        v.hasMesh = true;
         switch (m->meshType) {
             case MESH_HEAD:       v.kind = VIS_CYLINDER_Y; break;
             case MESH_WEDGE:      v.kind = VIS_WEDGE; break;
