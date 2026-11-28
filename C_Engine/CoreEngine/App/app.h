@@ -3,7 +3,8 @@
 
     Screens: place picker -> loading -> game, with a pause menu and settings.
     The platform layer only creates the window and GL context, forwards
-    pointer and key events (appPointer*, appKey), calls appFrame() once per
+    touch and key events (appTouch for each finger, or appPointer* for a single
+    pointer, appKey, appChar), calls appFrame() once per
     frame and swaps buffers. It provides:
         double platformTime();
         void   platformCameraLook(...)  -- not needed; the camera is set up here
@@ -83,6 +84,12 @@ struct App {
     bool stickJump = false;
     bool jumpTouch = false;
     bool cameraDrag = false;
+    float stickPX = 0, stickPY = 0;     // where the stick's finger is
+
+    // Fingers (multi-touch on Android 2.0+; one on the N900 and Android 1.6).
+    // Each takes a role when it touches down.
+    struct Finger { int id; int role; float x, y; bool used; } fingers[5];
+    int uiFinger = -1;                  // the finger driving the UI widgets
     float dragYaw = 0, dragPitch = 0;
     float lastPX = 0, lastPY = 0;
 
@@ -166,6 +173,7 @@ static void appScanPlaces() {
 
 static void appInit(const std::vector<std::string> &placeDirs, Node *characterModel) {
     memset(app.keys, 0, sizeof(app.keys));
+    memset(app.fingers, 0, sizeof(app.fingers));
     app.placeDirs = placeDirs;
     app.characterModel = characterModel;
     const char *user = getenv("USER");
@@ -209,10 +217,6 @@ static void appKey(AppKey k, bool down) {
     }
 }
 
-// The window lost the keyboard: releases may never arrive, so forget held keys.
-static void appFocusLost() {
-    memset(app.keys, 0, sizeof(app.keys));
-}
 
 // Typed characters (for the search box)
 static void appChar(char c) {
@@ -220,22 +224,104 @@ static void appChar(char c) {
     if (c >= 32 && c < 127 && app.search.size() < 40) app.search += c;
 }
 
-static void appPointerDown(float x, float y) { uiPointerDown(x, y); app.lastPX = x; app.lastPY = y; }
-static void appPointerMove(float x, float y) {
-    uiPointerMove(x, y);
-    if (app.cameraDrag) {
-        app.dragYaw += (x - app.lastPX) * 0.4f;
-        app.dragPitch += (y - app.lastPY) * 0.4f;
-    }
-    app.lastPX = x; app.lastPY = y;
+// ---- touch / pointer -----------------------------------------------------------
+
+enum TouchAction { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP };
+enum FingerRole { ROLE_NONE, ROLE_UI, ROLE_STICK, ROLE_JUMP, ROLE_CAMERA };
+
+// Where the HUD's controls are (shared by drawing and touch handling)
+struct HudLayout { float menuX, menuY, menuW, menuH, stickX, stickY, stickR, jumpX, jumpY, jumpR; };
+static HudLayout hudLayout() {
+    float s = ui.height / 480.0f, w = (float)ui.width, h = (float)ui.height;
+    HudLayout l;
+    l.menuX = 10 * s; l.menuY = 10 * s; l.menuW = 110 * s; l.menuH = 44 * s;
+    l.stickR = 70 * s; l.stickX = 30 * s + l.stickR; l.stickY = h - 30 * s - l.stickR;
+    l.jumpR = 50 * s; l.jumpX = w - 40 * s - l.jumpR; l.jumpY = h - 40 * s - l.jumpR;
+    return l;
 }
-static void appPointerUp(float x, float y) {
-    uiPointerUp(x, y);
-    app.cameraDrag = false;
+
+static void appReleaseStick() {
     app.stickActive = false;
-    app.jumpTouch = false;
     app.stickX = app.stickY = 0;
     app.stickJump = false;
+}
+
+// A finger (id) touched down, moved or lifted at x, y (pixels).
+static void appTouch(int id, TouchAction what, float x, float y) {
+    App::Finger *f = nullptr;
+    for (int i = 0; i < 5 && !f; i++) if (app.fingers[i].used && app.fingers[i].id == id) f = &app.fingers[i];
+
+    if (what == TOUCH_DOWN) {
+        if (f) appTouch(id, TOUCH_UP, f->x, f->y);      // a lost lift: end it first
+        f = nullptr;
+        for (int i = 0; i < 5 && !f; i++) if (!app.fingers[i].used) f = &app.fingers[i];
+        if (!f) return;
+        f->used = true; f->id = id; f->x = x; f->y = y;
+        f->role = ROLE_UI;
+        if (app.screen == SCREEN_GAME) {
+            HudLayout l = hudLayout();
+            float sdx = x - l.stickX, sdy = y - l.stickY, jdx = x - l.jumpX, jdy = y - l.jumpY;
+            if (uiInside(l.menuX, l.menuY, l.menuW, l.menuH, x, y)) f->role = ROLE_UI;
+            else if (app.settings.touchControls && sdx * sdx + sdy * sdy < (l.stickR * 1.4f) * (l.stickR * 1.4f)) f->role = ROLE_STICK;
+            else if (app.settings.touchControls && jdx * jdx + jdy * jdy < (l.jumpR * 1.3f) * (l.jumpR * 1.3f)) f->role = ROLE_JUMP;
+            else f->role = ROLE_CAMERA;
+        }
+        switch (f->role) {
+            case ROLE_UI:
+                if (app.uiFinger < 0) {
+                    app.uiFinger = id;
+                    app.lastPX = x; app.lastPY = y;
+                    uiPointerDown(x, y);
+                } else {
+                    f->role = ROLE_NONE;            // the UI follows one finger
+                }
+                break;
+            case ROLE_STICK: app.stickActive = true; app.stickPX = x; app.stickPY = y; break;
+            case ROLE_JUMP:  app.jumpTouch = true; break;
+            default: break;
+        }
+        return;
+    }
+    if (!f) return;
+
+    if (what == TOUCH_MOVE) {
+        switch (f->role) {
+            case ROLE_UI:     uiPointerMove(x, y); break;
+            case ROLE_STICK:  app.stickPX = x; app.stickPY = y; break;
+            case ROLE_CAMERA: app.dragYaw += (x - f->x) * 0.4f; app.dragPitch += (y - f->y) * 0.4f; break;
+            default: break;
+        }
+        f->x = x; f->y = y;
+        return;
+    }
+
+    // TOUCH_UP
+    switch (f->role) {
+        case ROLE_UI:    uiPointerUp(x, y); app.uiFinger = -1; break;
+        case ROLE_STICK: appReleaseStick(); break;
+        case ROLE_JUMP: {
+            bool other = false;
+            for (int i = 0; i < 5; i++)
+                if (&app.fingers[i] != f && app.fingers[i].used && app.fingers[i].role == ROLE_JUMP) other = true;
+            app.jumpTouch = other;
+            break;
+        }
+        default: break;
+    }
+    f->used = false;
+}
+
+// Single-pointer platforms (mouse, resistive touchscreen): finger 0
+static void appPointerDown(float x, float y) { appTouch(0, TOUCH_DOWN, x, y); }
+static void appPointerMove(float x, float y) { appTouch(0, TOUCH_MOVE, x, y); }
+static void appPointerUp(float x, float y) { appTouch(0, TOUCH_UP, x, y); }
+
+// The window lost the keyboard or touch: releases may never arrive, so forget
+// held keys and lift every finger.
+static void appFocusLost() {
+    memset(app.keys, 0, sizeof(app.keys));
+    for (int i = 0; i < 5; i++)
+        if (app.fingers[i].used) appTouch(app.fingers[i].id, TOUCH_UP, app.fingers[i].x, app.fingers[i].y);
 }
 
 // ---- screens -------------------------------------------------------------------
@@ -256,6 +342,8 @@ static void appEnterGame() {
     memset(app.keys, 0, sizeof(app.keys));
     app.stickActive = app.jumpTouch = app.cameraDrag = false;
     app.stickX = app.stickY = 0;
+    for (int i = 0; i < 5; i++)
+        if (app.fingers[i].used && app.fingers[i].role != ROLE_UI) app.fingers[i].used = false;
     app.dragYaw = app.dragPitch = 0;
     app.screen = SCREEN_GAME;
     ui.focus = -1;
@@ -312,6 +400,7 @@ static void appPicker() {
     int rows = ((int)shown.size() + 1) / 2;
     float contentH = rows * (cardH + gap);
     if (ui.pointerDown && ui.dragged && ui.pressX >= gridX && ui.pressY >= top) app.listScroll -= (ui.py - app.lastPY);
+    app.lastPY = ui.py;
     if (ui.focus >= 1 && ui.focus - 3 < (int)shown.size() && ui.focus >= 3) {        // keep the focused card visible
         float fy = ((ui.focus - 3) / 2) * (cardH + gap);
         if (fy < app.listScroll) app.listScroll = fy;
@@ -466,8 +555,9 @@ static void appMenu() {
 
 // In-game overlay: menu button, FPS, touch joystick and jump button.
 static void appHud() {
-    float s = uiScale(), w = (float)ui.width, h = (float)ui.height;
-    if (uiButton(10 * s, 10 * s, 110 * s, 44 * s, "Menu") || ui.keyPressed[UIKEY_BACK]) {
+    float s = uiScale(), w = (float)ui.width;
+    HudLayout l = hudLayout();
+    if (uiButton(l.menuX, l.menuY, l.menuW, l.menuH, "Menu") || ui.keyPressed[UIKEY_BACK]) {
         app.screen = SCREEN_MENU;
         ui.focus = 0;
         return;
@@ -477,51 +567,36 @@ static void appHud() {
         snprintf(t, sizeof(t), "%.0f fps", app.fps);
         uiText(w - 10 * s, 12 * s, 20 * s, t, UI_TEXT, UI_RIGHT);
     }
+    if (!app.settings.touchControls) return;
 
-    if (app.settings.touchControls) {
-        float r = 70 * s, cx = 30 * s + r, cy = h - 30 * s - r;
-        float jr = 50 * s, jx = w - 40 * s - jr, jy = h - 40 * s - jr;
-        // Presses: joystick, jump, or anywhere else drags the camera
-        if (ui.pressedThisFrame && !ui.pointerUsed) {
-            float dx = ui.pressX - cx, dy = ui.pressY - cy;
-            float jdx = ui.pressX - jx, jdy = ui.pressY - jy;
-            if (dx * dx + dy * dy < (r * 1.4f) * (r * 1.4f)) app.stickActive = true;
-            else if (jdx * jdx + jdy * jdy < (jr * 1.3f) * (jr * 1.3f)) app.jumpTouch = true;
-            else app.cameraDrag = true;
-            ui.pointerUsed = true;
-        }
-        float kx = cx, ky = cy;
-        app.stickJump = false;
-        if (app.stickActive && ui.pointerDown) {
-            float dx = ui.px - cx, dy = ui.py - cy, l = sqrtf(dx * dx + dy * dy);
-            app.stickJump = app.settings.singleTouchStick && dy < -r * 1.25f;   // pushed past the top of the ring
-            if (l > r) { dx *= r / l; dy *= r / l; }
-            // Single-touch: a small dead zone so walking straight doesn't also turn
-            app.stickX = (app.settings.singleTouchStick && fabsf(dx) < r * 0.15f) ? 0 : dx / r;
-            app.stickY = dy / r;
-            kx = cx + dx; ky = cy + dy;
-        }
-        uiCircle(cx, cy, r, uiRGBA(0, 0, 0, 90));
-        // Jump marker above the ring (single-touch stick only)
+    // Fingers were given their roles in appTouch(); here the stick is read and drawn.
+    float r = l.stickR, cx = l.stickX, cy = l.stickY;
+    float kx = cx, ky = cy;
+    app.stickJump = false;
+    if (app.stickActive) {
+        float dx = app.stickPX - cx, dy = app.stickPY - cy, len = sqrtf(dx * dx + dy * dy);
+        app.stickJump = app.settings.singleTouchStick && dy < -r * 1.25f;   // pushed past the top of the ring
+        if (len > r) { dx *= r / len; dy *= r / len; }
+        // Single-touch: a small dead zone so walking straight doesn't also turn
+        app.stickX = (app.settings.singleTouchStick && fabsf(dx) < r * 0.15f) ? 0 : dx / r;
+        app.stickY = dy / r;
+        kx = cx + dx; ky = cy + dy;
+    }
+    uiCircle(cx, cy, r, uiRGBA(0, 0, 0, 90));
+    if (app.settings.singleTouchStick) {
+        // Jump marker above the ring
         float my = cy - r * 1.25f;
-        if (app.settings.singleTouchStick) {
         UiColor mc = app.stickJump ? uiRGBA(255, 210, 60, 230) : uiRGBA(255, 255, 255, 120);
         uiPush(0);
-        {
-            UiVtx tri[3] = {{cx, my - 14 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}},
-                            {cx - 14 * s, my + 4 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}},
-                            {cx + 14 * s, my + 4 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}}};
-            ui.verts.insert(ui.verts.end(), tri, tri + 3);
-            ui.segments.back().count += 3;
-        }
-        }
-        uiCircle(kx, ky, r * 0.45f, uiRGBA(255, 255, 255, app.stickActive ? 170 : 110));
-        uiCircle(jx, jy, jr, uiRGBA(0, 0, 0, app.jumpTouch ? 150 : 90));
-        uiText(jx, jy - 13 * s, 24 * s, "Jump", UI_TEXT, UI_CENTER);
-    } else if (ui.pressedThisFrame && !ui.pointerUsed) {
-        app.cameraDrag = true;
-        ui.pointerUsed = true;
+        UiVtx tri[3] = {{cx, my - 14 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}},
+                        {cx - 14 * s, my + 4 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}},
+                        {cx + 14 * s, my + 4 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}}};
+        ui.verts.insert(ui.verts.end(), tri, tri + 3);
+        ui.segments.back().count += 3;
     }
+    uiCircle(kx, ky, r * 0.45f, uiRGBA(255, 255, 255, app.stickActive ? 170 : 110));
+    uiCircle(l.jumpX, l.jumpY, l.jumpR, uiRGBA(0, 0, 0, app.jumpTouch ? 150 : 90));
+    uiText(l.jumpX, l.jumpY - 13 * s, 24 * s, "Jump", UI_TEXT, UI_CENTER);
 }
 
 static void appRenderWorld() {

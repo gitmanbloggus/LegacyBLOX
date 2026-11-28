@@ -32,8 +32,12 @@ public class OpenBlox extends Activity {
     static native boolean nativeFrame();
     static native void nativeKey(int keyCode, boolean down);
     static native void nativeChar(int c);
-    static native void nativeTouch(int action, float x, float y);
+    static native void nativeTouch(int pointerId, int action, float x, float y);
     static native void nativePause();
+
+    // Multi-touch arrived in Android 2.0 (API 5). The calls are in MultiTouch,
+    // which only uses them on 2.0 and newer, so Android 1.6 never sees them.
+    static final boolean MULTI_TOUCH = android.os.Build.VERSION.SDK_INT >= 5 && MultiTouch.init();
 
     private GLSurfaceView view;
 
@@ -51,12 +55,17 @@ public class OpenBlox extends Activity {
             @Override
             public boolean onTouchEvent(final MotionEvent e) {
                 final int action = e.getAction() & 0xff;
-                final float x = e.getX(), y = e.getY();
-                if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_UP &&
-                    action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_CANCEL) return true;
-                queueEvent(new Runnable() {
-                    public void run() { nativeTouch(action == MotionEvent.ACTION_CANCEL ? 1 : action, x, y); }
-                });
+                if (MULTI_TOUCH) {
+                    // Android 2.0+: every finger, with its pointer id
+                    MultiTouch.send(this, e);
+                } else {
+                    final float x = e.getX(), y = e.getY();
+                    if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_UP &&
+                        action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_CANCEL) return true;
+                    queueEvent(new Runnable() {
+                        public void run() { nativeTouch(0, action == MotionEvent.ACTION_CANCEL ? 1 : action, x, y); }
+                    });
+                }
                 // Don't flood the GL thread with moves on older, slower phones.
                 if (action == MotionEvent.ACTION_MOVE) {
                     try { Thread.sleep(8); } catch (InterruptedException ignored) { }

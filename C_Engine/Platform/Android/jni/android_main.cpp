@@ -168,11 +168,9 @@ JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeChar(JNIEnv *, jclass, j
     if (c > 0 && c < 128) appChar((char)c);
 }
 
-// action: 0 down, 1 up, 2 move (MotionEvent.ACTION_*)
-JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeTouch(JNIEnv *, jclass, jint action, jfloat x, jfloat y) {
-    if (action == 0) appPointerDown(x, y);
-    else if (action == 2) appPointerMove(x, y);
-    else appPointerUp(x, y);
+// A finger (pointer id) went down (0), up (1) or moved (2), as MotionEvent.ACTION_*.
+JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeTouch(JNIEnv *, jclass, jint id, jint action, jfloat x, jfloat y) {
+    appTouch(id, action == 0 ? TOUCH_DOWN : action == 2 ? TOUCH_MOVE : TOUCH_UP, x, y);
 }
 
 JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativePause(JNIEnv *, jclass) {
