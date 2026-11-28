@@ -58,6 +58,8 @@ struct PlaceEntry {
     bool thumbTried = false;
 };
 
+#define APP_FOV 70.0f
+
 enum BrowseTab { TAB_POPULAR, TAB_RECENT, TAB_ONLINE };
 
 struct App {
@@ -99,7 +101,11 @@ struct App {
 
     // Fingers (multi-touch on Android 2.0+; one on the N900 and Android 1.6).
     // Each takes a role when it touches down.
-    struct Finger { int id; int role; float x, y; bool used; } fingers[5];
+    struct Finger { int id; int role; float x, y; bool used; float startX, startY; bool moved; } fingers[5];
+    int tool = 0;                       // GameTool in hand
+    std::vector<int> tools;             // the place's building tools
+    bool tapPending = false;            // a tap on the world with a tool in hand
+    float tapX = 0, tapY = 0;
     int uiFinger = -1;                  // the finger driving the UI widgets
     float dragYaw = 0, dragPitch = 0;
     float lastPX = 0, lastPY = 0;
@@ -269,6 +275,14 @@ static void appChar(char c) {
 enum TouchAction { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP };
 enum FingerRole { ROLE_NONE, ROLE_UI, ROLE_STICK, ROLE_JUMP, ROLE_CAMERA };
 
+// The tool buttons along the bottom of the screen
+static void hudToolRect(int i, int count, float *x, float *y, float *w, float *h) {
+    float s = ui.height / 480.0f, bw = 108 * s, gap = 6 * s;
+    *w = bw; *h = 44 * s;
+    *x = ui.width * 0.5f - (count * bw + (count - 1) * gap) * 0.5f + i * (bw + gap);
+    *y = ui.height - *h - 8 * s;
+}
+
 // Where the HUD's controls are (shared by drawing and touch handling)
 struct HudLayout { float menuX, menuY, menuW, menuH, stickX, stickY, stickR, jumpX, jumpY, jumpR; };
 static HudLayout hudLayout() {
@@ -297,11 +311,18 @@ static void appTouch(int id, TouchAction what, float x, float y) {
         for (int i = 0; i < 5 && !f; i++) if (!app.fingers[i].used) f = &app.fingers[i];
         if (!f) return;
         f->used = true; f->id = id; f->x = x; f->y = y;
+        f->startX = x; f->startY = y; f->moved = false;
         f->role = ROLE_UI;
         if (app.screen == SCREEN_GAME) {
             HudLayout l = hudLayout();
             float sdx = x - l.stickX, sdy = y - l.stickY, jdx = x - l.jumpX, jdy = y - l.jumpY;
-            if (uiInside(l.menuX, l.menuY, l.menuW, l.menuH, x, y)) f->role = ROLE_UI;
+            bool onTool = false;
+            for (int i = 0; i < (int)app.tools.size() && !onTool; i++) {
+                float bx, by, bw, bh;
+                hudToolRect(i, (int)app.tools.size(), &bx, &by, &bw, &bh);
+                onTool = uiInside(bx, by, bw, bh, x, y);
+            }
+            if (uiInside(l.menuX, l.menuY, l.menuW, l.menuH, x, y) || onTool) f->role = ROLE_UI;
             else if (app.settings.touchControls && sdx * sdx + sdy * sdy < (l.stickR * 1.4f) * (l.stickR * 1.4f)) f->role = ROLE_STICK;
             else if (app.settings.touchControls && jdx * jdx + jdy * jdy < (l.jumpR * 1.3f) * (l.jumpR * 1.3f)) f->role = ROLE_JUMP;
             else f->role = ROLE_CAMERA;
@@ -330,7 +351,10 @@ static void appTouch(int id, TouchAction what, float x, float y) {
             case ROLE_STICK:  app.stickPX = x; app.stickPY = y; break;
             // Dragging right turns the view right; dragging up swings the camera
             // down behind the character so the view tilts up.
-            case ROLE_CAMERA: app.dragYaw -= (x - f->x) * 0.4f; app.dragPitch += (y - f->y) * 0.4f; break;
+            case ROLE_CAMERA:
+                if (fabsf(x - f->startX) + fabsf(y - f->startY) > 20.0f * ui.height / 480.0f) f->moved = true;
+                if (app.tool && !f->moved) return;      // maybe a tap: don't turn yet
+                app.dragYaw -= (x - f->x) * 0.4f; app.dragPitch += (y - f->y) * 0.4f; break;
             default: break;
         }
         f->x = x; f->y = y;
@@ -348,6 +372,9 @@ static void appTouch(int id, TouchAction what, float x, float y) {
             app.jumpTouch = other;
             break;
         }
+        case ROLE_CAMERA:
+            if (app.tool && !f->moved && app.screen == SCREEN_GAME) { app.tapPending = true; app.tapX = x; app.tapY = y; }
+            break;
         default: break;
     }
     f->used = false;
@@ -671,6 +698,12 @@ static void appDoLoading() {
     app.thumbPending = true;
     app.thumbTimer = 0;
     gameInit(dm, app.characterModel);
+    app.tool = 0;
+    app.tapPending = false;
+    app.tools.clear();
+#ifdef OB_SCRIPTS
+    gameFindTools(dm, app.tools);
+#endif
     appApplySettings();
     app.message.clear();
     appEnterGame();
@@ -782,6 +815,24 @@ static void appHud() {
             }
         }
     }
+#ifdef OB_SCRIPTS
+    // Building tools: tap one to hold it, then tap the world
+    static const char *toolNames[4] = {"", "Hammer", "Clone", "Move"};
+    for (int i = 0; i < (int)app.tools.size(); i++) {
+        float bx, by, bw, bh;
+        hudToolRect(i, (int)app.tools.size(), &bx, &by, &bw, &bh);
+        int t = app.tools[i];
+        if (uiButton(bx, by, bw, bh, toolNames[t], app.tool == t, true)) {
+            app.tool = app.tool == t ? 0 : t;
+            gameHeldPart = nullptr;
+        }
+    }
+    if (app.tool) {
+        const char *hint = app.tool == TOOL_HAMMER ? "Tap a brick to break it" : app.tool == TOOL_CLONE ? "Tap a brick to copy it" :
+                           gameHeldPart ? "Tap where to put it" : "Tap a brick to pick it up";
+        uiText(w * 0.5f, ui.height - 78 * s, 18 * s, hint, UI_TEXT, UI_CENTER);
+    }
+#endif
     if (!app.settings.touchControls) return;
 
     // Fingers were given their roles in appTouch(); here the stick is read and drawn.
@@ -820,7 +871,7 @@ static void appRenderWorld() {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    platformPerspective(70.0f, (float)ui.width / ui.height, 0.5f, 1024.0f);
+    platformPerspective(APP_FOV, (float)ui.width / ui.height, 0.5f, 1024.0f);
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
     platformLookAt(player.camEye.x, player.camEye.y, player.camEye.z,
@@ -866,6 +917,17 @@ static void appFrame(float dt, int width, int height) {
         if (!playing) { moveX = moveZ = yaw = pitch = zoom = 0; jump = false; }
         if (app.screen == SCREEN_GAME || app.screen == SCREEN_MENU)
             gameUpdate(app.dataModel, moveX, moveZ, jump, yaw, pitch, zoom, playing ? dt : 0);
+#ifdef OB_SCRIPTS
+        if (app.tapPending && playing && app.tool) {
+            // The ray from the camera through the tapped pixel
+            V3 fwd = v3norm(v3sub(player.camTarget, player.camEye));
+            V3 right = v3norm(v3cross(fwd, v3(0, 1, 0))), up = v3cross(right, fwd);
+            float t = tanf(APP_FOV * 0.5f * (float)M_PI / 180.0f);
+            float sx = (app.tapX / width * 2 - 1) * t * width / height, sy = (1 - app.tapY / height * 2) * t;
+            gameUseTool(app.tool, player.camEye, v3norm(v3add(fwd, v3add(v3mul(right, sx), v3mul(up, sy)))));
+        }
+        app.tapPending = false;
+#endif
 
         // Draw the world, then the UI queued above on top of it.
         appRenderWorld();

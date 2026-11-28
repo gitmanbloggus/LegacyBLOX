@@ -35,6 +35,7 @@
 #define CHAR_STEP_UP         1.2f     // tallest ledge walked onto without jumping
 #define CHAR_MASS            13.0f    // sum of the six body part volumes
 #define CHAR_PUSH            0.3f     // share of the character's momentum given to pushed parts
+#define CHAR_CLIMB_SPEED     11.0f    // up and down trusses, studs/s
 
 static const float charSphereY[3] = {1.0f, 2.5f, 4.0f};
 
@@ -53,6 +54,11 @@ struct Character {
     V3 vel;
     float yaw = 0;          // facing, degrees
     bool grounded = false;
+    bool climbing = false;  // on a truss
+    V3 climbDir;            // toward the truss
+    float climbDelay = 0;   // after jumping off, before grabbing again
+    float walkSpeed = CHAR_WALK_SPEED;
+    Part *standingOn = nullptr;     // a moving part underfoot: the character rides it
     float forcefield = 0;   // seconds of ForceField left
     bool neutral = true;    // Player.Neutral (no teams in solo play)
     int teamColor = 0;
@@ -155,6 +161,8 @@ static void characterSpawn(Node *dataModel) {
 
     player.vel = v3(0, 0, 0);
     player.grounded = false;
+    player.climbing = false;
+    player.standingOn = nullptr;
     player.forcefield = (float)duration;
     player.active = true;
 }
@@ -182,6 +190,7 @@ static bool characterResolve() {
                 if (n.y > 0.7f) {           // floor, up to about 45 degrees
                     player.pos.y += depth / n.y;
                     player.grounded = true;
+                    if (shape.body >= 0) player.standingOn = shape.part;
                     if (player.vel.y < 0) player.vel.y = 0;
                 } else {
                     if (n.y > -0.7f) wall = true;
@@ -194,6 +203,20 @@ static bool characterResolve() {
         if (!any) break;
     }
     return wall;
+}
+
+// Is there a truss just ahead (dir, on the ground plane) at body height?
+static bool characterTrussAhead(V3 dir) {
+    bool found = false;
+    static const float heights[4] = {0.3f, 1.4f, 2.6f, 3.6f};
+    for (int i = 0; i < 4 && !found; i++) {
+        V3 c = v3(player.pos.x + dir.x * 1.2f, player.pos.y + heights[i], player.pos.z + dir.z * 1.2f);
+        collideForEachNear(c, 0.4f, [&](const CollideShape &shape) {
+            V3 n; float depth;
+            if (!found && shape.part && shape.part->truss && collideSphere(shape, c, 0.4f, &n, &depth)) found = true;
+        });
+    }
+    return found;
 }
 
 // moveX/moveZ: input axes (right, back) in -1..1; jumpHeld: jump key.
@@ -209,12 +232,40 @@ static void characterUpdate(Node *dataModel, float moveX, float moveZ, bool jump
     float wl = v3len(wish);
     if (wl > 1) wish = v3mul(wish, 1.0f / wl);
 
-    player.vel.x = wish.x * CHAR_WALK_SPEED;
-    player.vel.z = wish.z * CHAR_WALK_SPEED;
-    if (jumpHeld && player.grounded) player.vel.y = CHAR_JUMP_VELOCITY;
+    player.vel.x = wish.x * player.walkSpeed;
+    player.vel.z = wish.z * player.walkSpeed;
+    if (jumpHeld && player.grounded && !player.climbing) player.vel.y = CHAR_JUMP_VELOCITY;
 
-    // Turn to face the walking direction.
-    if (wl > 0.01f) {
+    // Trusses: walk into one to grab it, then forward climbs and back goes down.
+    if (player.climbDelay > 0) player.climbDelay -= dt;
+    if (!player.climbing && wl > 0.2f && player.climbDelay <= 0) {
+        V3 dir = v3norm(wish);
+        if (characterTrussAhead(dir)) { player.climbing = true; player.climbDir = dir; }
+    }
+    if (player.climbing) {
+        float toward = v3dot(wish, player.climbDir);
+        if (jumpHeld && !player.grounded) {            // jump off, away from the truss
+            player.climbing = false;
+            player.climbDelay = 0.35f;
+            player.vel = v3mul(player.climbDir, -player.walkSpeed * 0.6f);
+            player.vel.y = CHAR_JUMP_VELOCITY * 0.7f;
+        } else if (!characterTrussAhead(player.climbDir)) {
+            player.climbing = false;
+            // Off the top: a hop to get onto whatever is there
+            if (toward > 0.3f) player.vel.y = 28.0f;
+        } else if (player.grounded && toward < -0.3f) {
+            player.climbing = false;                    // walked away at the bottom
+        } else {
+            float up = toward > 0.3f ? 1.0f : toward < -0.3f ? -1.0f : 0.0f;
+            player.vel = v3mul(player.climbDir, up > 0 ? 2.0f : 0.0f);
+            player.vel.y = up * CHAR_CLIMB_SPEED;
+        }
+    }
+
+    // Turn to face the walking direction (the truss while climbing).
+    if (player.climbing) {
+        player.yaw = atan2f(player.climbDir.x, player.climbDir.z) * 180.0f / (float)M_PI;
+    } else if (wl > 0.01f) {
         float target = atan2f(wish.x, wish.z) * 180.0f / (float)M_PI;
         float diff = fmodf(target - player.yaw + 540.0f, 360.0f) - 180.0f;
         float turn = 720.0f * dt;
@@ -230,10 +281,21 @@ static void characterUpdate(Node *dataModel, float moveX, float moveZ, bool jump
     bool wasGrounded = player.grounded;
     player.grounded = false;
     characterTouching.clear();
+    // Carried along by the moving part stood on last frame
+    if (wasGrounded && player.standingOn) {
+        if (Body *b = physicsBodyOf(player.standingOn)) {
+            if (!bodyIdle(*b)) {
+                V3 r = v3sub(player.pos, b->pos);
+                V3 carry = v3add(b->vel, v3cross(b->angVel, r));
+                player.pos = v3add(player.pos, v3mul(carry, dt));
+            }
+        }
+    }
+    player.standingOn = nullptr;
     for (int i = 0; i < steps; i++) {
         V3 start = player.pos;
         V3 moveH = v3(player.vel.x * h, 0, player.vel.z * h);
-        player.vel.y -= CHAR_GRAVITY * h;
+        if (!player.climbing) player.vel.y -= CHAR_GRAVITY * h;
         player.pos = v3add(player.pos, v3mul(player.vel, h));
         bool wall = characterResolve();
 
@@ -258,9 +320,10 @@ static void characterUpdate(Node *dataModel, float moveX, float moveZ, bool jump
     }
 
     // Animation state
-    float moving = (player.grounded && wl > 0.01f) ? 1.0f : 0.0f;
+    float moving = ((player.grounded || player.climbing) && wl > 0.01f) ? 1.0f : 0.0f;
     player.walkAmount += (moving - player.walkAmount) * fminf(dt * 10.0f, 1.0f);
-    player.airAmount += ((player.grounded ? 0.0f : 1.0f) - player.airAmount) * fminf(dt * 10.0f, 1.0f);
+    float air = player.climbing ? 0.8f : player.grounded ? 0.0f : 1.0f;     // arms up
+    player.airAmount += (air - player.airAmount) * fminf(dt * 10.0f, 1.0f);
     player.walkPhase = fmodf(player.walkPhase + dt * 9.0f * moving, 2.0f * (float)M_PI);
 
     if (player.forcefield > 0) player.forcefield -= dt;

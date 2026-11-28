@@ -54,8 +54,9 @@ struct Connection {
     int id;
     Node *node;
     int event;          // ScriptEvent
-    int funcRef;        // registry reference to the Lua function
+    int funcRef;        // registry reference to the Lua function, or the waiting thread
     bool connected;
+    bool once;          // signal:wait(): resume the thread, one time
 };
 
 enum ScriptEvent { EV_TOUCHED, EV_CHILD_ADDED, EV_CHILD_REMOVED, EV_CHANGED, EV_PLAYER_ADDED, EV_DIED, EV_CHATTED,
@@ -77,6 +78,10 @@ struct ScriptRuntime {
 static ScriptRuntime scripts;
 // Called with an instance (and everything under it) a script changed in the world.
 static void (*scriptOnPartsChanged)(Node *n) = nullptr;
+// Changes that affect joints and physics.
+enum StructChange { STRUCT_ADDED, STRUCT_REMOVED, STRUCT_CHANGED, STRUCT_MAKE_JOINTS, STRUCT_BREAK_JOINTS };
+static void (*scriptOnStructure)(Node *n, int change) = nullptr;
+static void (*scriptOnExplosion)(ExplosionNode *e) = nullptr;
 static Node *scriptCharacter = nullptr;      // the local character model (set by the game)
 static void (*scriptTeleportCharacter)(double x, double y, double z) = nullptr;
 
@@ -183,6 +188,14 @@ static int vecNew(lua_State *L) {
     pushVec3(L, luaL_optnumber(L, 1, 0), luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0));
     return 1;
 }
+static int vecDot(lua_State *L) { LVec3 *a = checkVec3(L, 1), *b = checkVec3(L, 2); lua_pushnumber(L, a->x * b->x + a->y * b->y + a->z * b->z); return 1; }
+static int vecCross(lua_State *L) { LVec3 *a = checkVec3(L, 1), *b = checkVec3(L, 2); pushVec3(L, a->y * b->z - a->z * b->y, a->z * b->x - a->x * b->z, a->x * b->y - a->y * b->x); return 1; }
+static int vecLerp(lua_State *L) {
+    LVec3 *a = checkVec3(L, 1), *b = checkVec3(L, 2);
+    double t = luaL_checknumber(L, 3);
+    pushVec3(L, a->x + (b->x - a->x) * t, a->y + (b->y - a->y) * t, a->z + (b->z - a->z) * t);
+    return 1;
+}
 static int vecIndex(lua_State *L) {
     LVec3 *v = checkVec3(L, 1);
     const char *k = luaL_checkstring(L, 2);
@@ -194,7 +207,11 @@ static int vecIndex(lua_State *L) {
         double l = sqrt(v->x * v->x + v->y * v->y + v->z * v->z);
         if (l < 1e-12) l = 1;
         pushVec3(L, v->x / l, v->y / l, v->z / l);
-    } else return luaL_error(L, "%s is not a valid member of Vector3", k);
+    } else if (!strcmp(k, "Dot") || !strcmp(k, "dot")) lua_pushcfunction(L, vecDot);
+    else if (!strcmp(k, "Cross") || !strcmp(k, "cross")) lua_pushcfunction(L, vecCross);
+    else if (!strcmp(k, "lerp") || !strcmp(k, "Lerp")) lua_pushcfunction(L, vecLerp);
+    else if (!strcmp(k, "Magnitude")) lua_pushnumber(L, sqrt(v->x * v->x + v->y * v->y + v->z * v->z));
+    else return luaL_error(L, "%s is not a valid member of Vector3", k);
     return 1;
 }
 static int vecAdd(lua_State *L) { LVec3 *a = checkVec3(L, 1), *b = checkVec3(L, 2); pushVec3(L, a->x + b->x, a->y + b->y, a->z + b->z); return 1; }
@@ -265,6 +282,43 @@ static int cfAngles(lua_State *L) {
     pushCFrame(L, c);
     return 1;
 }
+static LCFrame cframeInverse(const LCFrame &a) {
+    LCFrame c;
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) c.r[i][j] = a.r[j][i];
+    for (int i = 0; i < 3; i++) c.p[i] = -(c.r[i][0] * a.p[0] + c.r[i][1] * a.p[1] + c.r[i][2] * a.p[2]);
+    return c;
+}
+static LCFrame cframeMul(const LCFrame &a, const LCFrame &b) {
+    LCFrame c;
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) c.r[i][j] = a.r[i][0] * b.r[0][j] + a.r[i][1] * b.r[1][j] + a.r[i][2] * b.r[2][j];
+        c.p[i] = a.p[i] + a.r[i][0] * b.p[0] + a.r[i][1] * b.p[1] + a.r[i][2] * b.p[2];
+    }
+    return c;
+}
+static int cfInverse(lua_State *L) { pushCFrame(L, cframeInverse(*checkCFrame(L, 1))); return 1; }
+static int cfToWorld(lua_State *L) { pushCFrame(L, cframeMul(*checkCFrame(L, 1), *checkCFrame(L, 2))); return 1; }
+static int cfToObject(lua_State *L) { pushCFrame(L, cframeMul(cframeInverse(*checkCFrame(L, 1)), *checkCFrame(L, 2))); return 1; }
+static int cfTransform(lua_State *L, bool inverse, bool point) {
+    LCFrame c = *checkCFrame(L, 1);
+    if (inverse) c = cframeInverse(c);
+    LVec3 *v = checkVec3(L, 2);
+    double out[3];
+    for (int i = 0; i < 3; i++)
+        out[i] = (point ? c.p[i] : 0) + c.r[i][0] * v->x + c.r[i][1] * v->y + c.r[i][2] * v->z;
+    pushVec3(L, out[0], out[1], out[2]);
+    return 1;
+}
+static int cfPointWorld(lua_State *L) { return cfTransform(L, false, true); }
+static int cfPointObject(lua_State *L) { return cfTransform(L, true, true); }
+static int cfVectorWorld(lua_State *L) { return cfTransform(L, false, false); }
+static int cfVectorObject(lua_State *L) { return cfTransform(L, true, false); }
+static int cfComponents(lua_State *L) {
+    LCFrame *c = checkCFrame(L, 1);
+    for (int i = 0; i < 3; i++) lua_pushnumber(L, c->p[i]);
+    for (int i = 0; i < 9; i++) lua_pushnumber(L, c->r[i / 3][i % 3]);
+    return 12;
+}
 static int cfIndex(lua_State *L) {
     LCFrame *c = checkCFrame(L, 1);
     const char *k = luaL_checkstring(L, 2);
@@ -273,7 +327,15 @@ static int cfIndex(lua_State *L) {
     else if (!strcmp(k, "y") || !strcmp(k, "Y")) lua_pushnumber(L, c->p[1]);
     else if (!strcmp(k, "z") || !strcmp(k, "Z")) lua_pushnumber(L, c->p[2]);
     else if (!strcmp(k, "lookVector")) pushVec3(L, -c->r[0][2], -c->r[1][2], -c->r[2][2]);
-    else return luaL_error(L, "%s is not a valid member of CFrame", k);
+    else {
+        static const struct { const char *name; lua_CFunction fn; } methods[] = {
+            {"inverse", cfInverse}, {"Inverse", cfInverse}, {"toWorldSpace", cfToWorld}, {"toObjectSpace", cfToObject},
+            {"pointToWorldSpace", cfPointWorld}, {"pointToObjectSpace", cfPointObject},
+            {"vectorToWorldSpace", cfVectorWorld}, {"vectorToObjectSpace", cfVectorObject}, {"components", cfComponents}};
+        for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++)
+            if (!strcmp(k, methods[i].name)) { lua_pushcfunction(L, methods[i].fn); return 1; }
+        return luaL_error(L, "%s is not a valid member of CFrame", k);
+    }
     return 1;
 }
 static int cfMul(lua_State *L) {
@@ -432,9 +494,14 @@ static void setParent(Node *n, Node *newParent) {
     if (old == newParent) return;
     for (Node *p = newParent; p; p = p->parent)
         if (p == n) return;                  // can't parent to a descendant
+    bool was = inWorld(n);
     markDirty(n);
     n->Reparent(newParent);
+    bool is = inWorld(n);
+    if (scriptOnStructure && was != is) scriptOnStructure(n, is ? STRUCT_ADDED : STRUCT_REMOVED);
     markDirty(n);
+    if (!was && is && scriptOnExplosion)
+        if (ExplosionNode *e = dynamic_cast<ExplosionNode*>(n)) scriptOnExplosion(e);
     if (old) fireEvent(old, EV_CHILD_REMOVED, n);
     if (newParent) fireEvent(newParent, EV_CHILD_ADDED, n);
     fireEventString(n, EV_CHANGED, "Parent");
@@ -484,7 +551,39 @@ static int mGetFullName(lua_State *L) {
     lua_pushstring(L, s.c_str());
     return 1;
 }
-static int mNoop(lua_State *) { return 0; }       // MakeJoints, BreakJoints: joints are rebuilt with the world
+static int mMakeJoints(lua_State *L) {
+    Node *n = toInstance(L, 1);
+    if (scriptOnStructure && inWorld(n)) scriptOnStructure(n, STRUCT_MAKE_JOINTS);
+    return 0;
+}
+static int mBreakJoints(lua_State *L) {
+    Node *n = toInstance(L, 1);
+    if (scriptOnStructure && inWorld(n)) scriptOnStructure(n, STRUCT_BREAK_JOINTS);
+    return 0;
+}
+static int mTakeDamage(lua_State *L) {
+    HumanoidNode *h = dynamic_cast<HumanoidNode*>(toInstance(L, 1));
+    if (!h) return luaL_error(L, "TakeDamage: not a Humanoid");
+    float before = h->health;
+    h->health = (float)fmax(0.0, fmin((double)h->health - luaL_checknumber(L, 2), (double)h->maxHealth));
+    if (before > 0 && h->health <= 0) fireEvent(h, EV_DIED, nullptr);
+    return 0;
+}
+static int mIsDescendantOf(lua_State *L) {
+    Node *n = toInstance(L, 1), *a = toInstance(L, 2);
+    bool is = false;
+    for (Node *p = n->parent; p && !is; p = p->parent) is = p == a;
+    lua_pushboolean(L, is);
+    return 1;
+}
+static int mGetPlayerFromCharacter(lua_State *L) {
+    Node *n = toInstance(L, 1), *c = toInstance(L, 2);
+    for (size_t i = 0; i < n->children.size(); i++)
+        if (PlayerNode *p = dynamic_cast<PlayerNode*>(n->children[i]))
+            if (c && p->character == c) { pushInstance(L, p); return 1; }
+    lua_pushnil(L);
+    return 1;
+}
 static int mGetService(lua_State *L) {
     Node *n = toInstance(L, 1);
     const char *c = luaL_checkstring(L, 2);
@@ -574,10 +673,13 @@ static int mMoveTo(lua_State *L) {
     return 0;
 }
 static int mDebrisAddItem(lua_State *L);
+static void queueThread(lua_State *L, lua_State *thread, double delay);
 
 static const struct { const char *name; lua_CFunction fn; } instanceMethods[] = {
     {"GetChildren", mGetChildren}, {"FindFirstChild", mFindFirstChild}, {"Remove", mRemove}, {"Destroy", mRemove},
-    {"Clone", mClone}, {"IsA", mIsA}, {"GetFullName", mGetFullName}, {"MakeJoints", mNoop}, {"BreakJoints", mNoop},
+    {"Clone", mClone}, {"IsA", mIsA}, {"GetFullName", mGetFullName}, {"MakeJoints", mMakeJoints}, {"BreakJoints", mBreakJoints},
+    {"TakeDamage", mTakeDamage}, {"IsDescendantOf", mIsDescendantOf}, {"Children", mGetChildren},
+    {"GetPlayerFromCharacter", mGetPlayerFromCharacter}, {"PlayerFromCharacter", mGetPlayerFromCharacter},
     {"GetService", mGetService}, {"service", mGetService}, {"GetPlayers", mGetPlayers}, {"AddItem", mDebrisAddItem},
     {"MoveTo", mMoveTo}, {"SaveNumber", mSaveValue}, {"SaveString", mSaveValue}, {"SaveBoolean", mSaveValue},
     {"LoadNumber", mLoadNumber}, {"LoadString", mLoadString}, {"LoadBoolean", mLoadBoolean},
@@ -598,6 +700,7 @@ static int sigConnect(lua_State *L) {
     c.event = s->event;
     c.funcRef = luaL_ref(L, LUA_REGISTRYINDEX);
     c.connected = true;
+    c.once = false;
     scripts.connectionsByNode[c.node].push_back((int)scripts.connections.size());
     scripts.connections.push_back(c);
     LConnection *lc = (LConnection *)lua_newuserdata(L, sizeof(LConnection));
@@ -606,8 +709,24 @@ static int sigConnect(lua_State *L) {
     lua_setmetatable(L, -2);
     return 1;
 }
+// signal:wait() parks the thread until the event fires and returns its argument.
+static int sigWait(lua_State *L) {
+    LSignal *s = (LSignal *)luaL_checkudata(L, 1, MT_SIGNAL);
+    Connection c;
+    c.id = scripts.nextConnection++;
+    c.node = s->node;
+    c.event = s->event;
+    lua_pushthread(L);
+    c.funcRef = luaL_ref(L, LUA_REGISTRYINDEX);
+    c.connected = true;
+    c.once = true;
+    scripts.connectionsByNode[c.node].push_back((int)scripts.connections.size());
+    scripts.connections.push_back(c);
+    return lua_yield(L, 0);
+}
 static int sigIndex(lua_State *L) {
     const char *k = luaL_checkstring(L, 2);
+    if (!strcmp(k, "wait") || !strcmp(k, "Wait")) { lua_pushcfunction(L, sigWait); return 1; }
     if (!strcmp(k, "connect") || !strcmp(k, "Connect")) { lua_pushcfunction(L, sigConnect); return 1; }
     return luaL_error(L, "%s is not a valid member of RBXScriptSignal", k);
 }
@@ -635,6 +754,18 @@ static void fireEventWith(Node *n, int event, PushArg pushArg) {
     for (size_t li = 0; li < list.size(); li++) {
         Connection c = scripts.connections[list[li]];
         if (!c.connected || c.event != event) continue;
+        if (c.once) {
+            scripts.connections[list[li]].connected = false;
+            lua_rawgeti(scripts.L, LUA_REGISTRYINDEX, c.funcRef);
+            lua_State *waiting = lua_tothread(scripts.L, -1);
+            lua_pop(scripts.L, 1);
+            if (waiting && lua_status(waiting) == LUA_YIELD) {
+                pushArg(waiting);
+                resumeThread(waiting, 1, scriptEventNames[event]);
+            }
+            luaL_unref(scripts.L, LUA_REGISTRYINDEX, c.funcRef);
+            continue;
+        }
         lua_State *th = lua_newthread(scripts.L);
         int ref = luaL_ref(scripts.L, LUA_REGISTRYINDEX);
         lua_rawgeti(th, LUA_REGISTRYINDEX, c.funcRef);
@@ -653,7 +784,7 @@ enum PropId {
     P_NONE, P_NAME, P_CLASSNAME, P_PARENT, P_ARCHIVABLE, P_POSITION, P_SIZE, P_CFRAME, P_BRICKCOLOR,
     P_TRANSPARENCY, P_REFLECTANCE, P_ANCHORED, P_CANCOLLIDE, P_LOCKED, P_VELOCITY, P_ROTVELOCITY,
     P_SURFACE, P_DISABLED, P_TEXT, P_VALUE, P_HEALTH, P_MAXHEALTH, P_WALKSPEED, P_CHARACTER,
-    P_DATAREADY, P_USERID, P_LOCALPLAYER, P_WORKSPACE
+    P_DATAREADY, P_USERID, P_LOCALPLAYER, P_WORKSPACE, P_BLASTRADIUS, P_BLASTPRESSURE
 };
 enum MemberType { M_PROP, M_METHOD, M_EVENT };
 struct Member { int type, id; };
@@ -671,7 +802,8 @@ static const std::unordered_map<std::string, Member> &memberTable() {
         {"FrontSurface", P_SURFACE}, {"BackSurface", P_SURFACE}, {"Disabled", P_DISABLED}, {"Text", P_TEXT},
         {"Value", P_VALUE}, {"Health", P_HEALTH}, {"MaxHealth", P_MAXHEALTH}, {"WalkSpeed", P_WALKSPEED},
         {"Character", P_CHARACTER}, {"DataReady", P_DATAREADY}, {"userId", P_USERID}, {"UserId", P_USERID},
-        {"LocalPlayer", P_LOCALPLAYER}, {"Workspace", P_WORKSPACE}, {nullptr, 0}};
+        {"LocalPlayer", P_LOCALPLAYER}, {"Workspace", P_WORKSPACE}, {"BlastRadius", P_BLASTRADIUS},
+        {"BlastPressure", P_BLASTPRESSURE}, {nullptr, 0}};
     for (int i = 0; props[i].name; i++) t[props[i].name] = Member{M_PROP, props[i].id};
     for (int i = 0; instanceMethods[i].name; i++) t[instanceMethods[i].name] = Member{M_METHOD, i};
     for (int e = 0; e < EV_COUNT; e++) t[scriptEventNames[e]] = Member{M_EVENT, e};
@@ -706,7 +838,18 @@ static bool getProperty(lua_State *L, Node *n, int id) {
             case P_ANCHORED: lua_pushboolean(L, p->anchored); return true;
             case P_CANCOLLIDE: lua_pushboolean(L, p->canCollide); return true;
             case P_LOCKED: lua_pushboolean(L, p->locked); return true;
-            case P_VELOCITY: case P_ROTVELOCITY: pushVec3(L, 0, 0, 0); return true;
+            case P_VELOCITY: {
+                Body *b = p->simulated && !p->scriptDynamic ? physicsBodyOf(p) : nullptr;
+                if (b) pushVec3(L, b->vel.x, b->vel.y, b->vel.z);
+                else pushVec3(L, p->velocity.x, p->velocity.y, p->velocity.z);
+                return true;
+            }
+            case P_ROTVELOCITY: {
+                Body *b = p->simulated && !p->scriptDynamic ? physicsBodyOf(p) : nullptr;
+                if (b) pushVec3(L, b->angVel.x, b->angVel.y, b->angVel.z);
+                else pushVec3(L, 0, 0, 0);
+                return true;
+            }
             case P_SURFACE: lua_pushinteger(L, 0); return true;
         }
         return false;
@@ -761,13 +904,36 @@ static bool setProperty(lua_State *L, Node *n, int id, const char *k) {
             case P_ANCHORED: p->anchored = lua_toboolean(L, 3) != 0; break;
             case P_CANCOLLIDE: p->canCollide = lua_toboolean(L, 3) != 0; break;
             case P_LOCKED: p->locked = lua_toboolean(L, 3) != 0; return true;
-            case P_REFLECTANCE: case P_VELOCITY: case P_ROTVELOCITY: case P_SURFACE:
+            case P_VELOCITY: case P_ROTVELOCITY: {
+                LVec3 *v = checkVec3(L, 3);
+                V3 to = v3((float)v->x, (float)v->y, (float)v->z);
+                Body *b = p->simulated && !p->scriptDynamic ? physicsBodyOf(p) : nullptr;
+                if (id == P_VELOCITY) { p->velocity.x = to.x; p->velocity.y = to.y; p->velocity.z = to.z; }
+                if (b) {
+                    (id == P_VELOCITY ? b->vel : b->angVel) = to;
+                    b->asleep = false; b->sleepTimer = b->restTimer = 0;
+                }
+                return true;
+            }
+            case P_REFLECTANCE: case P_SURFACE:
                 return true;     // not modelled yet: accepted, nothing changes, nothing to redraw
             default: return false;
         }
+        // Anchoring, or moving a loose part, changes the physics
+        if (scriptOnStructure && inWorld(p) &&
+            (id == P_ANCHORED || ((id == P_POSITION || id == P_CFRAME || id == P_SIZE) && !p->anchored)))
+            scriptOnStructure(p, STRUCT_CHANGED);
         markDirty(p, k);
         fireEventString(p, EV_CHANGED, k);
         return true;
+    }
+    if (id == P_POSITION || id == P_BLASTRADIUS || id == P_BLASTPRESSURE) {
+        if (ExplosionNode *e = dynamic_cast<ExplosionNode*>(n)) {
+            if (id == P_POSITION) { LVec3 *v = checkVec3(L, 3); e->pos[0] = (float)v->x; e->pos[1] = (float)v->y; e->pos[2] = (float)v->z; }
+            else if (id == P_BLASTRADIUS) e->radius = (float)luaL_checknumber(L, 3);
+            else e->pressure = (float)luaL_checknumber(L, 3);
+            return true;
+        }
     }
     switch (kind) {
         case K_SCRIPT: if (id == P_DISABLED) { static_cast<ScriptNode*>(n)->disabled = lua_toboolean(L, 3) != 0; return true; } break;
@@ -874,6 +1040,8 @@ static int instanceNew(lua_State *L) {
         if (!strcmp(c, "CylinderMesh")) m->meshType = MESH_CYLINDER_Y;
         n = m;
     } else if (!strcmp(c, "Decal") || !strcmp(c, "Texture")) n = new Decal;
+    else if (!strcmp(c, "Explosion")) n = new ExplosionNode;
+    else if (!strcmp(c, "HopperBin")) n = new HopperNode;
     else n = new Node;      // Model, Folder, Explosion, ... (behaviour comes later)
     snprintf(n->type, sizeof(n->type), "%s", c);
     snprintf(n->name, sizeof(n->name), "%s", c);
@@ -881,6 +1049,7 @@ static int instanceNew(lua_State *L) {
     if (Part *p = dynamic_cast<Part*>(n)) {
         p->cf.X = 0; p->cf.Y = 0; p->cf.Z = 0;
         p->anchored = false;
+        p->truss = !strcmp(c, "TrussPart");
     }
     if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) setParent(n, toInstance(L, 2));
     pushInstance(L, n);

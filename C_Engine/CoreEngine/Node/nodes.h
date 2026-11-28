@@ -136,6 +136,8 @@ public:
     bool simulated = false;     // moved by the physics each frame (not baked into the static world)
     bool scriptDynamic = false; // being changed by scripts: drawn live until they settle
     double scriptChangedAt = 0; // script clock time of the last change
+    bool truss = false;         // TrussPart: drawn as a lattice, can be climbed
+    vec3 velocity = {0, 0, 0};  // anchored: a conveyor (2006 rivers); else the speed its body starts with
 
     void render() {
         render_cf(cf, scale, color, transparency, shape);
@@ -185,6 +187,22 @@ public:
     int teamColor = 194;            // BrickColor "Medium stone grey"
     bool neutral = true;
     int forcefieldDuration = 10;    // seconds
+};
+
+// HopperBin: a 2006 building tool in StarterPack ("Hammer", "Clone", "GameTool")
+class HopperNode : public Node {
+public:
+    Node *cloneSelf() const override { return new HopperNode(*this); }
+    std::string command;
+};
+
+// Explosion: goes off when it enters Workspace
+class ExplosionNode : public Node {
+public:
+    Node *cloneSelf() const override { return new ExplosionNode(*this); }
+    float pos[3] = {0, 0, 0};
+    float radius = 4;
+    float pressure = 500000;
 };
 
 // Shitty world render function, will be slow, but will hopefully work if shit doesn't break.

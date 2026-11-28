@@ -43,11 +43,16 @@
 #define PHYS_SLEEP_SPEED    0.5f
 #define PHYS_SLEEP_TIME     0.5f
 #define PHYS_FALLEN_HEIGHT  -500.0f
+// Anchored parts with a Velocity drag what rests on them. Old places use huge
+// values (1000 and more) for fast rivers; the drag speed is limited to this.
+#define PHYS_CONVEYOR_MAX   24.0f
 #define PHYS_WAKE_SPEED     1.0f        // a sleeping body only wakes when hit faster than this
 #ifdef OB_GLES
 #define PHYS_ACTIVE_RADIUS  200.0f      // N900: loose parts further from the player pause
+#define PHYS_MAX_AWAKE      40          // handhelds: beyond this, the furthest loose parts pause
 #else
 #define PHYS_ACTIVE_RADIUS  0.0f        // 0 = simulate everything
+#define PHYS_MAX_AWAKE      0           // 0 = no limit
 #endif
 #define PHYS_JITTER_TIME    1.0f        // seconds
 #define PHYS_JITTER_DIST    0.5f        // studs
@@ -200,11 +205,6 @@ static bool partsJoin(const Part *a, const Part *b) {
     return false;
 }
 
-static int ufFind(std::vector<int> &p, int i) {
-    while (p[i] != i) { p[i] = p[p[i]]; i = p[i]; }
-    return i;
-}
-
 // ---------------------------------------------------------------------------
 // Bodies
 
@@ -239,6 +239,7 @@ struct Contact {
     float jn, jt1, jt2; // accumulated impulses
     V3 t1, t2;
     float bias;
+    V3 surface;             // velocity of the static surface touched (conveyors)
 };
 
 struct PhysicsWorld {
@@ -246,6 +247,7 @@ struct PhysicsWorld {
     std::vector<Contact> contacts;
     float accumulator = 0;
     int jointCount = 0;
+    std::unordered_map<Part*, std::vector<Part*> > joints;
 };
 
 static PhysicsWorld physics;
@@ -265,18 +267,16 @@ static void bodyUpdateWorldInertia(Body &b) {
     b.invInertiaWorld = m3mulm(m3mulm(b.R, b.invInertiaLocal), m3transpose(b.R));
 }
 
-// Build joints and bodies. Marks the parts of free assemblies as simulated;
-// call before collideBuild() and batchBuild() so those skip them.
-static void physicsBuild(Node *dataModel) {
-    physics = PhysicsWorld();
-    std::vector<Part*> parts;
-    if (dataModel) physicsCollectParts(dataModel, parts);
+// Which parts touch which: pairs near each other in an 8-stud grid. Tests every
+// pair with at least one part marked in `fresh` (all pairs when fresh is empty)
+// and records the joints.
+static void physicsJoin(const std::vector<Part*> &parts, const std::vector<char> &fresh) {
     int n = (int)parts.size();
-
-    // Broadphase: world-space boxes in an 8-stud grid
     std::vector<V3> lo(n), hi(n);
+    std::vector<int> cx0(n), cz0(n);
     std::unordered_map<long long, std::vector<int> > grid;
     std::vector<int> huge;      // parts covering too many cells: checked against every part
+    std::vector<char> isHuge(n, 0);
     const float cell = 8.0f;
     for (int i = 0; i < n; i++) {
         Part *p = parts[i];
@@ -291,94 +291,156 @@ static void physicsBuild(Node *dataModel) {
         hi[i] = v3add(c, e);
         int x0 = (int)floorf(lo[i].x / cell), x1 = (int)floorf(hi[i].x / cell);
         int z0 = (int)floorf(lo[i].z / cell), z1 = (int)floorf(hi[i].z / cell);
-        if ((long long)(x1 - x0 + 1) * (z1 - z0 + 1) > 256) { huge.push_back(i); continue; }
+        cx0[i] = x0; cz0[i] = z0;
+        if ((long long)(x1 - x0 + 1) * (z1 - z0 + 1) > 256) { huge.push_back(i); isHuge[i] = 1; continue; }
         for (int x = x0; x <= x1; x++)
             for (int z = z0; z <= z1; z++)
                 grid[((long long)x << 32) ^ (unsigned int)z].push_back(i);
     }
-
-    std::vector<int> uf(n);
-    for (int i = 0; i < n; i++) uf[i] = i;
     auto tryJoin = [&](int a, int b) {
+        if (!fresh.empty() && !fresh[a] && !fresh[b]) return;
         if (lo[a].x > hi[b].x || lo[b].x > hi[a].x || lo[a].y > hi[b].y || lo[b].y > hi[a].y ||
             lo[a].z > hi[b].z || lo[b].z > hi[a].z) return;
-        if (ufFind(uf, a) == ufFind(uf, b)) return;
         if (partsJoin(parts[a], parts[b]) || partsJoin(parts[b], parts[a])) {
-            uf[ufFind(uf, a)] = ufFind(uf, b);
+            physics.joints[parts[a]].push_back(parts[b]);
+            physics.joints[parts[b]].push_back(parts[a]);
             physics.jointCount++;
         }
     };
     for (std::unordered_map<long long, std::vector<int> >::iterator it = grid.begin(); it != grid.end(); ++it) {
         std::vector<int> &v = it->second;
+        int x = (int)(it->first >> 32), z = (int)(unsigned int)it->first;
         for (size_t i = 0; i < v.size(); i++)
-            for (size_t j = i + 1; j < v.size(); j++) tryJoin(v[i], v[j]);
+            for (size_t j = i + 1; j < v.size(); j++) {
+                // Each pair once: in the first cell the two share
+                int a = v[i], b = v[j];
+                if (x != (cx0[a] > cx0[b] ? cx0[a] : cx0[b]) || z != (cz0[a] > cz0[b] ? cz0[a] : cz0[b])) continue;
+                tryJoin(a, b);
+            }
     }
     for (size_t h = 0; h < huge.size(); h++)
         for (int i = 0; i < n; i++)
-            if (i != huge[h]) tryJoin(huge[h], i);
+            if (i != huge[h] && (!isHuge[i] || i > huge[h])) tryJoin(huge[h], i);
+}
 
-    // Assemblies
-    std::unordered_map<int, std::vector<int> > groups;
-    for (int i = 0; i < n; i++) groups[ufFind(uf, i)].push_back(i);
+// One rigid body from the joined parts of a free assembly.
+static void physicsMakeBody(const std::vector<Part*> &g) {
+    Body body;
+    // Mass and centre of mass (density 1)
+    float mass = 0;
+    V3 com = v3(0, 0, 0);
+    for (size_t i = 0; i < g.size(); i++) {
+        Part *p = g[i];
+        float m = fmaxf(fabsf(p->scale.x * p->scale.y * p->scale.z), 0.01f);
+        mass += m;
+        com = v3add(com, v3mul(v3(p->cf.X, p->cf.Y, p->cf.Z), m));
+    }
+    com = v3mul(com, 1.0f / mass);
+    body.pos = com;
+    body.R = m3ident();
+    body.vel = body.angVel = v3(0, 0, 0);
+    body.invMass = 1.0f / mass;
+
+    // Inertia tensor about the centre of mass (box per part, parallel axis)
+    M3 I = m3zero();
+    body.bound = 0;
+    for (size_t i = 0; i < g.size(); i++) {
+        Part *p = g[i];
+        p->simulated = true;
+        float m = fmaxf(fabsf(p->scale.x * p->scale.y * p->scale.z), 0.01f);
+        float sx = p->scale.x * p->scale.x, sy = p->scale.y * p->scale.y, sz = p->scale.z * p->scale.z;
+        M3 Ib = m3zero();
+        Ib.m[0][0] = m * (sy + sz) / 12; Ib.m[1][1] = m * (sx + sz) / 12; Ib.m[2][2] = m * (sx + sy) / 12;
+        M3 Rp = m3fromCFrame(p->cf);
+        M3 Iw = m3mulm(m3mulm(Rp, Ib), m3transpose(Rp));
+        V3 r = v3sub(v3(p->cf.X, p->cf.Y, p->cf.Z), com);
+        float rr = v3dot(r, r);
+        float rv[3] = {r.x, r.y, r.z};
+        for (int a = 0; a < 3; a++)
+            for (int b = 0; b < 3; b++)
+                I.m[a][b] += Iw.m[a][b] + m * ((a == b ? rr : 0) - rv[a] * rv[b]);
+
+        BodyPart bp;
+        bp.part = p;
+        bp.localR = Rp;
+        bp.localP = r;
+        body.parts.push_back(bp);
+        float reach = v3len(r) + sqrtf(sx + sy + sz) * 0.5f;
+        if (reach > body.bound) body.bound = reach;
+    }
+    body.invInertiaLocal = m3inverse(I);
+    body.restPos = body.pos;
+    bodyUpdateWorldInertia(body);
+    physics.bodies.push_back(body);
+}
+
+// The connected assemblies among `seeds` (following joints).
+static void physicsAssemblies(const std::vector<Part*> &seeds, std::vector<std::vector<Part*> > &out) {
+    std::unordered_map<Part*, char> seen;
+    for (size_t s = 0; s < seeds.size(); s++) {
+        if (seen.count(seeds[s])) continue;
+        seen[seeds[s]] = 1;
+        std::vector<Part*> g(1, seeds[s]);
+        for (size_t i = 0; i < g.size(); i++) {
+            std::unordered_map<Part*, std::vector<Part*> >::iterator it = physics.joints.find(g[i]);
+            if (it == physics.joints.end()) continue;
+            for (size_t k = 0; k < it->second.size(); k++) {
+                Part *q = it->second[k];
+                if (!seen.count(q)) { seen[q] = 1; g.push_back(q); }
+            }
+        }
+        out.push_back(g);
+    }
+}
+
+static bool physicsAnchored(const std::vector<Part*> &g) {
+    for (size_t i = 0; i < g.size(); i++) if (g[i]->anchored) return true;
+    return false;
+}
+
+// Build joints and bodies. Marks the parts of free assemblies as simulated;
+// call before collideBuild() and batchBuild() so those skip them.
+static void physicsBuild(Node *dataModel) {
+    physics = PhysicsWorld();
+    std::vector<Part*> parts;
+    if (dataModel) physicsCollectParts(dataModel, parts);
+    physicsJoin(parts, std::vector<char>());
+
+    std::vector<std::vector<Part*> > groups;
+    physicsAssemblies(parts, groups);
     int simulatedParts = 0;
-    for (std::unordered_map<int, std::vector<int> >::iterator it = groups.begin(); it != groups.end(); ++it) {
-        std::vector<int> &g = it->second;
-        bool anchored = false;
-        for (size_t i = 0; i < g.size() && !anchored; i++) anchored = parts[g[i]]->anchored;
-        if (anchored) continue;
-
-        Body body;
-        // Mass and centre of mass (density 1)
-        float mass = 0;
-        V3 com = v3(0, 0, 0);
-        for (size_t i = 0; i < g.size(); i++) {
-            Part *p = parts[g[i]];
-            float m = fmaxf(fabsf(p->scale.x * p->scale.y * p->scale.z), 0.01f);
-            mass += m;
-            com = v3add(com, v3mul(v3(p->cf.X, p->cf.Y, p->cf.Z), m));
-        }
-        com = v3mul(com, 1.0f / mass);
-        body.pos = com;
-        body.R = m3ident();
-        body.vel = body.angVel = v3(0, 0, 0);
-        body.invMass = 1.0f / mass;
-
-        // Inertia tensor about the centre of mass (box per part, parallel axis)
-        M3 I = m3zero();
-        body.bound = 0;
-        for (size_t i = 0; i < g.size(); i++) {
-            Part *p = parts[g[i]];
-            p->simulated = true;
-            simulatedParts++;
-            float m = fmaxf(fabsf(p->scale.x * p->scale.y * p->scale.z), 0.01f);
-            float sx = p->scale.x * p->scale.x, sy = p->scale.y * p->scale.y, sz = p->scale.z * p->scale.z;
-            M3 Ib = m3zero();
-            Ib.m[0][0] = m * (sy + sz) / 12; Ib.m[1][1] = m * (sx + sz) / 12; Ib.m[2][2] = m * (sx + sy) / 12;
-            M3 Rp = m3fromCFrame(p->cf);
-            M3 Iw = m3mulm(m3mulm(Rp, Ib), m3transpose(Rp));
-            V3 r = v3sub(v3(p->cf.X, p->cf.Y, p->cf.Z), com);
-            float rr = v3dot(r, r);
-            float rv[3] = {r.x, r.y, r.z};
-            for (int a = 0; a < 3; a++)
-                for (int b = 0; b < 3; b++)
-                    I.m[a][b] += Iw.m[a][b] + m * ((a == b ? rr : 0) - rv[a] * rv[b]);
-
-            BodyPart bp;
-            bp.part = p;
-            bp.localR = Rp;
-            bp.localP = r;
-            body.parts.push_back(bp);
-            float reach = v3len(r) + sqrtf(sx + sy + sz) * 0.5f;
-            if (reach > body.bound) body.bound = reach;
-        }
-        body.invInertiaLocal = m3inverse(I);
-        body.restPos = body.pos;
-        bodyUpdateWorldInertia(body);
-        physics.bodies.push_back(body);
+    for (size_t i = 0; i < groups.size(); i++) {
+        if (physicsAnchored(groups[i])) continue;
+        physicsMakeBody(groups[i]);
+        simulatedParts += (int)groups[i].size();
     }
     print_message("Physics: %d parts, %d joints, %d moving bodies (%d parts).\n",
-        n, physics.jointCount, (int)physics.bodies.size(), simulatedParts);
+        (int)parts.size(), physics.jointCount, (int)physics.bodies.size(), simulatedParts);
 }
+
+// Remove every joint of a part; the parts it was joined to are added to seeds.
+static void physicsBreakJoints(Part *p, std::vector<Part*> &seeds) {
+    std::unordered_map<Part*, std::vector<Part*> >::iterator it = physics.joints.find(p);
+    if (it == physics.joints.end()) return;
+    for (size_t k = 0; k < it->second.size(); k++) {
+        Part *q = it->second[k];
+        std::vector<Part*> &v = physics.joints[q];
+        v.erase(std::remove(v.begin(), v.end(), p), v.end());
+        seeds.push_back(q);
+        physics.jointCount--;
+    }
+    physics.joints.erase(p);
+}
+
+static Body *physicsBodyOf(Part *p) {
+    for (size_t i = 0; i < physics.bodies.size(); i++) {
+        if (physics.bodies[i].removed) continue;
+        for (size_t k = 0; k < physics.bodies[i].parts.size(); k++)
+            if (physics.bodies[i].parts[k].part == p) return &physics.bodies[i];
+    }
+    return nullptr;
+}
+
 
 // Write each body's parts back to their CFrames and rebuild the dynamic shapes.
 static void physicsSyncParts() {
@@ -408,11 +470,22 @@ static void physicsSyncParts() {
 static Contact pairContacts[16];
 static int pairCount;
 
-static void physicsAddContact(int a, int b, V3 p, V3 n, float depth) {
+// How a static part's surface moves.
+static V3 physicsSurfaceVelocity(const Part *p) {
+    if (!p || !p->anchored) return v3(0, 0, 0);
+    V3 v = v3(p->velocity.x, p->velocity.y, p->velocity.z);
+    float big = fmaxf(fabsf(v.x), fmaxf(fabsf(v.y), fabsf(v.z)));
+    if (!(big > 1e-3f) || !(big < 1e30f)) return v3(0, 0, 0);
+    if (big > PHYS_CONVEYOR_MAX) v = v3mul(v3norm(v3mul(v, 1.0f / big)), PHYS_CONVEYOR_MAX);
+    return v;
+}
+
+static void physicsAddContact(int a, int b, V3 p, V3 n, float depth, V3 surface) {
     if (pairCount >= 16) return;
     Contact &c = pairContacts[pairCount++];
     c.a = a; c.b = b; c.p = p; c.n = n; c.depth = depth;
     c.jn = c.jt1 = c.jt2 = 0;
+    c.surface = surface;
 }
 
 // Keep the deepest point, then the points furthest from those already kept.
@@ -451,17 +524,18 @@ static void physicsCollideShapes(int a, const CollideShape &s, const CollideShap
     if (s.lo[0] > o.hi[0] || o.lo[0] > s.hi[0] || s.lo[1] > o.hi[1] || o.lo[1] > s.hi[1] ||
         s.lo[2] > o.hi[2] || o.lo[2] > s.hi[2]) return;
     V3 n; float depth;
+    V3 surface = o.body < 0 ? physicsSurfaceVelocity(o.part) : v3(0, 0, 0);
     if (s.kind == CK_SPHERE) {
         if (collideSphere(o, s.c, s.h[0], &n, &depth))
-            physicsAddContact(a, o.body, v3sub(s.c, v3mul(n, s.h[0] - depth * 0.5f)), n, depth);
+            physicsAddContact(a, o.body, v3sub(s.c, v3mul(n, s.h[0] - depth * 0.5f)), n, depth, surface);
         physicsFlushPair();
         return;
     }
     for (int i = 0; i < s.cornerCount; i++)
-        if (collideSphere(o, s.corners[i], 0.02f, &n, &depth)) physicsAddContact(a, o.body, s.corners[i], n, depth);
+        if (collideSphere(o, s.corners[i], 0.02f, &n, &depth)) physicsAddContact(a, o.body, s.corners[i], n, depth, surface);
     // And the other shape's corners inside this one (a small post under a plank)
     for (int i = 0; i < o.cornerCount; i++)
-        if (collideSphere(s, o.corners[i], 0.02f, &n, &depth)) physicsAddContact(a, o.body, o.corners[i], v3mul(n, -1), depth);
+        if (collideSphere(s, o.corners[i], 0.02f, &n, &depth)) physicsAddContact(a, o.body, o.corners[i], v3mul(n, -1), depth, surface);
     physicsFlushPair();
 }
 
@@ -555,7 +629,7 @@ static void physicsSolve(float dt) {
                 V3 tn = t ? c.t2 : c.t1;
                 float &acc = t ? c.jt2 : c.jt1;
                 rel = v3sub(bodyPointVel(*A, ra), B ? bodyPointVel(*B, rb) : v3(0, 0, 0));
-                float vt = v3dot(rel, tn);
+                float vt = v3dot(v3sub(rel, c.surface), tn);
                 float djt = -contactMass(A, B, ra, rb, tn) * vt;
                 float maxF = PHYS_FRICTION * c.jn;
                 float o2 = acc;
@@ -620,11 +694,30 @@ static void physicsIntegrate(float dt) {
 static void physicsStep(float dt) {
     for (size_t i = 0; i < physics.bodies.size(); i++) {
         Body &b = physics.bodies[i];
+        b.frozen = false;
         if (PHYS_ACTIVE_RADIUS > 0) {
             V3 d = v3sub(b.pos, physicsFocus);
             float r = PHYS_ACTIVE_RADIUS + b.bound;
             b.frozen = v3dot(d, d) > r * r;
         }
+    }
+    if (PHYS_MAX_AWAKE > 0) {
+        // Falling maps (disasters) can wake hundreds of bodies: keep the nearest
+        static std::vector<std::pair<float, int> > awake;
+        awake.clear();
+        for (size_t i = 0; i < physics.bodies.size(); i++) {
+            Body &b = physics.bodies[i];
+            if (b.removed || bodyIdle(b)) continue;
+            V3 d = v3sub(b.pos, physicsFocus);
+            awake.push_back(std::make_pair(v3dot(d, d) / (float)(b.parts.size() * b.parts.size()), (int)i));   // big assemblies first
+        }
+        if ((int)awake.size() > PHYS_MAX_AWAKE) {
+            std::nth_element(awake.begin(), awake.begin() + PHYS_MAX_AWAKE, awake.end());
+            for (size_t i = PHYS_MAX_AWAKE; i < awake.size(); i++) physics.bodies[awake[i].second].frozen = true;
+        }
+    }
+    for (size_t i = 0; i < physics.bodies.size(); i++) {
+        Body &b = physics.bodies[i];
         if (!b.removed && !bodyIdle(b)) b.vel.y -= PHYS_GRAVITY * dt;
     }
     physicsFindContacts();
@@ -641,7 +734,7 @@ static void physicsSettleOnLoad() {
     std::vector<char> supported(physics.bodies.size(), 0);
     for (size_t i = 0; i < physics.contacts.size(); i++) {
         const Contact &c = physics.contacts[i];
-        if (c.n.y > 0.5f) supported[c.a] = 1;
+        if (c.n.y > 0.5f && v3dot(c.surface, c.surface) == 0) supported[c.a] = 1;
         if (c.b >= 0 && c.n.y < -0.5f) supported[c.b] = 1;
     }
     int asleep = 0;
@@ -650,6 +743,120 @@ static void physicsSettleOnLoad() {
     }
     physics.contacts.clear();
     print_message("Physics: %d bodies resting at load, %d falling.\n", asleep, (int)physics.bodies.size() - asleep);
+}
+
+// Bodies from `first` on that rest on something start asleep, as at load, so a
+// copied map doesn't wake hundreds of parts at once.
+static void physicsSleepSupported(size_t first, const std::vector<char> &still) {
+    physicsSyncParts();
+    physicsFindContacts();
+    for (size_t i = 0; i < physics.contacts.size(); i++) {
+        const Contact &c = physics.contacts[i];
+        int under = c.n.y > 0.5f ? c.a : (c.b >= 0 && c.n.y < -0.5f) ? c.b : -1;
+        if (under >= (int)first && still[under - first] && v3dot(c.surface, c.surface) == 0)
+            physics.bodies[under].asleep = true;
+    }
+    physics.contacts.clear();
+}
+
+// The world changed while running. removed: parts that left it. seeds: parts
+// whose joints or Anchored changed. fresh: parts to join to whatever they now
+// touch (all: every part in the world; only needed when fresh isn't empty). The affected assemblies are worked out
+// again; makeMoving / makeStill tell the game about each part's new state.
+static void physicsRestructure(const std::vector<Part*> &all, const std::vector<Part*> &removed,
+                               std::vector<Part*> seeds, const std::vector<Part*> &fresh,
+                               bool (*inWorldNow)(Node *), void (*makeMoving)(Part*), void (*makeStill)(Part*)) {
+    for (size_t i = 0; i < removed.size(); i++) physicsBreakJoints(removed[i], seeds);
+    if (!fresh.empty()) {
+        std::unordered_map<Part*, char> isFresh;
+        V3 lo = v3(1e30f, 1e30f, 1e30f), hi = v3(-1e30f, -1e30f, -1e30f);
+        for (size_t i = 0; i < fresh.size(); i++) {
+            Part *p = fresh[i];
+            physicsBreakJoints(p, seeds);
+            isFresh[p] = 1;
+            float r = v3len(v3(partHalf(p, 0), partHalf(p, 1), partHalf(p, 2))) + 0.1f;
+            lo = v3(fminf(lo.x, p->cf.X - r), fminf(lo.y, p->cf.Y - r), fminf(lo.z, p->cf.Z - r));
+            hi = v3(fmaxf(hi.x, p->cf.X + r), fmaxf(hi.y, p->cf.Y + r), fmaxf(hi.z, p->cf.Z + r));
+        }
+        // Only parts near the new ones can join them
+        std::vector<Part*> near;
+        std::vector<char> mark;
+        for (size_t i = 0; i < all.size(); i++) {
+            Part *p = all[i];
+            float r = v3len(v3(partHalf(p, 0), partHalf(p, 1), partHalf(p, 2))) + 0.1f;
+            if (p->cf.X + r < lo.x || p->cf.X - r > hi.x || p->cf.Y + r < lo.y || p->cf.Y - r > hi.y ||
+                p->cf.Z + r < lo.z || p->cf.Z - r > hi.z) continue;
+            near.push_back(p);
+            mark.push_back(isFresh.count(p) ? 1 : 0);
+        }
+        physicsJoin(near, mark);
+        seeds.insert(seeds.end(), fresh.begin(), fresh.end());
+    }
+
+    // Bodies holding any affected part are taken apart; remember their motion.
+    std::unordered_map<Part*, char> dirty, gone;
+    for (size_t i = 0; i < seeds.size(); i++) dirty[seeds[i]] = 1;
+    for (size_t i = 0; i < removed.size(); i++) gone[removed[i]] = 1;
+    std::unordered_map<Part*, std::pair<V3, V3> > motion;
+    std::vector<Body> keep;
+    for (size_t bi = 0; bi < physics.bodies.size(); bi++) {
+        Body &b = physics.bodies[bi];
+        if (b.removed) continue;
+        bool hit = false;
+        for (size_t k = 0; k < b.parts.size() && !hit; k++)
+            hit = dirty.count(b.parts[k].part) || gone.count(b.parts[k].part);
+        if (!hit) { keep.push_back(b); continue; }
+        for (size_t k = 0; k < b.parts.size(); k++) {
+            Part *p = b.parts[k].part;
+            V3 r = m3mul(b.R, b.parts[k].localP);
+            motion[p] = std::make_pair(v3add(b.vel, v3cross(b.angVel, r)), b.angVel);
+            if (!gone.count(p)) seeds.push_back(p);
+        }
+    }
+    physics.bodies.swap(keep);
+    // Whatever rested on a part that is gone wakes up
+    for (size_t i = 0; i < removed.size(); i++) {
+        Part *p = removed[i];
+        float r = v3len(v3(partHalf(p, 0), partHalf(p, 1), partHalf(p, 2))) + 1.0f;
+        for (size_t bi = 0; bi < physics.bodies.size(); bi++) {
+            Body &b = physics.bodies[bi];
+            V3 d = v3sub(b.pos, v3(p->cf.X, p->cf.Y, p->cf.Z));
+            if (v3dot(d, d) < (b.bound + r) * (b.bound + r)) { b.asleep = false; b.sleepTimer = b.restTimer = 0; }
+        }
+    }
+    size_t firstNew = physics.bodies.size();
+    std::vector<char> still;        // new bodies that start without any motion
+
+    std::vector<Part*> live;
+    for (size_t i = 0; i < seeds.size(); i++) if (!gone.count(seeds[i]) && inWorldNow(seeds[i])) live.push_back(seeds[i]);
+    std::vector<std::vector<Part*> > groups;
+    physicsAssemblies(live, groups);
+    for (size_t i = 0; i < groups.size(); i++) {
+        std::vector<Part*> &g = groups[i];
+        if (physicsAnchored(g)) {
+            for (size_t k = 0; k < g.size(); k++) if (motion.count(g[k])) makeStill(g[k]);
+            continue;
+        }
+        for (size_t k = 0; k < g.size(); k++) makeMoving(g[k]);
+        physicsMakeBody(g);
+        // Mass-weighted velocity of the parts it is made of
+        Body &b = physics.bodies.back();
+        V3 v = v3(0, 0, 0), w = v3(0, 0, 0);
+        float total = 0;
+        for (size_t k = 0; k < g.size(); k++) {
+            Part *p = g[k];
+            float m = fmaxf(fabsf(p->scale.x * p->scale.y * p->scale.z), 0.01f);
+            std::unordered_map<Part*, std::pair<V3, V3> >::iterator it = motion.find(p);
+            V3 pv = it != motion.end() ? it->second.first : v3(p->velocity.x, p->velocity.y, p->velocity.z);
+            if (it != motion.end()) w = v3add(w, v3mul(it->second.second, m));
+            v = v3add(v, v3mul(pv, m));
+            total += m;
+        }
+        b.vel = v3mul(v, 1.0f / total);
+        b.angVel = v3mul(w, 1.0f / total);
+        still.push_back(v3len(b.vel) < 0.01f);
+    }
+    if (physics.bodies.size() > firstNew) physicsSleepSupported(firstNew, still);
 }
 
 // Advance by frame time dt with a fixed step.

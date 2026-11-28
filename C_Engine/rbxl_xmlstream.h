@@ -340,6 +340,7 @@ static void xs_applyProp(Node *node, XsProp *p) {
             cf.R20 = p->comp[9];  cf.R21 = p->comp[10]; cf.R22 = p->comp[11];
             return;
         }
+        if (!strcmp(n, "Velocity"))     { part->velocity.x = p->comp[0]; part->velocity.y = p->comp[1]; part->velocity.z = p->comp[2]; return; }
         if (!strcmp(n, "BrickColor"))   { part->color = atoi(p->text); return; }
         if (!strcmp(n, "shape"))        { xmlserialize_token(&part->shape, p->text, p->name); return; }
         if (!strcmp(n, "Locked") || !strcmp(n, "CanSelect")) { part->locked = !strcmp(p->text, "true"); return; }
@@ -366,6 +367,10 @@ static void xs_applyProp(Node *node, XsProp *p) {
         }
     }
 
+    if (HopperNode *hop = dynamic_cast<HopperNode*>(node)) {
+        if (!strcmp(n, "Command")) { hop->command = p->text; return; }
+        if (!strcmp(n, "TextureName") && hop->command.empty()) { hop->command = p->text; return; }
+    }
     if (ScriptNode *sc = dynamic_cast<ScriptNode*>(node)) {
         if (!strcmp(n, "Disabled")) { sc->disabled = !strcmp(p->text, "true"); return; }
     }
@@ -426,6 +431,7 @@ static Node *xs_newNodeForClass(const char *className) {
                !strcmp(className, "VehicleSeat") || !strcmp(className, "SkateboardPlatform") ||
                !strcmp(className, "FlagStand") || !strcmp(className, "Platform")) {
         node = new Part;    // all of these are blocks with extra behaviour
+        static_cast<Part*>(node)->truss = !strcmp(className, "TrussPart");
     } else if (!strcmp(className, "WedgePart")) {
         Part *p = new Part;
         p->shape = SHAPE_WEDGE;
@@ -459,6 +465,8 @@ static Node *xs_newNodeForClass(const char *className) {
         else if (!strcmp(className, "ObjectValue")) vn->kind = VALUE_OBJECT;
         vn->integer = !strcmp(className, "IntValue");
         node = vn;
+    } else if (!strcmp(className, "HopperBin")) {
+        node = new HopperNode;
     } else if (!strcmp(className, "Humanoid")) {
         node = new HumanoidNode;
     } else {

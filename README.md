@@ -10,7 +10,10 @@ LegacyBLOX is a fan project. It is not made or endorsed by Roblox.
 
 - Loads XML place files (`.rbxl`, `.rbxlx`) from the Roblox Studio versions of roughly 2005-2011.
   The binary place format is not supported.
-- Spawning, joints and character movement follow the 2007 client.
+- Spawning, joints and character movement follow the 2007 client. Joints update while the game
+  runs, so parts that scripts or tools set loose start falling.
+- The 2006 building tools (Hammer, Clone, Move) in places that include them.
+- Trusses can be climbed, and anchored parts with a Velocity carry what rests on them.
 - Runs place scripts with Lua 5.1.5 (a basic framework, see [docs/LUA.md](docs/LUA.md)).
 - Home screen with a places browser, settings and touch controls.
 - Avatar editor: body colours, face and player name.
@@ -88,6 +91,11 @@ OB_CONTENT=/path/to/content OB_WINDOWED=1 Makefiles/build_n900_host/openblox /pa
 | Turn the camera | drag the screen | arrow keys |
 | Zoom | | I / O |
 | Menu | Menu button | Backspace or Escape (Back on Android) |
+
+To use a building tool, tap its button at the bottom of the screen, then tap a brick. Locked
+bricks are not affected. In the 2006 boat map, break the part anchoring a boat to set it sailing.
+
+To climb a truss, walk into it. Keep walking forward to go up, back to go down, or jump off.
 
 Tap the player button at the top right of the home screen to open the avatar editor.
 

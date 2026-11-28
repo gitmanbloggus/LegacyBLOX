@@ -63,6 +63,7 @@ struct CollideWorld {
     int stampNow = 0;
     std::vector<CollideShape> dynamic;          // moved by the physics, rebuilt every step
     std::vector<CollideShape> scripted;         // parts scripts are changing, rebuilt every frame
+    std::unordered_map<Part*, int> index;       // part -> static shape
 };
 
 static CollideWorld collideWorld;
@@ -173,6 +174,7 @@ static void collideAddStatic(Part *p) {
 
     int idx = (int)collideWorld.shapes.size();
     collideWorld.shapes.push_back(s);
+    collideWorld.index[p] = idx;
 
     float ex = 0, ez = 0;
     for (int i = 0; i < 3; i++) {
@@ -188,6 +190,21 @@ static void collideAddStatic(Part *p) {
     for (int cx = x0; cx <= x1; cx++)
         for (int cz = z0; cz <= z1; cz++)
             collideWorld.cells[collideCellKey(cx, cz)].push_back(idx);
+}
+
+// Take a part out of the static world (it moves, or is gone). The slot stays,
+// as a shape nothing can touch, until the next rebuild.
+static void collideRemovePart(Part *p) {
+    std::unordered_map<Part*, int>::iterator it = collideWorld.index.find(p);
+    if (it == collideWorld.index.end()) return;
+    CollideShape &s = collideWorld.shapes[it->second];
+    s.part = nullptr;
+    s.kind = CK_SPHERE;
+    s.c = v3(1e9f, 1e9f, 1e9f);
+    s.h[0] = s.h[1] = s.h[2] = s.bound = 0;
+    s.lo[0] = s.lo[1] = s.lo[2] = s.hi[0] = s.hi[1] = s.hi[2] = 1e9f;
+    s.cornerCount = 0;
+    collideWorld.index.erase(it);
 }
 
 static void collideAddTree(Node *n) {

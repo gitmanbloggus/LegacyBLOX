@@ -75,18 +75,29 @@ Follows the design above, simplified where the 2007 details don't matter.
 
 **Instance (all):** `Name`, `ClassName`/`className`, `Parent`, `Archivable`; `GetChildren`,
 `FindFirstChild(name [, recursive])`, `Remove`, `Destroy`, `Clone`, `IsA`, `GetFullName`,
-`GetService`/`service`, `MakeJoints`, `BreakJoints` (no-ops: joints are rebuilt with the world).
+`GetService`/`service`, `MakeJoints`, `BreakJoints`, `IsDescendantOf`, `children`.
+Events also have `:wait()`.
+
+**Physics:** adding or removing parts, `Anchored`, moving a loose part, `MakeJoints` and `BreakJoints`
+update the joints and assemblies (batched, at most every 0.1-0.2 s). `Velocity` and `RotVelocity`
+act on loose assemblies; on anchored parts `Velocity` is a conveyor (limited to 24 studs/s).
+`Explosion` (`Position`, `BlastRadius`, `BlastPressure`) breaks joints, throws loose parts and kills
+the character in range. Handhelds simulate at most 40 loose assemblies at once.
+
+**Vector3** also has `Dot`, `Cross`, `lerp`. **CFrame** also has `inverse`, `toWorldSpace`,
+`toObjectSpace`, `pointToWorldSpace`, `pointToObjectSpace`, `vectorToWorldSpace`,
+`vectorToObjectSpace` and `components`.
 
 | Class | Properties | Methods |
 |---|---|---|
-| Part (and Seat, TrussPart, WedgePart, SpawnLocation) | `Position`, `Size`, `CFrame`, `BrickColor`, `Transparency`, `Anchored`, `CanCollide`, `Locked`; `Velocity`/`RotVelocity`/`Reflectance` read as zero, writes ignored | |
+| Part (and Seat, TrussPart, WedgePart, SpawnLocation) | `Position`, `Size`, `CFrame`, `BrickColor`, `Transparency`, `Anchored`, `CanCollide`, `Locked`; `Velocity`, `RotVelocity`; `Reflectance` reads as zero | |
 | Model | | `MoveTo` (teleports the character; other models move by the centre of their parts) |
 | Script, LocalScript | `Disabled` | |
 | Message, Hint | `Text` | |
 | IntValue, NumberValue, StringValue, BoolValue, ObjectValue, ... | `Value` (IntValue rounds) | |
-| Humanoid | `Health`, `MaxHealth`, `WalkSpeed` (stored, not yet applied) | |
+| Humanoid | `Health`, `MaxHealth`, `WalkSpeed` (applied to the character); `TakeDamage` | |
 | Player | `Character`, `DataReady` (true), `userId` | `SaveNumber`/`SaveString`/`SaveBoolean`, `LoadNumber`/`LoadString`/`LoadBoolean` (per session), `WaitForDataReady` |
-| Players | `LocalPlayer` | `GetPlayers` |
+| Players | `LocalPlayer` | `GetPlayers`, `GetPlayerFromCharacter` |
 | Debris | | `AddItem(item, seconds)` |
 | BadgeService | | `AwardBadge` (logged), `UserHasBadge` (false) |
 
@@ -107,33 +118,22 @@ Message/Hint (`Text`), the Value classes (`Value`) and Humanoid (`Health`, `MaxH
   - The player is teleported onto the map.
   - Survival data is saved, and the badge is awarded at the end.
   
-  The disasters' effects don't show yet: they need Explosion, body movers and part physics from
-  scripts.
+  Disasters that break joints now bring the maps apart; body movers are still missing.
 
 ## 5. Next steps (in order)
 
-1. **Per-chunk rebuilds.** A full rebake on every change is fine on the PC, but Natural Disasters
-   changes parts several times a second and the N900 can't afford a full rebake that often.
-   - Keep a part → chunk index, rebuild only the dirty chunks' buffers.
-   - Update the collision grid entries in place.
-   - Treat parts a script changes every frame as moving parts (drawn like physics bodies)
-     instead of rebaking.
-2. **Physics from scripts.**
-   - Unanchored parts created or cloned by scripts become bodies (`physicsBuild` per new
-     assembly).
-   - `Velocity`, `BodyVelocity`/`BodyPosition`/`BodyGyro`, `Explosion` (push, break joints,
-     kill humanoids in range), `BreakJoints`/`MakeJoints`.
+1. **Per-chunk rebuilds.** Parts scripts change are drawn live and baked back in with a full
+   rebuild once they settle. Rebuilding only the affected chunks would help the N900.
+2. **Physics from scripts:** `BodyVelocity`, `BodyPosition`, `BodyGyro`, hinges and motors.
 3. **Humanoid:**
-   - apply `WalkSpeed` and `MaxHealth`;
    - `Jump`, `Sit`, `MoveTo`, `Died` fired;
-   - `TakeDamage`;
    - the character's parts in Workspace follow the drawn character, so other parts' scripts see
      where it is.
 4. **More events:** `TouchEnded`, `Changed` for more properties, `Chatted` (with chat, server plan),
    `Players.PlayerRemoving`.
 5. **GUIs (2009+):** `ScreenGui`, `Frame`, `TextLabel`, `TextButton`, `ImageLabel` in `PlayerGui`,
    drawn by the engine UI.
-6. **Tools** in the Backpack (`HopperBin` in 2006 places, `Tool` later) and the toolbar.
+6. **Tools:** the Backpack and `Tool` objects (the 2006 Hammer, Clone and Move HopperBins work).
 7. **Performance on the N900 and ARMv6:**
    - profile `scriptStep`;
    - set the time budget per device;

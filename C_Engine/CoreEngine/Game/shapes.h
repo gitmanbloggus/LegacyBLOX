@@ -23,7 +23,7 @@
 #endif
 
 // What is actually drawn for a part
-enum VisualKind { VIS_BOX, VIS_WEDGE, VIS_CORNERWEDGE, VIS_SPHERE, VIS_CYLINDER_X, VIS_CYLINDER_Y, VIS_NONE };
+enum VisualKind { VIS_BOX, VIS_WEDGE, VIS_CORNERWEDGE, VIS_SPHERE, VIS_CYLINDER_X, VIS_CYLINDER_Y, VIS_TRUSS, VIS_NONE };
 
 struct BVtx {
     float p[3];
@@ -70,7 +70,7 @@ static PartVisual partVisual(Part *p) {
         case SHAPE_CYLINDER:    v.kind = VIS_CYLINDER_X; break;
         case SHAPE_WEDGE:       v.kind = VIS_WEDGE; break;
         case SHAPE_CORNERWEDGE: v.kind = VIS_CORNERWEDGE; break;
-        default:                v.kind = VIS_BOX; break;
+        default:                v.kind = p->truss ? VIS_TRUSS : VIS_BOX; break;
     }
 
     for (size_t i = 0; i < p->children.size(); i++) {
@@ -264,6 +264,66 @@ static void emitCylinder(ShapeOut &o, int axis, float h, float r, int segs) {
     }
 }
 
+// A flat strip from a to b, `width` wide, in the plane with normal n; visible
+// from both sides (the far side of a truss shows through the near one).
+static void emitStrip(ShapeOut &o, const float *a, const float *b, int n, float width) {
+    float d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+    float nv[3] = {0, 0, 0};
+    nv[n] = 1;
+    float s[3] = {nv[1] * d[2] - nv[2] * d[1], nv[2] * d[0] - nv[0] * d[2], nv[0] * d[1] - nv[1] * d[0]};
+    float l = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+    if (l < 1e-6f) return;
+    float q[4][3];
+    for (int k = 0; k < 3; k++) {
+        float w = s[k] / l * width * 0.5f;
+        q[0][k] = a[k] - w; q[1][k] = b[k] - w; q[2][k] = b[k] + w; q[3][k] = a[k] + w;
+    }
+    o.quad(q[0], q[1], q[2], q[3]);
+    o.quad(q[3], q[2], q[1], q[0]);
+}
+
+// TrussPart: four corner posts along the longest axis, with a rung and a
+// diagonal on each side every 2 studs.
+static void emitTruss(ShapeOut &o, float hx, float hy, float hz) {
+    float h[3] = {hx, hy, hz};
+    int a = (hy >= hx && hy >= hz) ? 1 : (hx >= hz ? 0 : 2);
+    int u = (a + 1) % 3, w = (a + 2) % 3;
+    const float post = 0.2f;        // half thickness
+    o.face(-1);
+    for (int i = 0; i < 4; i++) {
+        float c[3];
+        c[a] = 0;
+        c[u] = ((i & 1) ? 1.0f : -1.0f) * (h[u] - post);
+        c[w] = ((i & 2) ? 1.0f : -1.0f) * (h[w] - post);
+        float e[3];
+        e[a] = h[a]; e[u] = post; e[w] = post;
+        float saved[3] = {o.off[0], o.off[1], o.off[2]};
+        for (int k = 0; k < 3; k++) o.off[k] += c[k];
+        emitBox(o, e[0], e[1], e[2]);
+        o.face(-1);
+        for (int k = 0; k < 3; k++) o.off[k] = saved[k];
+    }
+    int segments = (int)(h[a] + 0.5f);          // length / 2
+    if (segments < 1) segments = 1;
+    if (segments > 256) segments = 256;
+    float step = 2 * h[a] / segments;
+    for (int side = 0; side < 4; side++) {
+        int n = (side < 2) ? w : u, t = (side < 2) ? u : w;     // face normal, across
+        float at = ((side & 1) ? 1.0f : -1.0f) * (h[n] - 0.02f);
+        for (int s = 0; s <= segments; s++) {
+            float y = -h[a] + step * s;
+            if (s == 0) y += post;
+            if (s == segments) y -= post;
+            float p0[3], p1[3];
+            p0[n] = p1[n] = at; p0[a] = p1[a] = y; p0[t] = -h[t] + post; p1[t] = h[t] - post;
+            emitStrip(o, p0, p1, n, post * 2);
+            if (s == segments) break;
+            p0[a] = -h[a] + step * s; p1[a] = p0[a] + step;
+            emitStrip(o, p0, p1, n, post * 1.5f);
+        }
+    }
+}
+
 // Append the triangles of a part shape (size = full size), transformed by x.
 // surface: the part's six surface types (FaceId order), or null for all smooth.
 // Faces go to buckets[material]; a null bucket falls back to buckets[MAT_SMOOTH].
@@ -285,6 +345,7 @@ static void emitShape(ShapeBuckets buckets, VisualKind kind, const float size[3]
         case VIS_SPHERE:      emitSphere(o, hx, hy, hz, 8, 12); break;
         case VIS_CYLINDER_X:  emitCylinder(o, 0, hx, fminf(hy, hz), 16); break;
         case VIS_CYLINDER_Y:  emitCylinder(o, 1, hy, fminf(hx, hz), 16); break;
+        case VIS_TRUSS:       emitTruss(o, hx, hy, hz); break;
         case VIS_NONE:        break;
     }
 }

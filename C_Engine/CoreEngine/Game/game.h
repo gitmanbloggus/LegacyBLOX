@@ -195,6 +195,7 @@ static void gameMakeScripted(Node *n) {
             p->scriptDynamic = true;
             p->simulated = true;                        // the static bake skips it from now on
             batchHidePart(p);
+            collideRemovePart(p);
             gameScriptedParts.push_back(p);
         }
     }
@@ -258,6 +259,148 @@ static void gameUpdateScriptedParts() {
     }
 }
 
+// ---- changes to the world's structure (scripts and building tools) ------------
+
+static std::vector<Part*> gameRemoved, gameSeeds, gameFresh;
+static bool gameStructDirty = false;
+// Scripts can change joints every frame (disasters): act on them at most this often.
+#ifdef OB_GLES
+#define STRUCTURE_GAP 0.2
+#else
+#define STRUCTURE_GAP 0.1
+#endif
+static double gameLastStructure = -1e9;
+
+static void gameCollectBodyParts(Node *n, std::vector<Part*> &out) {
+    if (n == gameCharacterModel) return;                // the character is not part of the physics
+    if (Part *p = dynamic_cast<Part*>(n)) out.push_back(p);
+    for (size_t i = 0; i < n->children.size(); i++) gameCollectBodyParts(n->children[i], out);
+}
+
+static bool gameInCharacter(Node *n) {
+    for (; n; n = n->parent) if (n == gameCharacterModel) return true;
+    return false;
+}
+
+// Note a change; gameApplyStructure() acts on them all together once a frame.
+static void gameStructureChanged(Node *n, int change) {
+    if (change != STRUCT_REMOVED && gameInCharacter(n)) return;
+    std::vector<Part*> parts;
+    gameCollectBodyParts(n, parts);
+    if (parts.empty()) return;
+    bool any = false;
+    for (size_t i = 0; i < parts.size(); i++) {
+        Part *p = parts[i];
+        switch (change) {
+            case STRUCT_ADDED:      // clones copy these from where they came from
+                p->simulated = p->scriptDynamic = false;
+                gameFresh.push_back(p);
+                break;
+            case STRUCT_REMOVED:    gameRemoved.push_back(p); break;
+            case STRUCT_MAKE_JOINTS: gameFresh.push_back(p); break;
+            case STRUCT_BREAK_JOINTS:
+                if (!physics.joints.count(p) || physics.joints[p].empty()) continue;    // nothing to break
+                physicsBreakJoints(p, gameSeeds);
+                gameSeeds.push_back(p);
+                break;
+            default:
+                if (!p->anchored) gameFresh.push_back(p);     // moved: joins what it touches now
+                gameSeeds.push_back(p);
+                break;
+        }
+        any = true;
+    }
+    if (any) gameStructDirty = true;
+}
+
+// A part starts being moved by the physics.
+static void gameMakeMoving(Part *p) {
+    if (p->scriptDynamic) {
+        p->scriptDynamic = false;
+        gameScriptedParts.erase(std::remove(gameScriptedParts.begin(), gameScriptedParts.end(), p), gameScriptedParts.end());
+    }
+    batchHidePart(p);
+    collideRemovePart(p);
+    p->simulated = true;
+}
+
+// A part that was moving comes to a stop for good (anchored).
+static void gameMakeStill(Part *p) {
+    p->simulated = false;
+    p->velocity.x = p->velocity.y = p->velocity.z = 0;
+    gameMakeScripted(p);        // drawn live until the next rebake
+}
+
+static void gameApplyStructure() {
+    if (!gameStructDirty) return;
+    gameStructDirty = false;
+    std::vector<Part*> removed, fresh, seeds;
+    removed.swap(gameRemoved); fresh.swap(gameFresh); seeds.swap(gameSeeds);
+
+    // Removed and put back in the same frame counts as there
+    std::vector<Part*> gone, added;
+    for (size_t i = 0; i < removed.size(); i++) if (!gameInWorld(removed[i])) gone.push_back(removed[i]);
+    for (size_t i = 0; i < fresh.size(); i++) if (gameInWorld(fresh[i])) added.push_back(fresh[i]);
+    std::sort(added.begin(), added.end());
+    added.erase(std::unique(added.begin(), added.end()), added.end());
+    for (size_t i = 0; i < gone.size(); i++) gone[i]->simulated = gone[i]->scriptDynamic = false;
+    for (size_t i = 0; i < gone.size(); i++)
+        gameScriptedParts.erase(std::remove(gameScriptedParts.begin(), gameScriptedParts.end(), gone[i]), gameScriptedParts.end());
+
+    std::vector<Part*> all;
+    if (!added.empty()) gameCollectBodyParts(gameWorld, all);
+    // Faces hidden against a removed part show again: draw its neighbours live
+    for (size_t i = 0; i < gone.size(); i++) {
+        collideRemovePart(gone[i]);
+        batchHidePart(gone[i]);
+        std::vector<Part*> &near = physics.joints[gone[i]];
+        for (size_t k = 0; k < near.size(); k++)
+            if (!near[k]->simulated && gameInWorld(near[k])) gameMakeScripted(near[k]);
+    }
+    double t0 = platformTime();
+    physicsRestructure(all, gone, seeds, added, gameInWorld, gameMakeMoving, gameMakeStill);
+    physicsSyncParts();
+    gameMovingParts.clear();
+    for (size_t i = 0; i < physics.bodies.size(); i++)
+        for (size_t k = 0; k < physics.bodies[i].parts.size(); k++)
+            gameMovingParts.push_back(physics.bodies[i].parts[k].part);
+    double ms = (platformTime() - t0) * 1000;
+    if (ms > 8 || scriptLogDirty)
+        print_message("Physics: rebuilt in %.1f ms (%d removed, %d added), %d moving bodies\n", ms, (int)gone.size(),
+                      (int)added.size(), (int)physics.bodies.size());
+}
+
+// An Explosion: breaks joints and throws loose parts, and kills characters in range.
+static void gameExplode(ExplosionNode *e) {
+    V3 at = v3(e->pos[0], e->pos[1], e->pos[2]);
+    float r = e->radius;
+    std::vector<Part*> all, thrown;
+    gameCollectBodyParts(gameWorld, all);
+    for (size_t i = 0; i < all.size(); i++) {
+        Part *p = all[i];
+        V3 d = v3sub(v3(p->cf.X, p->cf.Y, p->cf.Z), at);
+        if (v3len(d) > r + fminf(fabsf(p->scale.x), fabsf(p->scale.z)) * 0.5f) continue;
+        physicsBreakJoints(p, gameSeeds);
+        gameSeeds.push_back(p);
+        if (!p->anchored) thrown.push_back(p);
+        gameStructDirty = true;
+    }
+    gameApplyStructure();
+    for (size_t i = 0; i < thrown.size(); i++) {
+        Body *b = physicsBodyOf(thrown[i]);
+        if (!b) continue;
+        V3 away = v3norm(v3sub(v3(thrown[i]->cf.X, thrown[i]->cf.Y, thrown[i]->cf.Z), at));
+        b->vel = v3add(b->vel, v3mul(away, 50.0f * fminf(e->pressure / 500000.0f, 4.0f)));
+        b->vel.y += 20;
+        b->asleep = false;
+    }
+    V3 body = v3sub(v3(player.pos.x, player.pos.y + CHAR_TORSO_HEIGHT, player.pos.z), at);
+    if (gameHumanoid && player.forcefield <= 0 && v3len(body) < r && gameHumanoid->health > 0) {
+        gameHumanoid->health = 0;
+        fireEvent(gameHumanoid, EV_DIED, nullptr);
+    }
+}
+
 // Players service, the local player and its character model, then the scripts.
 static void gameStartScripts(Node *dataModel, Node *characterModel) {
     Node *players = findChildOfType(dataModel, "Players");
@@ -308,12 +451,17 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
     scriptCharacter = model;
     scriptTeleportCharacter = gameTeleportCharacter;
 
+    gameRemoved.clear(); gameSeeds.clear(); gameFresh.clear();
+    gameStructDirty = false;
+    gameLastStructure = -1e9;
     scriptInit(dataModel, gameWorld);
+    scriptOnPartsChanged = gameScriptChanged;
+    scriptOnStructure = gameStructureChanged;
+    scriptOnExplosion = gameExplode;
     scriptRunAll();
     pl->SetParent(players);                     // after the scripts started, as in 2007 solo play
     fireEvent(players, EV_CHILD_ADDED, pl);
     fireEvent(players, EV_PLAYER_ADDED, pl);
-    scriptOnPartsChanged = gameScriptChanged;
 }
 
 // Touched events, death and respawn, script time, and world rebuilds.
@@ -330,6 +478,11 @@ static void gameScriptUpdate(float dt) {
 
     double s0 = platformTime();
     scriptStep(dt);
+    if (gameStructDirty && scripts.time - gameLastStructure >= STRUCTURE_GAP) {
+        gameLastStructure = scripts.time;
+        gameApplyStructure();
+    }
+    player.walkSpeed = gameHumanoid ? gameHumanoid->walkSpeed : CHAR_WALK_SPEED;
     if (scriptLogDirty) {
         double ms = (platformTime() - s0) * 1000;
         if (ms > 8) print_message("Scripts: slow step %.1f ms\n", ms);
@@ -343,7 +496,81 @@ static void gameScriptUpdate(float dt) {
         }
     }
 
-    gameUpdateScriptedParts();}
+    gameUpdateScriptedParts();
+}
+
+// ---- building tools (the 2006 HopperBins) --------------------------------------
+
+enum GameTool { TOOL_NONE, TOOL_HAMMER, TOOL_CLONE, TOOL_MOVE };
+static Part *gameHeldPart = nullptr;        // picked up by the move tool
+
+static void gameFindTools(Node *n, std::vector<int> &out) {
+    if (HopperNode *h = dynamic_cast<HopperNode*>(n)) {
+        int t = h->command == "Hammer" ? TOOL_HAMMER : h->command == "Clone" ? TOOL_CLONE :
+                (h->command == "GameTool" || h->command == "Grab") ? TOOL_MOVE : TOOL_NONE;
+        if (t != TOOL_NONE && std::find(out.begin(), out.end(), t) == out.end()) out.push_back(t);
+    }
+    for (size_t i = 0; i < n->children.size(); i++) gameFindTools(n->children[i], out);
+}
+
+// The first part along a ray, with the distance to it.
+static Part *gamePickPart(V3 o, V3 dir, float *dist) {
+    Part *best = nullptr;
+    float bestT = 1000.0f;
+    const std::vector<CollideShape> *lists[3] = {&collideWorld.shapes, &collideWorld.dynamic, &collideWorld.scripted};
+    for (int l = 0; l < 3; l++) {
+        for (size_t i = 0; i < lists[l]->size(); i++) {
+            const CollideShape &s = (*lists[l])[i];
+            if (!s.part || s.part->transparency >= 1.0f || s.part == gameHeldPart) continue;
+            float t = collideRayShape(s, o, dir, bestT);
+            if (t >= 0 && t < bestT) { bestT = t; best = s.part; }
+        }
+    }
+    if (dist) *dist = bestT;
+    return best;
+}
+
+// Use a tool on what is under a ray from the camera.
+static void gameUseTool(int tool, V3 o, V3 dir) {
+    if (!gameWorld) return;
+    float t;
+    Part *p = gamePickPart(o, dir, &t);
+    if (!p) return;
+    if (tool == TOOL_MOVE && gameHeldPart) {
+        // Put the held part down on the surface that was tapped, on the stud grid
+        Part *held = gameHeldPart;
+        gameHeldPart = nullptr;
+        if (!gameInWorld(held)) return;
+        float lo[3], hi[3];
+        partBounds(held, lo, hi);
+        V3 at = v3add(o, v3mul(dir, t));
+        held->cf.X = roundf(at.x - dir.x * 0.05f);
+        held->cf.Z = roundf(at.z - dir.z * 0.05f);
+        float top = at.y;
+        float tlo[3], thi[3];
+        partBounds(p, tlo, thi);
+        if (at.y > thi[1] - 0.15f) top = thi[1] - 0.05f;       // landed on its top
+        held->cf.Y = top + (hi[1] - lo[1]) * 0.5f - 0.05f;
+        held->velocity.x = held->velocity.y = held->velocity.z = 0;
+        markDirty(held, "Move");
+        gameStructureChanged(held, STRUCT_CHANGED);
+        gameFresh.push_back(held);
+    } else {
+        if (p->locked || gameInCharacter(p)) return;
+        if (tool == TOOL_HAMMER) {
+            setParent(p, nullptr);
+        } else if (tool == TOOL_CLONE) {
+            Part *c = static_cast<Part*>(cloneTree(p));
+            float lo[3], hi[3];
+            partBounds(p, lo, hi);
+            c->cf.Y += hi[1] - lo[1] - 0.1f;
+            setParent(c, p->parent);
+        } else if (tool == TOOL_MOVE) {
+            gameHeldPart = p;
+        }
+    }
+    gameApplyStructure();
+}
 #endif
 
 // Free everything gameInit() built, and the place itself.
@@ -351,6 +578,8 @@ static void gameUnload(Node *dataModel) {
 #ifdef OB_SCRIPTS
     scriptShutdown();
     gameScriptedParts.clear();
+    gameHeldPart = nullptr;
+    gameRemoved.clear(); gameSeeds.clear(); gameFresh.clear();
     gameCharacterModel = nullptr;
     gameHumanoid = nullptr;
 #endif
