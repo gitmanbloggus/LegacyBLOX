@@ -31,6 +31,10 @@ float look_horizontal_axis = 0.0;
 float fly_vertical_axis = 0.0;
 
 unsigned char jump = 0;
+float zoom_axis = 0.0;          // + zooms out
+float mouse_look_x = 0.0;       // degrees this frame from mouse drag
+float mouse_look_y = 0.0;
+unsigned char freecam = 0;      // debug: fly the old free camera instead of the character
 unsigned char backpackItem = 0;
 
 #ifdef NDS_BUILD

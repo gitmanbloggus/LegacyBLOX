@@ -134,7 +134,9 @@ public:
 // SpawnLocation
 class SpawnLocation : public Part {
 public:
-    int teamColor = 2;
+    int teamColor = 194;            // BrickColor "Medium stone grey"
+    bool neutral = true;
+    int forcefieldDuration = 10;    // seconds
 };
 
 // Shitty world render function, will be slow, but will hopefully work if shit doesn't break.

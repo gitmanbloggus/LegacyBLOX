@@ -318,6 +318,13 @@ static void xs_applyProp(Node *node, XsProp *p) {
         if (!strcmp(n, "Locked") || !strcmp(n, "CanSelect")) { part->locked = !strcmp(p->text, "true"); return; }
         if (!strcmp(n, "Anchored"))     { part->anchored = !strcmp(p->text, "true"); return; }
         if (!strcmp(n, "Transparency")) { part->transparency = atof(p->text); return; }
+        if (!strcmp(n, "CanCollide"))   { part->canCollide = !strcmp(p->text, "true"); return; }
+
+        if (SpawnLocation *spawn = dynamic_cast<SpawnLocation*>(part)) {
+            if (!strcmp(n, "Neutral"))   { spawn->neutral = !strcmp(p->text, "true"); return; }
+            if (!strcmp(n, "TeamColor")) { spawn->teamColor = atoi(p->text); return; }
+            if (!strcmp(n, "Duration"))  { spawn->forcefieldDuration = atoi(p->text); return; }
+        }
     }
 
     if (xs_verbose()) print_message("ns: %s %s\n", n, p->text);

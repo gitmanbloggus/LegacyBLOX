@@ -18,6 +18,7 @@ void levelLoaderMenu(Node **dataModel, Node **character, int argc, char **argv) 
     if (fp != nullptr) {
         print_message("Parsing XML Data.\n(File is %s.)\n", filePath);
         *dataModel = parseRBXL(fp);
+        fclose(fp);
                 
         /* Load player model */
         print_message("Loading character.\n");
@@ -25,9 +26,10 @@ void levelLoaderMenu(Node **dataModel, Node **character, int argc, char **argv) 
         sprintf(filePath, "%s/%s", filePathForProgram, "content/fonts/character.rbxm");
         printf(filePath);
         FILE *fpchar = fopen(filePath, "r");
-        if (fp != nullptr) {
+        if (fpchar != nullptr) {
             print_message("Parsing XML Data.\n");
             *character = parseRBXM(fpchar);
+            fclose(fpchar);
         } else {
             print_message("CHARACTER DOESN'T EXIST.\n");
         }
