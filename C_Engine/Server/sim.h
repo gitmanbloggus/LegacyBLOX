@@ -124,6 +124,7 @@ static void simAddPlayer(int id, const std::string &name) {
     fireEvent(players, EV_CHILD_ADDED, pl);
     fireEvent(players, EV_PLAYER_ADDED, pl);
     gameGiveGui(pl);
+    gameGiveTools(pl);
 }
 
 // A player's GUI as it is now, and a tap on one of its buttons (by its place in
@@ -132,12 +133,17 @@ static void simGui(int id, std::vector<GuiElem> &out) {
     SimPlayer *p = simFindPlayer(id);
     guiFlatten(p ? findChildNamed(p->player, "PlayerGui") : nullptr, out);
 }
-static void simClick(Node *button) { scriptClick(button); }
+static void simClick(int id, Node *button) {
+    SimPlayer *p = simFindPlayer(id);
+    if (p && gameIsTool(button)) gameToggleTool(p->player, button);
+    else scriptClick(button);
+}
 
 static void simRemovePlayer(int id) {
     for (size_t i = 0; i < simPlayers.size(); i++) {
         if (simPlayers[i]->id != id) continue;
         SimPlayer *p = simPlayers[i];
+        gameUnequip(p->player);
         simForgetCharacter(*p);
         setParent(p->player, nullptr);
         simPlayers.erase(simPlayers.begin() + i);
@@ -179,8 +185,15 @@ static void simReset(int id) {
 
 static void simTool(int id, int tool, V3 origin, V3 dir) {
     SimPlayer *p = simFindPlayer(id);
-    if (!p || p->toolWait > 0 || std::find(simTools.begin(), simTools.end(), tool) == simTools.end()) return;
-    if (!(v3len(dir) > 0.5f) || (p->humanoid && p->humanoid->health <= 0)) return;
+    if (!p || p->toolWait > 0 || !(v3len(dir) > 0.5f) || (p->humanoid && p->humanoid->health <= 0)) return;
+    HeldTool *h = gameHolding(p->player);
+    if (tool == TOOL_NONE) {            // a click with a scripted tool
+        p->toolWait = 0.1f;
+        gameClickTool(p->player, origin, v3norm(dir));
+        return;
+    }
+    // A building tool: one of the place's, or the one in hand
+    if (std::find(simTools.begin(), simTools.end(), tool) == simTools.end() && !(h && gameBinTool(h->tool) == tool)) return;
     p->toolWait = 0.15f;
     gameHeldPart = p->held;
     gameUseTool(tool, origin, v3norm(dir));
@@ -236,6 +249,7 @@ static void simStep(float dt) {
             else at = p.teleportTo;
         }
         simPlaceCharacter(p, at, p.state.yaw);
+        gamePoseHeld(p.player, at, p.state.yaw, dt);
         bool alive = p.humanoid->health > 0;
         if (alive) simContacts(p, p.lastPos, at, dt);
         p.lastPos = at;
@@ -278,6 +292,7 @@ static void simStep(float dt) {
                 p.respawn = 0;
                 p.teleportHold = 0;
                 simNewCharacter(p);
+                gameGiveTools(p.player);
             }
         } else {
             p.respawn = 0;
@@ -398,10 +413,20 @@ struct SimOps {
 static void simWalk(Node *n, std::vector<Node*> &out) {
     for (size_t i = 0; i < n->children.size(); i++) {
         Node *c = n->children[i];
-        if (std::find(gameCharacters.begin(), gameCharacters.end(), c) != gameCharacters.end()) continue;
+        if (std::find(gameCharacters.begin(), gameCharacters.end(), c) != gameCharacters.end()) {
+            // but the tool it holds is seen, as if it lay in the Workspace
+            for (size_t k = 0; k < c->children.size(); k++)
+                if (gameIsTool(c->children[k])) { out.push_back(c->children[k]); simWalk(c->children[k], out); }
+            continue;
+        }
         out.push_back(c);
         simWalk(c, out);
     }
+}
+
+// The parent players are told of
+static Node *simParentOf(Node *n) {
+    return std::find(gameCharacters.begin(), gameCharacters.end(), n->parent) != gameCharacters.end() ? gameWorld : n->parent;
 }
 
 // The changes since the last call, as NET_WORLD frames appended to out.
@@ -418,14 +443,14 @@ static void simChanges(std::vector<unsigned char> &out) {
         SimTrack &t = simTrack(n);
         uint64_t h = simObject(n, blob);
         if (!t.world) {
-            ops.object(REP_CREATE, t.id, simTrack(n->parent).id, blob);
+            ops.object(REP_CREATE, t.id, simTrack(simParentOf(n)).id, blob);
             t.joints = 0;
         } else {
-            if (t.parent != n->parent) ops.simple(REP_MOVE, t.id, simTrack(n->parent).id);
+            if (t.parent != simParentOf(n)) ops.simple(REP_MOVE, t.id, simTrack(simParentOf(n)).id);
             if (t.hash != h) ops.object(REP_UPDATE, t.id, 0, blob);
         }
         t.world = true;
-        t.parent = n->parent;
+        t.parent = simParentOf(n);
         t.hash = h;
         t.seen = simPass;
     }

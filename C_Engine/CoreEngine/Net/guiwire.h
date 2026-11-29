@@ -103,11 +103,17 @@ static void guiLeaderboard(Node *players, std::vector<GuiElem> &out) {
     }
 }
 
+// The game's toolbar of a player's tools (Game/tools.h)
+static void (*guiAddTools)(Node *player, std::vector<GuiElem> &out) = nullptr;
+
 static void guiFlatten(Node *playerGui, std::vector<GuiElem> &out) {
     out.clear();
     for (size_t i = 0; playerGui && i < playerGui->children.size(); i++) guiGather(playerGui->children[i], -1, out);
     // PlayerGui is in a Player, which is in Players
-    if (playerGui && playerGui->parent && playerGui->parent->parent) guiLeaderboard(playerGui->parent->parent, out);
+    if (playerGui && playerGui->parent && playerGui->parent->parent) {
+        guiLeaderboard(playerGui->parent->parent, out);
+        if (guiAddTools) guiAddTools(playerGui->parent, out);
+    }
 }
 
 static void guiWrite(NetWriter &w, const std::vector<GuiElem> &list) {

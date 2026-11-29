@@ -120,6 +120,7 @@ struct App {
     bool chatOpen = false;
     std::string chatLine;
     bool showTools = true, showList = true;
+    bool holding = false;           // a tool is in hand: a tap on the world uses it
     int menuTab = 0, menuAsk = 0;
     char menuKey = 0;               // a letter typed in the menu
     float menuScroll = 0;
@@ -510,17 +511,11 @@ static void appTouch(int id, TouchAction what, float x, float y) {
         if (app.screen == SCREEN_GAME) {
             HudLayout l = hudLayout();
             float sdx = x - l.stickX, sdy = y - l.stickY, jdx = x - l.jumpX, jdy = y - l.jumpY;
-            bool onTool = false;
-            for (int i = 0; i < (int)app.tools.size() && app.showTools && !onTool; i++) {
-                float bx, by, bw, bh;
-                hudToolRect(i, (int)app.tools.size(), &bx, &by, &bw, &bh);
-                onTool = uiInside(bx, by, bw, bh, x, y);
-            }
             float s = uiScale();
             float zdx = x - l.zoomX, zin = y - l.zoomInY, zout = y - l.zoomOutY, zr = l.zoomR * 1.2f;
             // The top bar, and the chat's Send button under it
             bool onChat = app.chatOpen && x < ui.width * 0.6f && y < ui.height * 0.6f;
-            if (y < HUD_BAR * s || onTool || onChat || guiTouches(x, y)) f->role = ROLE_UI;
+            if (y < HUD_BAR * s || onChat || guiTouches(x, y)) f->role = ROLE_UI;
             else if (app.settings.touchControls && (zdx * zdx + zin * zin < zr * zr || zdx * zdx + zout * zout < zr * zr)) {
                 f->role = ROLE_ZOOM;
                 app.zoomTouch = fabsf(zin) < fabsf(zout) ? -1 : 1;
@@ -580,7 +575,7 @@ static void appTouch(int id, TouchAction what, float x, float y) {
                 }
 #endif
                 if (fabsf(x - f->startX) + fabsf(y - f->startY) > 20.0f * uiScale()) f->moved = true;
-                if ((app.tool || app.screen == SCREEN_EDITOR) && !f->moved) return;      // maybe a tap
+                if ((app.holding || app.screen == SCREEN_EDITOR) && !f->moved) return;      // maybe a tap
 #ifdef OB_EDITOR_APP
                 if (app.screen == SCREEN_EDITOR) {
                     editorDragEnd();                    // moved before it was held: the camera's
@@ -615,7 +610,7 @@ static void appTouch(int id, TouchAction what, float x, float y) {
                 editorDragEnd();
             }
 #endif
-            if (!f->moved && ((app.tool && app.screen == SCREEN_GAME) || app.screen == SCREEN_EDITOR)) {
+            if (!f->moved && ((app.holding && app.screen == SCREEN_GAME) || app.screen == SCREEN_EDITOR)) {
                 app.tapPending = true; app.tapX = x; app.tapY = y;
             }
             break;
@@ -874,14 +869,12 @@ static void appDoLoading() {
     gameInit(dm, app.characterModel);
     app.tool = 0;
     app.tapPending = false;
-    app.tools.clear();
     chatLines.clear();
     soundsReset();
     app.showTools = true;
     app.lastHealth = 100;
     app.hurtAt = -10;
 #ifdef OB_SCRIPTS
-    gameFindTools(dm, app.tools);
 #endif
     appApplySettings();
     app.message.clear();
@@ -1128,8 +1121,8 @@ static void appFrame(float dt, int width, int height) {
             soundsCharacter(playing || app.online ? dt : 0, dead, moving);
         }
 #ifdef OB_SCRIPTS
-        if (app.tapPending && playing && app.tool) {
-            soundsTool(app.tool);
+        if (app.tapPending && playing && app.holding) {
+            if (app.tool) soundsTool(app.tool);
             // The ray from the camera through the tapped pixel
             V3 fwd = v3norm(v3sub(player.camTarget, player.camEye));
             V3 right = v3norm(v3cross(fwd, v3(0, 1, 0))), up = v3cross(right, fwd);
@@ -1139,8 +1132,11 @@ static void appFrame(float dt, int width, int height) {
             if (app.online) {
                 float o[3] = {player.camEye.x, player.camEye.y, player.camEye.z}, d[3] = {dir.x, dir.y, dir.z};
                 netSendTool(app.tool, o, d);
-            } else {
+            } else if (app.tool) {
                 gameUseTool(app.tool, player.camEye, dir);
+            } else if (gameLocalPlayer) {
+                scriptScreenW = width / uiScale(); scriptScreenH = height / uiScale();
+                gameClickTool(gameLocalPlayer, player.camEye, dir);
             }
         }
         app.tapPending = false;

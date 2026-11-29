@@ -415,7 +415,20 @@ static void xs_applyProp(Node *node, XsProp *p) {
         }
     }
 
+    if (ToolNode *t = dynamic_cast<ToolNode*>(node)) {
+        if (!strcmp(n, "Grip")) { memcpy(t->grip, p->comp, sizeof(p->comp)); return; }
+        const char *names[4] = {"GripPos", "GripRight", "GripUp", "GripForward"};
+        for (int i = 0; i < 4; i++) {
+            if (strcmp(n, names[i])) continue;
+            for (int k = 0; k < 3; k++) {
+                if (i == 0) t->grip[k] = p->comp[k];
+                else t->grip[3 + k * 3 + i - 1] = i == 3 ? -p->comp[k] : p->comp[k];
+            }
+            return;
+        }
+    }
     if (HopperNode *hop = dynamic_cast<HopperNode*>(node)) {
+        if (!strcmp(n, "BinType")) { hop->binType = atoi(p->text); return; }
         if (!strcmp(n, "Command")) { hop->command = p->text; return; }
         if (!strcmp(n, "TextureName") && hop->command.empty()) { hop->command = p->text; return; }
     }
@@ -464,6 +477,8 @@ static void xs_applyProp(Node *node, XsProp *p) {
             if (vn->kind == VALUE_STRING) vn->str = p->text;
             else if (vn->kind == VALUE_BOOL) vn->number = !strcmp(p->text, "true");
             else if (vn->kind == VALUE_NUMBER) vn->number = atof(p->text);
+            else if (vn->kind == VALUE_VECTOR3) memcpy(vn->vector, p->comp, sizeof(vn->vector));
+            else if (vn->kind == VALUE_BRICKCOLOR) vn->number = atoi(p->text);
             else if (vn->kind == VALUE_OBJECT) { XsPending r = {&vn->object, p->text}; xsPending.push_back(r); }
             return;
         }
@@ -548,8 +563,14 @@ static Node *xs_newNodeForClass(const char *className) {
         if (!strcmp(className, "StringValue")) vn->kind = VALUE_STRING;
         else if (!strcmp(className, "BoolValue")) vn->kind = VALUE_BOOL;
         else if (!strcmp(className, "ObjectValue")) vn->kind = VALUE_OBJECT;
+        else if (!strcmp(className, "Vector3Value")) vn->kind = VALUE_VECTOR3;
+        else if (!strcmp(className, "BrickColorValue")) vn->kind = VALUE_BRICKCOLOR;
         vn->integer = !strcmp(className, "IntValue");
         node = vn;
+    } else if (!strcmp(className, "GuiMain")) {      // the 2007 ScreenGui
+        GuiNode *g = new GuiNode;
+        g->kind = GUI_SCREEN;
+        node = g;
     } else if (!strcmp(className, "ScreenGui") || !strcmp(className, "Frame") || !strcmp(className, "TextLabel") ||
                !strcmp(className, "TextButton") || !strcmp(className, "ImageLabel") || !strcmp(className, "ImageButton") ||
                !strcmp(className, "TextBox")) {
@@ -560,6 +581,8 @@ static Node *xs_newNodeForClass(const char *className) {
     } else if (!strcmp(className, "Weld") || !strcmp(className, "ManualWeld") || !strcmp(className, "Snap") ||
                !strcmp(className, "Glue") || !strcmp(className, "Motor") || !strcmp(className, "Motor6D")) {
         node = new JointNode;
+    } else if (!strcmp(className, "Tool")) {
+        node = new ToolNode;
     } else if (!strcmp(className, "HopperBin")) {
         node = new HopperNode;
     } else if (!strcmp(className, "Humanoid")) {

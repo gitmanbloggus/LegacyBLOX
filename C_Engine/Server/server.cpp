@@ -306,7 +306,8 @@ static void handleFrame(Client *c, int type, const unsigned char *p, size_t n) {
             NetWriter w;
             guiWrite(w, list);
             if (w.data == c->guiSent && element < list.size() &&
-                (list[element].kind == GUI_BUTTON || list[element].kind == GUI_IMAGEBUTTON)) simClick(list[element].node);
+                (list[element].kind == GUI_BUTTON || list[element].kind == GUI_IMAGEBUTTON ||
+                 list[element].kind == GUI_TOOL || list[element].kind == GUI_TOOL_ON)) simClick(c->id, list[element].node);
             break;
         }
         case NET_RESET:

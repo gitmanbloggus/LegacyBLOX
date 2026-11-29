@@ -77,6 +77,12 @@ static bool guiGet(lua_State *L, GuiNode *g, const char *k) {
 }
 
 static bool guiSet(lua_State *L, GuiNode *g, const char *k) {
+    if (!strcmp(k, "BackgroundColor") || !strcmp(k, "TextColor")) {      // 2007: BrickColors
+        int hex = colorGrab(((LBrickColor *)luaL_checkudata(L, 3, MT_BRICKCOLOR))->number, 0);
+        float *to = k[0] == 'B' ? g->back : g->ink;
+        for (int i = 0; i < 3; i++) to[i] = ((hex >> (16 - 8 * i)) & 255) / 255.0f;
+        return true;
+    }
     if (!strcmp(k, "Position") || !strcmp(k, "Size")) {
         LUDim2 *u = (LUDim2 *)luaL_checkudata(L, 3, MT_UDIM2);
         float *to = k[0] == 'P' ? g->pos : g->size;

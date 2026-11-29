@@ -64,6 +64,7 @@ struct Character {
     Part *seat = nullptr;           // the Seat or VehicleSeat sat in
     float seatDelay = 0;            // after getting up, before sitting again
     bool fell = false;              // off the bottom of the world: dead
+    bool holding = false;           // a tool: the right arm is held out
     float forcefield = 0;   // seconds of ForceField left
     bool neutral = true;    // Player.Neutral (no teams in solo play)
     int teamColor = 0;
@@ -427,7 +428,7 @@ static Xform xformRotX(float deg, V3 pivot) {
 
 // Draw a character standing at pos, in a walking or jumping pose.
 static void characterDraw(const std::vector<CharPart> &parts, V3 pos, float yaw, float walkPhase,
-                          float walkAmount, float airAmount, bool forcefield) {
+                          float walkAmount, float airAmount, bool forcefield, bool holding = false) {
     float y = yaw * (float)M_PI / 180.0f, cy = cosf(y), sy = sinf(y);
     Xform root = {{{cy, 0, -sy}, {0, 1, 0}, {sy, 0, cy}}, {pos.x, pos.y, pos.z}};
 
@@ -442,6 +443,7 @@ static void characterDraw(const std::vector<CharPart> &parts, V3 pos, float yaw,
             case LIMB_LEFT_LEG:  angle = -swing; break;
             case LIMB_RIGHT_LEG: angle =  swing; break;
         }
+        if (holding && cp.limb == LIMB_RIGHT_ARM) angle = -90.0f;
         if (airAmount < -0.5f)      // sitting: legs out in front, arms a little forward
             angle = cp.limb == LIMB_LEFT_LEG || cp.limb == LIMB_RIGHT_LEG ? -90.0f : cp.limb == LIMB_NONE ? 0.0f : -35.0f;
         Xform x = cp.local;
@@ -460,7 +462,7 @@ static void characterDraw(const std::vector<CharPart> &parts, V3 pos, float yaw,
 static void characterRender() {
     if (!player.active) return;
     characterDraw(player.parts, player.pos, player.yaw, player.walkPhase, player.walkAmount, player.airAmount,
-                  player.forcefield > 0);
+                  player.forcefield > 0, player.holding);
 }
 #endif
 

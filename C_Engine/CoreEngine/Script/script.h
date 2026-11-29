@@ -65,10 +65,15 @@ struct Connection {
 };
 
 enum ScriptEvent { EV_TOUCHED, EV_CHILD_ADDED, EV_CHILD_REMOVED, EV_CHANGED, EV_PLAYER_ADDED, EV_DIED, EV_CHATTED,
-                   EV_TOUCH_ENDED, EV_HIT, EV_CLICK, EV_MOUSE_DOWN, EV_MOUSE_UP, EV_COUNT };
+                   EV_TOUCH_ENDED, EV_HIT, EV_CLICK, EV_MOUSE_DOWN, EV_MOUSE_UP,
+                   EV_EQUIPPED, EV_UNEQUIPPED, EV_ACTIVATED, EV_DEACTIVATED, EV_SELECTED, EV_DESELECTED, EV_BUTTON1_DOWN,
+                   EV_BUTTON1_UP, EV_KEY_DOWN, EV_MOVE, EV_IDLE, EV_STEPPED, EV_MOUSE_ENTER, EV_MOUSE_LEAVE, EV_COUNT };
 static const char *const scriptEventNames[EV_COUNT] = {"Touched", "ChildAdded", "ChildRemoved", "Changed", "PlayerAdded",
                                                        "Died", "Chatted", "TouchEnded", "Hit",
-                                                       "MouseButton1Click", "MouseButton1Down", "MouseButton1Up"};
+                                                       "MouseButton1Click", "MouseButton1Down", "MouseButton1Up",
+                                                       "Equipped", "Unequipped", "Activated", "Deactivated", "Selected",
+                                                       "Deselected", "Button1Down", "Button1Up", "KeyDown", "Move", "Idle",
+                                                       "Stepped", "MouseEnter", "MouseLeave"};
 
 struct ScriptRuntime {
     lua_State *L = nullptr;
@@ -407,6 +412,18 @@ static const struct { int number; const char *name; } brickColorNames[] = {
     {141, "Earth green"}, {192, "Reddish brown"}, {194, "Medium stone grey"}, {199, "Dark stone grey"},
     {208, "Light stone grey"}, {1001, "Institutional white"}, {1003, "Really black"}, {0, nullptr}};
 static int brickNew(lua_State *L) {
+    if (lua_gettop(L) >= 3) {       // BrickColor.new(r, g, b): the nearest there is
+        double want[3] = {luaL_checknumber(L, 1) * 255, luaL_checknumber(L, 2) * 255, luaL_checknumber(L, 3) * 255}, best = 1e18;
+        int number = 194;
+        for (int i = 0; brickColorNames[i].name; i++) {
+            int hex = colorGrab(brickColorNames[i].number, 0);
+            double d = 0;
+            for (int k = 0; k < 3; k++) { double c = (hex >> (16 - 8 * k)) & 255; d += (c - want[k]) * (c - want[k]); }
+            if (d < best) { best = d; number = brickColorNames[i].number; }
+        }
+        pushBrickColor(L, number);
+        return 1;
+    }
     if (lua_isnumber(L, 1)) { pushBrickColor(L, (int)lua_tonumber(L, 1)); return 1; }
     const char *name = luaL_checkstring(L, 1);
     for (int i = 0; brickColorNames[i].name; i++)
@@ -414,6 +431,7 @@ static int brickNew(lua_State *L) {
     pushBrickColor(L, 194);
     return 1;
 }
+template <int number> static int brickNamed(lua_State *L) { pushBrickColor(L, number); return 1; }
 static int brickRandom(lua_State *L) {
     int count = 0;
     while (brickColorNames[count].name) count++;
@@ -512,7 +530,8 @@ static void jointArrived(Node *n);                     // joints.h
 // Scripts run in the Workspace, and in a player's PlayerGui.
 static bool scriptRunsThere(Node *n) {
     for (; n; n = n->parent)
-        if (n == scripts.workspace || (!strcmp(n->type, "PlayerGui") && n->parent && n->parent->parent == scripts.players)) return true;
+        if (n == scripts.workspace || ((!strcmp(n->type, "PlayerGui") || !strcmp(n->type, "Backpack")) && n->parent &&
+                                       n->parent->parent == scripts.players)) return true;
     return false;
 }
 static void scriptQueueScripts(Node *n) {
@@ -818,8 +837,9 @@ static void fireEventWith(Node *n, int event, PushArg pushArg) {
             lua_State *waiting = lua_tothread(scripts.L, -1);
             lua_pop(scripts.L, 1);
             if (waiting && lua_status(waiting) == LUA_YIELD) {
+                int before = lua_gettop(waiting);
                 pushArg(waiting);
-                resumeThread(waiting, 1, scriptEventNames[event]);
+                resumeThread(waiting, lua_gettop(waiting) - before, scriptEventNames[event]);
             }
             luaL_unref(scripts.L, LUA_REGISTRYINDEX, c.funcRef);
             continue;
@@ -853,9 +873,9 @@ static void scriptTouchSweep() {
         const Connection &c = scripts.connections[i];
         if (!c.connected || c.event != EV_TOUCHED || nodeKind(c.node) != K_PART) continue;
         Part *p = static_cast<Part*>(c.node);
-        if (p->anchored || !inWorld(p)) continue;
-        Body *b = p->simulated && !p->scriptDynamic ? physicsBodyOf(p) : nullptr;
-        if (b && !b->asleep && v3len(b->vel) > 2.0f && std::find(movers.begin(), movers.end(), p) == movers.end())
+        if ((p->anchored && !p->held) || !inWorld(p)) continue;
+        Body *b = p->simulated && !p->scriptDynamic && !p->held ? physicsBodyOf(p) : nullptr;
+        if ((p->held || (b && !b->asleep && v3len(b->vel) > 2.0f)) && std::find(movers.begin(), movers.end(), p) == movers.end())
             movers.push_back(p);
     }
     for (size_t i = 0; i < movers.size() && i < 16; i++) {
@@ -894,7 +914,7 @@ enum PropId {
     P_TRANSPARENCY, P_REFLECTANCE, P_ANCHORED, P_CANCOLLIDE, P_LOCKED, P_VELOCITY, P_ROTVELOCITY,
     P_SURFACE, P_DISABLED, P_TEXT, P_VALUE, P_HEALTH, P_MAXHEALTH, P_WALKSPEED, P_CHARACTER,
     P_DATAREADY, P_USERID, P_LOCALPLAYER, P_WORKSPACE, P_BLASTRADIUS, P_BLASTPRESSURE,
-    P_SOUNDID, P_VOLUME, P_LOOPED, P_SHAPE, P_FORMFACTOR, P_JUMP
+    P_SOUNDID, P_VOLUME, P_LOOPED, P_SHAPE, P_FORMFACTOR, P_JUMP, P_TARGETPOINT
 };
 enum MemberType { M_PROP, M_METHOD, M_EVENT };
 struct Member { int type, id; };
@@ -914,7 +934,7 @@ static const std::unordered_map<std::string, Member> &memberTable() {
         {"Character", P_CHARACTER}, {"DataReady", P_DATAREADY}, {"userId", P_USERID}, {"UserId", P_USERID},
         {"LocalPlayer", P_LOCALPLAYER}, {"Workspace", P_WORKSPACE}, {"BlastRadius", P_BLASTRADIUS},
         {"BlastPressure", P_BLASTPRESSURE}, {"SoundId", P_SOUNDID}, {"Volume", P_VOLUME}, {"Looped", P_LOOPED},
-        {"Jump", P_JUMP}, {"Shape", P_SHAPE}, {"shape", P_SHAPE}, {"FormFactor", P_FORMFACTOR}, {"formFactor", P_FORMFACTOR},
+        {"Jump", P_JUMP}, {"TargetPoint", P_TARGETPOINT}, {"Shape", P_SHAPE}, {"shape", P_SHAPE}, {"FormFactor", P_FORMFACTOR}, {"formFactor", P_FORMFACTOR},
         {nullptr, 0}};
     for (int i = 0; props[i].name; i++) t[props[i].name] = Member{M_PROP, props[i].id};
     for (int i = 0; instanceMethods[i].name; i++) t[instanceMethods[i].name] = Member{M_METHOD, i};
@@ -928,6 +948,21 @@ static const Member *findMember(const char *k) {
     return it == t.end() ? nullptr : &it->second;
 }
 
+// The player whose script is running: its Backpack's, PlayerGui's or
+// character's; the first player for anything else.
+static Node *scriptOwner(lua_State *L) {
+    lua_getfield(L, LUA_GLOBALSINDEX, "script");
+    Node **u = (Node **)lua_touserdata(L, -1);
+    lua_pop(L, 1);
+    for (Node *n = u ? *u : nullptr; n; n = n->parent) {
+        if (dynamic_cast<PlayerNode*>(n)) return n;
+        for (size_t i = 0; scripts.players && i < scripts.players->children.size(); i++)
+            if (PlayerNode *p = dynamic_cast<PlayerNode*>(scripts.players->children[i]))
+                if (p->character == n) return p;
+    }
+    return scripts.players ? findChildOfType(scripts.players, "Player") : nullptr;
+}
+
 static bool getProperty(lua_State *L, Node *n, int id) {
     int kind = nodeKind(n);
     switch (id) {
@@ -936,7 +971,7 @@ static bool getProperty(lua_State *L, Node *n, int id) {
         case P_PARENT: pushInstance(L, n->parent); return true;
         case P_ARCHIVABLE: lua_pushboolean(L, 1); return true;
         case P_WORKSPACE: if (n != scripts.game) return false; pushInstance(L, scripts.workspace); return true;
-        case P_LOCALPLAYER: if (n != scripts.players) return false; pushInstance(L, findChildOfType(n, "Player")); return true;
+        case P_LOCALPLAYER: if (n != scripts.players) return false; pushInstance(L, scriptOwner(L)); return true;
     }
     if (kind == K_PART) {
         Part *p = static_cast<Part*>(n);
@@ -984,6 +1019,8 @@ static bool getProperty(lua_State *L, Node *n, int id) {
                 if (v->kind == VALUE_STRING) lua_pushstring(L, v->str.c_str());
                 else if (v->kind == VALUE_BOOL) lua_pushboolean(L, v->number != 0);
                 else if (v->kind == VALUE_OBJECT) pushInstance(L, v->object);
+                else if (v->kind == VALUE_VECTOR3) pushVec3(L, v->vector[0], v->vector[1], v->vector[2]);
+                else if (v->kind == VALUE_BRICKCOLOR) pushBrickColor(L, (int)v->number);
                 else lua_pushnumber(L, v->number);
                 return true;
             }
@@ -994,6 +1031,7 @@ static bool getProperty(lua_State *L, Node *n, int id) {
             if (id == P_MAXHEALTH) { lua_pushnumber(L, h->maxHealth); return true; }
             if (id == P_WALKSPEED) { lua_pushnumber(L, h->walkSpeed); return true; }
             if (id == P_JUMP) { lua_pushboolean(L, h->jump); return true; }
+            if (id == P_TARGETPOINT) { pushVec3(L, h->target[0], h->target[1], h->target[2]); return true; }
             break;
         }
         case K_PLAYER: {
@@ -1044,7 +1082,7 @@ static bool setProperty(lua_State *L, Node *n, int id, const char *k) {
                 else { const char *v = luaL_checkstring(L, 3); p->shape = !strcmp(v, "Ball") ? SHAPE_BALL : !strcmp(v, "Cylinder") ? SHAPE_CYLINDER : SHAPE_BLOCK; }
                 break;
             }
-            case P_REFLECTANCE: case P_SURFACE: case P_FORMFACTOR:
+            case P_REFLECTANCE: case P_SURFACE: case P_FORMFACTOR: case P_ARCHIVABLE:
                 return true;     // not modelled yet: accepted, nothing changes, nothing to redraw
             default: return false;
         }
@@ -1087,6 +1125,8 @@ static bool setProperty(lua_State *L, Node *n, int id, const char *k) {
                 if (v->kind == VALUE_STRING) v->str = luaL_checkstring(L, 3);
                 else if (v->kind == VALUE_BOOL) v->number = lua_toboolean(L, 3);
                 else if (v->kind == VALUE_OBJECT) v->object = toInstance(L, 3);
+                else if (v->kind == VALUE_VECTOR3) { LVec3 *a = checkVec3(L, 3); v->vector[0] = (float)a->x; v->vector[1] = (float)a->y; v->vector[2] = (float)a->z; }
+                else if (v->kind == VALUE_BRICKCOLOR) v->number = ((LBrickColor *)luaL_checkudata(L, 3, MT_BRICKCOLOR))->number;
                 else { v->number = luaL_checknumber(L, 3); if (v->integer) v->number = floor(v->number + 0.5); }
                 fireEventString(v, EV_CHANGED, "Value");
                 return true;
@@ -1115,6 +1155,18 @@ static bool setProperty(lua_State *L, Node *n, int id, const char *k) {
 
 // 2007 lookup order: property, method, event, child with that name.
 static int instIndexName(lua_State *L, Node *n, const char *k) {
+    if (Mesh *m = nodeKind(n) == K_NODE ? dynamic_cast<Mesh*>(n) : nullptr) {
+        if (!strcmp(k, "Scale")) { pushVec3(L, m->meshScale.x, m->meshScale.y, m->meshScale.z); return 1; }
+        if (!strcmp(k, "Offset")) { pushVec3(L, m->offset.x, m->offset.y, m->offset.z); return 1; }
+    }
+    if (MouseNode *m = nodeKind(n) == K_NODE ? dynamic_cast<MouseNode*>(n) : nullptr) {
+        if (!strcmp(k, "Hit")) { LCFrame c; jointToCFrame(m->hit, c); pushCFrame(L, c); return 1; }
+        if (!strcmp(k, "Target")) { pushInstance(L, m->target); return 1; }
+        if (!strcmp(k, "Icon")) { lua_pushstring(L, m->icon.c_str()); return 1; }
+        if (!strcmp(k, "X") || !strcmp(k, "Y")) { lua_pushnumber(L, 0); return 1; }
+        if (!strcmp(k, "ViewSizeX")) { lua_pushnumber(L, scriptScreenW); return 1; }
+        if (!strcmp(k, "ViewSizeY")) { lua_pushnumber(L, scriptScreenH); return 1; }
+    }
     if (JointNode *j = nodeKind(n) == K_NODE ? dynamic_cast<JointNode*>(n) : nullptr) if (jointGet(L, j, k)) return 1;
     if (LightingNode *l = nodeKind(n) == K_NODE ? dynamic_cast<LightingNode*>(n) : nullptr) if (lightingGet(L, l, k)) return 1;
     if (nodeKind(n) == K_GUI && guiGet(L, static_cast<GuiNode*>(n), k)) return 1;
@@ -1134,11 +1186,33 @@ static int instIndexName(lua_State *L, Node *n, const char *k) {
         }
     }
     if (looseGet(L, n, k)) return 1;
+    if (!strcmp(k, "CameraSubject") && !strcmp(n->type, "Camera")) { lua_pushnil(L); return 1; }
+    if (!strcmp(k, "PrimaryPart") && !strcmp(n->type, "Model")) {
+        Node *torso = findChildNamed(n, "Torso");
+        pushInstance(L, torso ? torso : findChildNamed(n, "Head"));
+        return 1;
+    }
     if (Node *c = findChildNamed(n, k)) { pushInstance(L, c); return 1; }
     return 0;
 }
 
 static bool instSetName(lua_State *L, Node *n, const char *k) {
+    if (n->type[0] == 'C' && !strcmp(n->type, "Camera")) return true;       // the camera isn't scripted
+    if (Mesh *m = nodeKind(n) == K_NODE ? dynamic_cast<Mesh*>(n) : nullptr) {
+        if (!strcmp(k, "Scale") || !strcmp(k, "Offset")) {
+            LVec3 *v = checkVec3(L, 3);
+            vec3 &to = k[0] == 'S' ? m->meshScale : m->offset;
+            to.x = (float)v->x; to.y = (float)v->y; to.z = (float)v->z;
+            if (m->parent) markDirty(m->parent, k);
+            return true;
+        }
+    }
+    // Physical properties the engine doesn't have: accepted, nothing changes
+    if (nodeKind(n) == K_PART && (!strcmp(k, "Elasticity") || !strcmp(k, "Friction") || !strcmp(k, "Material"))) return true;
+    if (MouseNode *m = nodeKind(n) == K_NODE ? dynamic_cast<MouseNode*>(n) : nullptr) {
+        if (!strcmp(k, "Icon")) { m->icon = luaL_checkstring(L, 3); return true; }
+        if (!strcmp(k, "TargetFilter")) return true;
+    }
     if (JointNode *j = nodeKind(n) == K_NODE ? dynamic_cast<JointNode*>(n) : nullptr) if (jointSet(L, j, k)) return true;
     if (LightingNode *l = nodeKind(n) == K_NODE ? dynamic_cast<LightingNode*>(n) : nullptr) if (lightingSet(L, l, k)) return true;
     if (nodeKind(n) == K_GUI && guiSet(L, static_cast<GuiNode*>(n), k)) { fireEventString(n, EV_CHANGED, k); return true; }
@@ -1197,6 +1271,8 @@ static int instanceNew(lua_State *L) {
         if (!strcmp(c, "StringValue")) v->kind = VALUE_STRING;
         else if (!strcmp(c, "BoolValue")) v->kind = VALUE_BOOL;
         else if (!strcmp(c, "ObjectValue")) v->kind = VALUE_OBJECT;
+        else if (!strcmp(c, "Vector3Value")) v->kind = VALUE_VECTOR3;
+        else if (!strcmp(c, "BrickColorValue")) v->kind = VALUE_BRICKCOLOR;
         v->integer = !strcmp(c, "IntValue");
         n = v;
     } else if (!strcmp(c, "SpecialMesh") || !strcmp(c, "BlockMesh") || !strcmp(c, "CylinderMesh")) {
@@ -1409,7 +1485,10 @@ static void scriptInit(Node *game, Node *workspace) {
 
     static const luaL_Reg vecLib[] = {{"new", vecNew}, {nullptr, nullptr}};
     static const luaL_Reg cfLib[] = {{"new", cfNew}, {"Angles", cfAngles}, {"fromEulerAnglesXYZ", cfAngles}, {nullptr, nullptr}};
-    static const luaL_Reg brickLib[] = {{"new", brickNew}, {"random", brickRandom}, {nullptr, nullptr}};
+    static const luaL_Reg brickLib[] = {{"new", brickNew}, {"random", brickRandom}, {"Random", brickRandom},
+        {"White", brickNamed<1>}, {"Black", brickNamed<26>}, {"Red", brickNamed<21>}, {"Blue", brickNamed<23>},
+        {"Green", brickNamed<28>}, {"Yellow", brickNamed<24>}, {"Gray", brickNamed<194>}, {"DarkGray", brickNamed<199>},
+        {nullptr, nullptr}};
     static const luaL_Reg colorLib[] = {{"new", color3New}, {nullptr, nullptr}};
     static const luaL_Reg instLib[] = {{"new", instanceNew}, {nullptr, nullptr}};
     registerLib(L, "Vector3", vecLib);
@@ -1440,6 +1519,10 @@ static void scriptInit(Node *game, Node *workspace) {
     lua_register(L, "Wait", luaWait);
     lua_newtable(L);
     lua_setglobal(L, "shared");
+    // Enum.Material.Plastic and the like read as their names, "Plastic"
+    luaL_loadstring(L, "local function names(depth) return setmetatable({}, {__index = function(t, k) "
+                       "if depth == 0 then return names(1) end return k end}) end Enum = names(0)");
+    lua_call(L, 0, 0);
     pushInstance(L, game);
     lua_setglobal(L, "game");
     pushInstance(L, game);
@@ -1478,6 +1561,11 @@ static void scriptStep(double dt) {
         } else {
             i++;
         }
+    }
+    // RunService.Stepped(time, step)
+    if (Node *run = findChildOfType(scripts.game, "RunService")) {
+        double now = scripts.time;
+        fireEventWith(run, EV_STEPPED, [now, dt](lua_State *th) { lua_pushnumber(th, now); lua_pushnumber(th, dt); });
     }
     scriptTouchSweep();
     std::vector<ScriptNode*> starting;

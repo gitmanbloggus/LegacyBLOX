@@ -112,11 +112,10 @@ static void hudTopBar() {
     uiRect(77 * s, 27 * s, 8 * s, 6 * s, icon);
     for (int i = 0; i < 3; i++) uiRect((79 + 7 * i) * s, 16 * s, 4 * s, 4 * s, uiRGBA(40, 40, 40));
     // Backpack: shows or hides the tools
-    if (!app.tools.empty()) {
-        if (hudBarButton(120 * s, app.showTools)) {
-            app.showTools = !app.showTools;
-            if (!app.showTools) { app.tool = 0; gameHeldPart = nullptr; }
-        }
+    bool tools = false;
+    for (size_t k = 0; k < hudGui.size(); k++) tools |= hudGui[k].kind == GUI_TOOL || hudGui[k].kind == GUI_TOOL_ON;
+    if (tools) {
+        if (hudBarButton(120 * s, app.showTools)) app.showTools = !app.showTools;
         uiFrame(141 * s, 6 * s, 14 * s, 9 * s, 3 * s, icon);
         uiRect(135 * s, 12 * s, 26 * s, 22 * s, icon);
         uiRect(140 * s, 22 * s, 16 * s, 3 * s, uiRGBA(40, 40, 40));
@@ -190,13 +189,23 @@ static void appHud() {
 #ifdef OB_SCRIPTS
         else guiFlatten(gamePlayerGui(), mine);
 #endif
+        // The tool in hand: a building tool, or a scripted one that takes taps
+        app.tool = 0;
+        app.holding = false;
+        for (size_t i = mine.size(); i-- > 0;) {
+            if (mine[i].kind == GUI_TOOL_ON) { app.holding = true; app.tool = mine[i].align <= TOOL_MOVE ? mine[i].align : 0; }
+            if (!app.showTools && (mine[i].kind == GUI_TOOL || mine[i].kind == GUI_TOOL_ON)) mine.erase(mine.begin() + i);
+        }
+        if (app.tool != TOOL_MOVE) gameHeldPart = nullptr;
+        player.holding = app.holding && !app.tool;
         int tapped = guiDraw(mine, 0, bar, w, h - bar, !app.chatOpen);
         if (tapped >= 0) {
             if (app.online) netSendClick(tapped);
 #ifdef OB_SCRIPTS
             else {
                 scriptScreenW = w / s; scriptScreenH = (h - bar) / s;
-                scriptClick(mine[tapped].node);
+                if (mine[tapped].kind == GUI_TOOL || mine[tapped].kind == GUI_TOOL_ON) gameToggleTool(gamePlayerGui()->parent, mine[tapped].node);
+                else scriptClick(mine[tapped].node);
             }
 #endif
             soundClick();
@@ -213,18 +222,6 @@ static void appHud() {
         uiText(w * 0.5f, bar + 34 * s, 20 * s, onlineNotice.c_str(), UI_TEXT, UI_CENTER);
     hudChat(bar);
 #ifdef OB_SCRIPTS
-    // Building tools: tap one to hold it, then tap the world
-    static const char *toolNames[4] = {"", "Hammer", "Clone", "Move"};
-    for (int i = 0; i < (int)app.tools.size() && app.showTools; i++) {
-        float bx, by, bw, bh;
-        hudToolRect(i, (int)app.tools.size(), &bx, &by, &bw, &bh);
-        int t = app.tools[i];
-        if (uiButton(bx, by, bw, bh, toolNames[t], app.tool == t, true)) {
-            app.tool = app.tool == t ? 0 : t;
-            gameHeldPart = nullptr;
-            net.selfFlags = 0;
-        }
-    }
     if (app.tool) {
         const char *hint = app.tool == TOOL_HAMMER ? "Tap a brick to break it" : app.tool == TOOL_CLONE ? "Tap a brick to copy it" :
                            gameHeldPart || (net.selfFlags & NET_SELF_HOLDING) ? "Tap where to put it" : "Tap a brick to pick it up";

@@ -31,7 +31,7 @@ static int guiDraw(const std::vector<GuiElem> &list, float left, float top, floa
         b.y = in.y + e.pos[2] * in.h + e.pos[3] * s;
         b.w = e.size[0] * in.w + e.size[1] * s;
         b.h = e.size[2] * in.h + e.size[3] * s;
-        b.button = e.kind == GUI_BUTTON || e.kind == GUI_IMAGEBUTTON;
+        b.button = e.kind == GUI_BUTTON || e.kind == GUI_IMAGEBUTTON || e.kind == GUI_TOOL || e.kind == GUI_TOOL_ON;
         if (b.button || e.back[3] > 40) guiBoxes.push_back(b);
     }
     // The topmost button under a tap
@@ -61,9 +61,10 @@ static int guiDraw(const std::vector<GuiElem> &list, float left, float top, floa
         if (!e.text.empty() && e.ink[3]) {
             float size = fminf(e.fontSize * s * 1.15f, b.h);
             UiColor ink = uiRGBA(e.ink[0], e.ink[1], e.ink[2], e.ink[3]);
-            float tx = e.align == GUI_LEFT ? b.x + 2 * s : e.align == GUI_RIGHT ? b.x + b.w - 2 * s : b.x + b.w * 0.5f;
+            int align = e.kind == GUI_TOOL || e.kind == GUI_TOOL_ON ? GUI_CENTRE : e.align;
+            float tx = align == GUI_LEFT ? b.x + 2 * s : align == GUI_RIGHT ? b.x + b.w - 2 * s : b.x + b.w * 0.5f;
             uiTextFit(tx, b.y + (b.h - size) * 0.5f, size, e.text.c_str(), b.w,
-                      ink, e.align == GUI_LEFT ? UI_LEFT : e.align == GUI_RIGHT ? UI_RIGHT : UI_CENTER);
+                      ink, align == GUI_LEFT ? UI_LEFT : align == GUI_RIGHT ? UI_RIGHT : UI_CENTER);
         }
     }
     guiPressed = pressed;

@@ -75,11 +75,12 @@ struct RawProp {
 };
 
 // A property a script has set that the engine has no field for.
-enum LooseKind { LOOSE_NIL, LOOSE_NUMBER, LOOSE_BOOL, LOOSE_STRING, LOOSE_VECTOR3, LOOSE_CFRAME };
+enum LooseKind { LOOSE_NIL, LOOSE_NUMBER, LOOSE_BOOL, LOOSE_STRING, LOOSE_VECTOR3, LOOSE_CFRAME, LOOSE_BRICKCOLOR, LOOSE_INSTANCE };
 struct LooseValue {
     int kind = LOOSE_NIL;
     double v[12] = {0};         // a number or vector; a CFrame's position, then rotation rows
     std::string s;
+    class Node *object = nullptr;
 };
 
 // Base Node
@@ -167,6 +168,7 @@ public:
     double scriptChangedAt = 0; // script clock time of the last change
     bool truss = false;         // TrussPart: drawn as a lattice, can be climbed
     int pushed = 0;             // physics steps for which a script's push gives it priority
+    bool held = false;          // part of a tool in someone's hand
     vec3 velocity = {0, 0, 0};  // anchored: a conveyor (2006 rivers); else the speed its body starts with
 
     void render() {
@@ -224,6 +226,24 @@ class HopperNode : public Node {
 public:
     Node *cloneSelf() const override { return new HopperNode(*this); }
     std::string command;
+    int binType = 0;            // 0: scripted; 1-4: the building tools
+};
+
+// Tool: carried in the Backpack, held in the hand
+class ToolNode : public Node {
+public:
+    Node *cloneSelf() const override { return new ToolNode(*this); }
+    // Where the hand is, from the Handle: X Y Z, then the rotation's rows
+    float grip[12] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+};
+
+// The mouse a held tool's scripts listen to
+class MouseNode : public Node {
+public:
+    Node *cloneSelf() const override { return new MouseNode(*this); }
+    float hit[12] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+    Node *target = nullptr;
+    std::string icon;
 };
 
 // Explosion: goes off when it enters Workspace
@@ -270,7 +290,7 @@ public:
 };
 
 // IntValue, NumberValue, StringValue, BoolValue, ObjectValue, ...
-enum ValueKind { VALUE_NUMBER, VALUE_STRING, VALUE_BOOL, VALUE_OBJECT };
+enum ValueKind { VALUE_NUMBER, VALUE_STRING, VALUE_BOOL, VALUE_OBJECT, VALUE_VECTOR3, VALUE_BRICKCOLOR };
 class ValueNode : public Node {
 public:
     Node *cloneSelf() const override { return new ValueNode(*this); }
@@ -279,6 +299,7 @@ public:
     double number = 0;
     std::string str;
     Node *object = nullptr;
+    float vector[3] = {0, 0, 0};
 };
 
 // Sound: played by scripts (Sound:Play())
@@ -291,7 +312,7 @@ public:
 };
 
 // ScreenGui and what it holds (2009+): drawn over the game for its player
-enum GuiNodeKind { GUI_SCREEN, GUI_FRAME, GUI_LABEL, GUI_BUTTON, GUI_IMAGE, GUI_IMAGEBUTTON, GUI_TEXTBOX, GUI_BOARD };
+enum GuiNodeKind { GUI_SCREEN, GUI_FRAME, GUI_LABEL, GUI_BUTTON, GUI_IMAGE, GUI_IMAGEBUTTON, GUI_TEXTBOX, GUI_BOARD, GUI_TOOL, GUI_TOOL_ON };
 enum GuiAlign { GUI_LEFT, GUI_RIGHT, GUI_CENTRE };
 class GuiNode : public Node {
 public:
@@ -323,6 +344,7 @@ public:
     float health = 100, maxHealth = 100, walkSpeed = 16;
     // Walking, for characters scripts move (Game/npc.h)
     float walkTo[3] = {0, 0, 0}, foot = 3, fall = 0;
+    float target[3] = {0, 0, 0};            // TargetPoint: where its player last clicked
     bool walking = false, jump = false, afoot = false, grounded = false;
 };
 

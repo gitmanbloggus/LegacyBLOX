@@ -19,6 +19,7 @@
 #include "character.h"
 #ifdef OB_SCRIPTS
 #include "../Script/script.h"
+#include "../Net/guiwire.h"
 #endif
 
 static std::vector<Part*> gameMovingParts;
@@ -208,6 +209,7 @@ static void gamePosePart(Part *q, int i, V3 feet, float yaw) {
 
 #ifdef OB_SCRIPTS
 static Node *gameCharacterModel = nullptr;     // the character as an instance in Workspace (for scripts)
+static Part *gamePosedTorso = nullptr;         // its torso, as last put where the player is
 static HumanoidNode *gameHumanoid = nullptr;
 static std::vector<Part*> gameTouchingBefore;
 static float gameRespawnTimer = 0, gameRegenTimer = 0;
@@ -447,8 +449,11 @@ static void gameRegenerate(HumanoidNode *h, float &timer, float dt) {
 static void (*gameExplodeOthers)(V3 at, float radius) = nullptr;      // the server's players
 static void (*gameExploded)(V3 at, float radius) = nullptr;           // to show or tell of it
 
+enum GameTool { TOOL_NONE, TOOL_HAMMER, TOOL_CLONE, TOOL_MOVE };
+
 #ifdef OB_SCRIPTS
 #include "npc.h"
+#include "tools.h"
 #endif
 
 // An Explosion: breaks joints and throws loose parts, and kills characters in range.
@@ -533,6 +538,8 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
     scriptOnExplosion = gameExplode;
     scriptOnLighting = gameLightingChanged;
     scriptOnWalk = gameWalk;
+    gameHeld.clear();
+    guiAddTools = gameToolbar;
     gameWalkers.clear();
     gameFallen.clear();
     scriptRunAll();
@@ -577,6 +584,7 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
     gameCharacterModel = model;
     gameCharacters.push_back(model);
     scriptCharacter = model;
+    gamePosedTorso = nullptr;
     scriptTeleportCharacter = gameTeleportCharacter;
 
     scriptInit(dataModel, gameWorld);
@@ -585,6 +593,8 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
     scriptOnExplosion = gameExplode;
     scriptOnLighting = gameLightingChanged;
     scriptOnWalk = gameWalk;
+    gameHeld.clear();
+    guiAddTools = gameToolbar;
     gameWalkers.clear();
     gameFallen.clear();
     if (!gameRemote) scriptRunAll();            // online, the server runs them
@@ -592,7 +602,7 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
     fireEvent(players, EV_CHILD_ADDED, pl);
     fireEvent(players, EV_PLAYER_ADDED, pl);
     gameLocalPlayer = pl;
-    if (!gameRemote) gameGiveGui(pl);
+    if (!gameRemote) { gameGiveGui(pl); gameGiveTools(pl); }
 }
 #endif
 
@@ -600,11 +610,28 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
 #ifndef OB_SERVER
 // The character's parts in the Workspace go where the player is, so that
 // scripts see where it stands and how fast it moves.
+// The torso as last posed: a script that has since moved or pushed it (in a
+// step, or answering a click) moves or pushes the player.
+static CFrame gamePosedAt;
+static V3 gamePosedVel;
+
+static void gameReadCharacter() {
+    Part *torso = gameCharacterModel ? dynamic_cast<Part*>(findChildNamed(gameCharacterModel, "Torso")) : nullptr;
+    if (!torso || torso != gamePosedTorso) return;
+    V3 moved = v3(torso->cf.X - gamePosedAt.X, torso->cf.Y - gamePosedAt.Y, torso->cf.Z - gamePosedAt.Z);
+    V3 vel = v3(torso->velocity.x, torso->velocity.y, torso->velocity.z);
+    if (v3len(moved) > 0.5f) gameTeleportCharacter(torso->cf.X, torso->cf.Y, torso->cf.Z);
+    else if (v3len(v3sub(vel, gamePosedVel)) > 1.0f) player.vel = vel;
+    gamePosedTorso = nullptr;       // taken into account
+}
+
 static void gamePoseCharacter() {
+    gamePosedTorso = nullptr;
     for (int i = 0; gameCharacterModel && i < 6; i++)
         if (Part *q = dynamic_cast<Part*>(findChildNamed(gameCharacterModel, gameBody[i].name))) {
             gamePosePart(q, i, player.pos, player.yaw);
             q->velocity.x = player.vel.x; q->velocity.y = player.vel.y; q->velocity.z = player.vel.z;
+            if (!strcmp(gameBody[i].name, "Torso")) { gamePosedTorso = q; gamePosedAt = q->cf; gamePosedVel = player.vel; }
         }
 }
 
@@ -619,19 +646,13 @@ static void gameScriptUpdate(float dt) {
     }
     gameTouchingBefore = characterTouching;
 
+    // What a script did since last time, then show the scripts where the player is
+    gameReadCharacter();
     gamePoseCharacter();
-    Part *torso = gameCharacterModel ? dynamic_cast<Part*>(findChildNamed(gameCharacterModel, "Torso")) : nullptr;
-    CFrame torsoAt = torso ? torso->cf : CFrame();
-    V3 torsoVel = player.vel;
     double s0 = platformTime();
     scriptStep(dt);
-    // A script that moved or pushed the torso moves or pushes the player
-    if (torso) {
-        V3 moved = v3(torso->cf.X - torsoAt.X, torso->cf.Y - torsoAt.Y, torso->cf.Z - torsoAt.Z);
-        V3 vel = v3(torso->velocity.x, torso->velocity.y, torso->velocity.z);
-        if (v3len(moved) > 0.5f) gameTeleportCharacter(torso->cf.X, torso->cf.Y, torso->cf.Z);
-        else if (v3len(v3sub(vel, torsoVel)) > 1.0f) player.vel = vel;
-    }
+    gameReadCharacter();
+    gamePoseCharacter();
     if (gameStructDirty && scripts.time - gameLastStructure >= STRUCTURE_GAP) {
         gameLastStructure = scripts.time;
         gameApplyStructure();
@@ -655,11 +676,13 @@ static void gameScriptUpdate(float dt) {
             gameRespawnTimer = 0;
             gameHumanoid->health = gameHumanoid->maxHealth;
             characterSpawn(gameWorld);
+            if (gameLocalPlayer) gameGiveTools(gameLocalPlayer);
         }
     }
 
     if (player.seat && !gameInWorld(player.seat)) player.seat = nullptr;     // its map is gone
     if (!gameRemote) gameUpdateWalkers(dt);
+    if (!gameRemote && gameLocalPlayer) gamePoseHeld(gameLocalPlayer, player.pos, player.yaw, dt);
     gameUpdateScriptedParts();
 }
 #endif
@@ -680,7 +703,6 @@ static void gameKillCharacter() {
 
 // ---- building tools (the 2006 HopperBins) --------------------------------------
 
-enum GameTool { TOOL_NONE, TOOL_HAMMER, TOOL_CLONE, TOOL_MOVE };
 static Part *gameHeldPart = nullptr;        // picked up by the move tool
 
 static void gameFindTools(Node *n, std::vector<int> &out) {
@@ -788,6 +810,9 @@ static void gameUpdate(Node *dataModel, float moveX, float moveZ, bool jumpHeld,
     dead = gameHumanoid && gameHumanoid->health <= 0;
 #endif
     if (dead) { moveX = moveZ = 0; jumpHeld = false; }
+#if defined(OB_SCRIPTS) && !defined(OB_SERVER)
+    gameReadCharacter();            // (a click's handlers may have moved the torso)
+#endif
     characterUpdate(gameWorld, moveX, moveZ, jumpHeld, dt);
 #ifdef OB_SCRIPTS
     gameScriptUpdate(dt);

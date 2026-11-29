@@ -131,6 +131,12 @@ Not yet: pictures and meshes that live on Roblox's site (the part's own shape is
   ambient colours and `SetMinutesAfterMidnight`.
 - Characters that aren't players: `Humanoid:MoveTo`, `Humanoid.Jump`, `WalkSpeed`; at no health
   they fall apart. Falling off the world (below -500) kills.
+- **Tools:** `StarterPack` (and the 2006 `Hopper`) is copied to the Backpack with every character;
+  a toolbar equips `Tool`s (`Equipped(mouse)`, `Activated`, grip, `RightGrip`, `Handle.Touched`)
+  and `HopperBin`s (`Selected(mouse)`; BinType 1-4 are the building tools). The mouse gives `Hit`,
+  `Target`, `Button1Down`/`Up`; a tap on the world clicks it. LocalScripts in tools run (online
+  too, on the server). `RunService.Stepped`, `Humanoid.TargetPoint`, `Vector3Value`,
+  `BrickColorValue`, `Enum`, `GuiMain`. Not yet: keys and mouse movement, body movers.
 - Leaderboards: players' `leaderstats` values show at the top right, solo and online.
 
 Binary places (`<roblox!`) have to be converted first:

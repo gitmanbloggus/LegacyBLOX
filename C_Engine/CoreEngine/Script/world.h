@@ -195,6 +195,8 @@ static bool looseGet(lua_State *L, Node *n, const char *k) {
             pushCFrame(L, c);
             break;
         }
+        case LOOSE_BRICKCOLOR: pushBrickColor(L, (int)v.v[0]); break;
+        case LOOSE_INSTANCE: pushInstance(L, v.object); break;
         default: lua_pushnil(L); break;
     }
     return true;
@@ -218,6 +220,15 @@ static bool looseSet(lua_State *L, Node *n, const char *k, int index) {
                 v.kind = LOOSE_CFRAME;
                 for (int i = 0; i < 3; i++) v.v[i] = c->p[i];
                 for (int i = 0; i < 9; i++) v.v[3 + i] = c->r[i / 3][i % 3];
+                lua_pop(L, 2);
+                break;
+            }
+            lua_settop(L, 3);
+            if (hasMeta(L, index, metaRefInstance)) { v.kind = LOOSE_INSTANCE; v.object = *(Node **)lua_touserdata(L, index); break; }
+            luaL_getmetatable(L, MT_BRICKCOLOR);
+            if (lua_getmetatable(L, index) && lua_rawequal(L, -1, -2)) {
+                v.kind = LOOSE_BRICKCOLOR;
+                v.v[0] = ((LBrickColor *)lua_touserdata(L, index))->number;
                 lua_pop(L, 2);
                 break;
             }
