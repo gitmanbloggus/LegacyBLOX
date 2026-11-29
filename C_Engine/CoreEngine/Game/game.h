@@ -247,6 +247,8 @@ static void gameLightingChanged(LightingNode *l) {
 
 static void gameTeleportCharacter(double x, double y, double z) {
     player.seat = nullptr;
+    player.standingOn = nullptr;
+    player.ride = v3(0, 0, 0);
     player.pos = v3((float)x, (float)y - CHAR_TORSO_HEIGHT, (float)z);
     player.vel = v3(0, 0, 0);
 }

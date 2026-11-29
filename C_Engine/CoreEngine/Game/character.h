@@ -60,7 +60,10 @@ struct Character {
     V3 climbDir;            // toward the truss
     float climbDelay = 0;   // after jumping off, before grabbing again
     float walkSpeed = CHAR_WALK_SPEED;
-    Part *standingOn = nullptr;     // a moving part underfoot: the character rides it
+    Part *standingOn = nullptr;     // the part underfoot: if it moves, the character rides it
+    V3 standAt;                     // where on it (in its own axes)
+    V3 standWas;                    // and where that was in the world
+    V3 ride;                        // how fast it was carrying: kept while jumping
     Part *seat = nullptr;           // the Seat or VehicleSeat sat in
     float seatDelay = 0;            // after getting up, before sitting again
     bool fell = false;              // off the bottom of the world: dead
@@ -176,10 +179,21 @@ static void characterSpawn(Node *dataModel) {
     player.grounded = false;
     player.climbing = false;
     player.standingOn = nullptr;
+    player.ride = v3(0, 0, 0);
     player.seat = nullptr;
     player.fell = false;
     player.forcefield = (float)duration;
     player.active = true;
+}
+
+// Can this part move this frame: a loose one, or one a script or the server is
+// moving? (Looked up rather than read through the pointer, which may be gone.)
+static bool characterMovable(const Part *p) {
+    const std::vector<CollideShape> *lists[2] = {&collideWorld.dynamic, &collideWorld.scripted};
+    for (int l = 0; p && l < 2; l++)
+        for (size_t i = 0; i < lists[l]->size(); i++)
+            if ((*lists[l])[i].part == p) return true;
+    return false;
 }
 
 // Resolve collisions at the current position, adjusting velocity. Returns
@@ -205,7 +219,7 @@ static bool characterResolve() {
                 if (n.y > 0.7f) {           // floor, up to about 45 degrees
                     player.pos.y += depth / n.y;
                     player.grounded = true;
-                    if (shape.body >= 0) player.standingOn = shape.part;
+                    if (shape.part) player.standingOn = shape.part;
                     if (player.vel.y < 0) player.vel.y = 0;
                 } else {
                     if (n.y > -0.7f) wall = true;
@@ -260,6 +274,7 @@ static void characterUpdate(Node *dataModel, float moveX, float moveZ, bool jump
             player.grounded = true;
             player.climbing = false;
             player.standingOn = nullptr;
+            player.ride = v3(0, 0, 0);
             player.walkAmount = 0;
             player.airAmount = -1;      // the sitting pose, here and to other players
             characterTouching.clear();
@@ -320,15 +335,27 @@ static void characterUpdate(Node *dataModel, float moveX, float moveZ, bool jump
     bool wasGrounded = player.grounded;
     player.grounded = false;
     characterTouching.clear();
-    // Carried along by the moving part stood on last frame
-    if (wasGrounded && player.standingOn) {
-        if (Body *b = physicsBodyOf(player.standingOn)) {
-            if (!bodyIdle(*b)) {
-                V3 r = v3sub(player.pos, b->pos);
-                V3 carry = v3add(b->vel, v3cross(b->angVel, r));
-                player.pos = v3add(player.pos, v3mul(carry, dt));
-            }
+    // Ride the part stood on: move as far as the spot under the feet has moved
+    // since last frame, however it got there (physics, a script, the server
+    // putting it right)
+    if (wasGrounded && characterMovable(player.standingOn)) {
+        const CFrame &f = player.standingOn->cf;
+        const V3 &a = player.standAt;
+        V3 spot = v3(f.X + f.R00 * a.x + f.R01 * a.y + f.R02 * a.z, f.Y + f.R10 * a.x + f.R11 * a.y + f.R12 * a.z,
+                     f.Z + f.R20 * a.x + f.R21 * a.y + f.R22 * a.z);
+        V3 moved = v3sub(spot, player.standWas);
+        // (a part that jumped across the place takes nobody with it)
+        if (v3len(moved) < 12.0f) {
+            player.pos = v3add(player.pos, moved);
+            // Averaged over a few frames, as corrections come in steps
+            if (dt > 0) player.ride = v3add(v3mul(player.ride, 0.8f), v3mul(moved, 0.2f / dt));
         }
+    } else if (wasGrounded) {
+        player.ride = v3(0, 0, 0);
+    } else {
+        // In the air off something moving: carry on with it
+        player.pos.x += player.ride.x * dt;
+        player.pos.z += player.ride.z * dt;
     }
     player.standingOn = nullptr;
     for (int i = 0; i < steps; i++) {
@@ -357,6 +384,15 @@ static void characterUpdate(Node *dataModel, float moveX, float moveZ, bool jump
         }
         if (player.grounded) wasGrounded = true;
     }
+
+    if (player.grounded && characterMovable(player.standingOn)) {
+        const CFrame &f = player.standingOn->cf;
+        V3 d = v3(player.pos.x - f.X, player.pos.y - f.Y, player.pos.z - f.Z);
+        player.standWas = player.pos;
+        player.standAt = v3(f.R00 * d.x + f.R10 * d.y + f.R20 * d.z, f.R01 * d.x + f.R11 * d.y + f.R21 * d.z,
+                            f.R02 * d.x + f.R12 * d.y + f.R22 * d.z);
+    }
+    if (player.climbing) player.ride = v3(0, 0, 0);
 
     // Animation state
     float moving = ((player.grounded || player.climbing) && wl > 0.01f) ? 1.0f : 0.0f;
