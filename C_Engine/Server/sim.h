@@ -16,6 +16,7 @@
 #include "../rbxl.h"
 #include "../CoreEngine/Game/game.h"
 #include "../CoreEngine/Net/replicate.h"
+#include "../CoreEngine/Net/guiwire.h"
 
 // ---- players ---------------------------------------------------------------------
 
@@ -25,7 +26,7 @@ struct SimPlayer {
     PlayerNode *player = nullptr;
     Node *model = nullptr;
     HumanoidNode *humanoid = nullptr;
-    std::vector<Part*> parts;               // the character's, in simBody order
+    std::vector<Part*> parts;               // the character's, in gameBody order
     NetCharState state;
     bool hasState = false;
     V3 lastPos;                             // where the character was a step ago
@@ -43,25 +44,8 @@ struct SimPlayer {
 static std::vector<SimPlayer*> simPlayers;
 static std::vector<int> simTools;           // the place's building tools
 
-// The six parts of a character: name, size, centre from the feet (facing +Z)
-static const struct { const char *name; float size[3], at[3]; int color; } simBody[6] = {
-    {"Torso", {2, 2, 1}, {0, 3, 0}, 23}, {"Head", {2, 1, 1}, {0, 4.5f, 0}, 24},
-    {"Left Arm", {1, 2, 1}, {1.5f, 3, 0}, 24}, {"Right Arm", {1, 2, 1}, {-1.5f, 3, 0}, 24},
-    {"Left Leg", {1, 2, 1}, {0.5f, 1, 0}, 119}, {"Right Leg", {1, 2, 1}, {-0.5f, 1, 0}, 119},
-};
-
 static void simPlaceCharacter(SimPlayer &p, V3 feet, float yaw) {
-    float a = yaw * (float)M_PI / 180.0f, c = cosf(a), s = sinf(a);
-    for (size_t i = 0; i < p.parts.size(); i++) {
-        Part *q = p.parts[i];
-        const float *at = simBody[i].at;
-        q->cf.X = feet.x + c * at[0] + s * at[2];
-        q->cf.Y = feet.y + at[1];
-        q->cf.Z = feet.z - s * at[0] + c * at[2];
-        q->cf.R00 = c; q->cf.R01 = 0; q->cf.R02 = s;
-        q->cf.R10 = 0; q->cf.R11 = 1; q->cf.R12 = 0;
-        q->cf.R20 = -s; q->cf.R21 = 0; q->cf.R22 = c;
-    }
+    for (size_t i = 0; i < p.parts.size(); i++) gamePosePart(p.parts[i], (int)i, feet, yaw);
 }
 
 static void simForgetCharacter(SimPlayer &p) {
@@ -83,10 +67,10 @@ static void simNewCharacter(SimPlayer &p) {
     model->parent = nullptr;
     for (int i = 0; i < 6; i++) {
         Part *q = new Part;
-        snprintf(q->name, sizeof(q->name), "%s", simBody[i].name);
+        snprintf(q->name, sizeof(q->name), "%s", gameBody[i].name);
         snprintf(q->type, sizeof(q->type), "Part");
-        q->scale.x = simBody[i].size[0]; q->scale.y = simBody[i].size[1]; q->scale.z = simBody[i].size[2];
-        q->color = simBody[i].color;
+        q->scale.x = gameBody[i].size[0]; q->scale.y = gameBody[i].size[1]; q->scale.z = gameBody[i].size[2];
+        q->color = gameBody[i].color;
         q->anchored = false;
         q->canCollide = false;
         q->simulated = true;
@@ -138,7 +122,16 @@ static void simAddPlayer(int id, const std::string &name) {
     pl->SetParent(players);
     fireEvent(players, EV_CHILD_ADDED, pl);
     fireEvent(players, EV_PLAYER_ADDED, pl);
+    gameGiveGui(pl);
 }
+
+// A player's GUI as it is now, and a tap on one of its buttons (by its place in
+// the list last sent to them)
+static void simGui(int id, std::vector<GuiElem> &out) {
+    SimPlayer *p = simFindPlayer(id);
+    guiFlatten(p ? findChildNamed(p->player, "PlayerGui") : nullptr, out);
+}
+static void simClick(Node *button) { scriptClick(button); }
 
 static void simRemovePlayer(int id) {
     for (size_t i = 0; i < simPlayers.size(); i++) {
@@ -448,7 +441,7 @@ static void simChanges(std::vector<unsigned char> &out) {
     ops.flush();
 }
 
-static bool simBodyState(const Body &b, RepBody &r) {
+static bool gameBodyState(const Body &b, RepBody &r) {
     if (b.removed || b.parts.empty()) return false;
     const BodyPart &bp = b.parts[0];
     std::unordered_map<Node*, SimTrack>::iterator it = simTracks.find(bp.part);
@@ -497,7 +490,7 @@ static void simSnapshot(std::vector<unsigned char> &out) {
         if (it->second.pristineWorld && !it->second.world) ops.simple(REP_REMOVE, it->second.id, 0);
     for (size_t i = 0; i < physics.bodies.size(); i++) {
         RepBody b;
-        if (!simBodyState(physics.bodies[i], b)) continue;
+        if (!gameBodyState(physics.bodies[i], b)) continue;
         NetWriter w;
         w.u8(REP_BODY);
         repWriteBody(w, b);
@@ -521,7 +514,7 @@ static void simBodies(std::vector<RepBody> &out) {
     for (size_t k = 0; k < n; k++) {
         size_t i = (cursor + k) % n;
         if (physics.bodies[i].removed || (physics.bodies[i].asleep)) continue;
-        if (!simBodyState(physics.bodies[i], b)) continue;
+        if (!gameBodyState(physics.bodies[i], b)) continue;
         awake[b.id] = 1;
         if (out.size() < SIM_BODIES_PER_SYNC) out.push_back(b);
         else if (out.size() == SIM_BODIES_PER_SYNC) { cursor = i; break; }
@@ -529,7 +522,7 @@ static void simBodies(std::vector<RepBody> &out) {
     int extra = 0;
     for (size_t k = 0; k < n && extra < SIM_RESTING_PER_SYNC; k++) {
         size_t i = resting++ % n;
-        if (!physics.bodies[i].removed && physics.bodies[i].asleep && simBodyState(physics.bodies[i], b)) {
+        if (!physics.bodies[i].removed && physics.bodies[i].asleep && gameBodyState(physics.bodies[i], b)) {
             out.push_back(b);
             extra++;
         }
@@ -538,7 +531,7 @@ static void simBodies(std::vector<RepBody> &out) {
     for (size_t i = 0; i < n; i++) {
         if (physics.bodies[i].removed || !physics.bodies[i].asleep || physics.bodies[i].parts.empty()) continue;
         std::unordered_map<Node*, SimTrack>::iterator it = simTracks.find(physics.bodies[i].parts[0].part);
-        if (it != simTracks.end() && wasAwake.count(it->second.id) && simBodyState(physics.bodies[i], b)) out.push_back(b);
+        if (it != simTracks.end() && wasAwake.count(it->second.id) && gameBodyState(physics.bodies[i], b)) out.push_back(b);
     }
     wasAwake.swap(awake);
 }

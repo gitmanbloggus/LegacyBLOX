@@ -61,6 +61,8 @@ struct Character {
     float climbDelay = 0;   // after jumping off, before grabbing again
     float walkSpeed = CHAR_WALK_SPEED;
     Part *standingOn = nullptr;     // a moving part underfoot: the character rides it
+    Part *seat = nullptr;           // the Seat or VehicleSeat sat in
+    float seatDelay = 0;            // after getting up, before sitting again
     float forcefield = 0;   // seconds of ForceField left
     bool neutral = true;    // Player.Neutral (no teams in solo play)
     int teamColor = 0;
@@ -172,6 +174,7 @@ static void characterSpawn(Node *dataModel) {
     player.grounded = false;
     player.climbing = false;
     player.standingOn = nullptr;
+    player.seat = nullptr;
     player.forcefield = (float)duration;
     player.active = true;
 }
@@ -240,6 +243,30 @@ static void characterUpdate(Node *dataModel, float moveX, float moveZ, bool jump
     V3 wish = v3add(v3mul(fwd, -moveZ), v3mul(right, moveX));
     float wl = v3len(wish);
     if (wl > 1) wish = v3mul(wish, 1.0f / wl);
+
+    // Sitting: the character goes where the seat goes until it jumps off
+    if (player.seatDelay > 0) player.seatDelay -= dt;
+    if (player.seat) {
+        Part *s = player.seat;
+        if (!jumpHeld && s->parent && s->transparency < 1.0f) {
+            float half = (fabsf(s->cf.R10 * s->scale.x) + fabsf(s->cf.R11 * s->scale.y) + fabsf(s->cf.R12 * s->scale.z)) * 0.5f;
+            // The torso's underside rests just above the seat
+            player.pos = v3(s->cf.X, s->cf.Y + half + 1.0f - CHAR_TORSO_HEIGHT, s->cf.Z);
+            player.yaw = atan2f(-s->cf.R02, -s->cf.R22) * 180.0f / (float)M_PI;      // facing its front
+            player.vel = v3(0, 0, 0);
+            player.grounded = true;
+            player.climbing = false;
+            player.standingOn = nullptr;
+            player.walkAmount = 0;
+            player.airAmount = -1;      // the sitting pose, here and to other players
+            characterTouching.clear();
+            return;
+        }
+        player.seat = nullptr;
+        player.seatDelay = 1.0f;
+        player.airAmount = 0;
+        if (jumpHeld) player.vel.y = CHAR_JUMP_VELOCITY;
+    }
 
     player.vel.x = wish.x * player.walkSpeed;
     player.vel.z = wish.z * player.walkSpeed;
@@ -333,6 +360,12 @@ static void characterUpdate(Node *dataModel, float moveX, float moveZ, bool jump
     player.walkAmount += (moving - player.walkAmount) * fminf(dt * 10.0f, 1.0f);
     float air = player.climbing ? 0.8f : player.grounded ? 0.0f : 1.0f;     // arms up
     player.airAmount += (air - player.airAmount) * fminf(dt * 10.0f, 1.0f);
+    // Stepping onto a seat sits down in it
+    for (size_t i = 0; i < characterTouching.size() && !player.seat && player.seatDelay <= 0; i++) {
+        Part *p = characterTouching[i];
+        if ((!strcmp(p->type, "Seat") || !strcmp(p->type, "VehicleSeat")) && p->cf.R11 > 0.8f &&
+            player.pos.y > p->cf.Y - 0.5f) player.seat = p;
+    }
     player.walkPhase = fmodf(player.walkPhase + dt * 9.0f * moving, 2.0f * (float)M_PI);
 
     if (player.forcefield > 0) player.forcefield -= dt;
@@ -402,6 +435,8 @@ static void characterDraw(const std::vector<CharPart> &parts, V3 pos, float yaw,
             case LIMB_LEFT_LEG:  angle = -swing; break;
             case LIMB_RIGHT_LEG: angle =  swing; break;
         }
+        if (airAmount < -0.5f)      // sitting: legs out in front, arms a little forward
+            angle = cp.limb == LIMB_LEFT_LEG || cp.limb == LIMB_RIGHT_LEG ? -90.0f : cp.limb == LIMB_NONE ? 0.0f : -35.0f;
         Xform x = cp.local;
         if (angle != 0) x = xformMul(xformRotX(angle, cp.pivot), x);
         drawPartAt(cp.part, xformMul(root, x));

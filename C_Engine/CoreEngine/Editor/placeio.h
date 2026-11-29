@@ -15,6 +15,12 @@
 #include <string.h>
 #include <string>
 
+// Properties changed in the editor that are written from the object (the rest
+// of a loaded object's properties go back out as they came in)
+static std::set<std::pair<const Node*, std::string> > placeEdited;
+static std::string placeOther(Node *n, const std::string &name);        // classes.h
+static void placeNewNames(Node *n, std::vector<std::string> &names);
+
 struct PlaceWriter {
     FILE *f;
     int nextReferent = 0;
@@ -60,7 +66,12 @@ static const char *const placeSurfaces[6] = {"RightSurface", "TopSurface", "Back
 
 // The property written from the object, or empty to keep what the file had.
 static std::string placeCurrent(Node *n, const std::string &name) {
-    if (name == "Name") return placeProp("string", name, placeText(n->name));
+    // (a name or script text left alone goes out exactly as it came, whatever
+    // characters it holds)
+    if (name == "Name") {
+        if (n->raw && !placeEdited.count(std::make_pair((const Node*)n, name))) return std::string();
+        return placeProp("string", name, placeText(n->name));
+    }
     if (Part *p = dynamic_cast<Part*>(n)) {
         if (name == "size") return placeVector(name, p->scale);
         if (name == "CFrame" || name == "CoordinateFrame") return placeCFrame(name, p->cf);
@@ -74,12 +85,10 @@ static std::string placeCurrent(Node *n, const std::string &name) {
         for (int i = 0; i < 6; i++)
             if (name == placeSurfaces[i]) return placeProp("token", name, placeWhole(p->surface[i]));
     }
-    if (ScriptNode *s = dynamic_cast<ScriptNode*>(n)) {
-        if (name == "Source") return placeProp("ProtectedString", name, placeText(s->source));
-        if (name == "Disabled") return placeProp("bool", name, s->disabled ? "true" : "false");
-    }
-    if (TextNode *t = dynamic_cast<TextNode*>(n))
-        if (name == "Text") return placeProp("string", name, placeText(t->text));
+    std::string other = placeOther(n, name);
+    if (!other.empty()) return other;
+    if (ScriptNode *s = dynamic_cast<ScriptNode*>(n))
+        if (name == "Source" && !n->raw) return placeProp("ProtectedString", name, placeText(s->source));
     return std::string();
 }
 
@@ -94,6 +103,7 @@ static std::vector<std::string> placeNewProperties(Node *n) {
     }
     if (dynamic_cast<ScriptNode*>(n)) { names.push_back("Disabled"); names.push_back("Source"); }
     if (dynamic_cast<TextNode*>(n)) names.push_back("Text");
+    placeNewNames(n, names);
     return names;
 }
 
@@ -112,6 +122,13 @@ static void placeItem(PlaceWriter &w, Node *n, int depth) {
             const RawProp &r = (*n->raw)[i];
             std::string now = placeCurrent(n, r.name);
             fprintf(w.f, "%s\t\t%s\n", pad.c_str(), now.empty() ? r.xml.c_str() : now.c_str());
+        }
+        // Changed properties the file didn't have
+        for (std::set<std::pair<const Node*, std::string> >::const_iterator e = placeEdited.lower_bound(std::make_pair((const Node*)n, std::string()));
+             e != placeEdited.end() && e->first == n; ++e) {
+            bool had = false;
+            for (size_t i = 0; i < n->raw->size() && !had; i++) had = (*n->raw)[i].name == e->second;
+            if (!had) fprintf(w.f, "%s\t\t%s\n", pad.c_str(), placeCurrent(n, e->second).c_str());
         }
     } else {
         std::vector<std::string> names = placeNewProperties(n);

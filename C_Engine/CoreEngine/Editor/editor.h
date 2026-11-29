@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "placeio.h"
+#include "classes.h"
 
 enum EditorTool { EDIT_SELECT, EDIT_MOVE, EDIT_SIZE, EDIT_ROTATE };
 enum EditorPopup { POPUP_NONE, POPUP_COLOUR, POPUP_SURFACE, POPUP_INSERT, POPUP_LEAVE };
@@ -32,7 +33,20 @@ static struct {
     float treeScroll = 0, propScroll = 0;
     UiField rename;
     Node *renaming = nullptr;
+    UiField values[10];             // the typed properties of the selected object
+    Node *valuesOf = nullptr;
+    // A part held under a finger in Move mode, and then dragged
+    struct Drag {
+        Part *part = nullptr;
+        bool moving = false;
+        int finger = 0;
+        float x = 0, y = 0;         // where it was pressed
+        double since = 0;
+        V3 grab;                    // from the point held to the part's middle
+    } drag;
 } editor;
+
+#define EDIT_HOLD 0.35          // seconds a finger rests on a part before it can be dragged
 
 static float editorScale() { return uiScale(); }
 
@@ -66,7 +80,9 @@ static void editorClose() {
     collideWorld = CollideWorld();
     physics = PhysicsWorld();
     deleteTree(editor.dataModel);
-    editor.dataModel = editor.workspace = editor.selected = editor.renaming = nullptr;
+    editor.dataModel = editor.workspace = editor.selected = editor.renaming = editor.valuesOf = nullptr;
+    placeEdited.clear();
+    editor.drag = decltype(editor.drag)();
     editor.live.clear();
     editor.open.clear();
     gameWorld = nullptr;
@@ -184,13 +200,13 @@ static void editorDuplicate() {
 }
 
 // The nearest part along a ray, with the distance to it.
-static Part *editorPick(V3 origin, V3 dir, float *distance) {
+static Part *editorPick(V3 origin, V3 dir, float *distance, const Part *skip = nullptr) {
     std::vector<Part*> parts;
     editorCollect(editor.workspace, parts);
     float best = 5000;
     Part *hit = nullptr;
     for (size_t i = 0; i < parts.size(); i++) {
-        if (parts[i]->transparency >= 1.0f) continue;
+        if (parts[i] == skip || parts[i]->transparency >= 1.0f) continue;
         CollideShape shape;
         collideShapeFromPart(shape, parts[i], parts[i]->cf);
         float d = collideRayShape(shape, origin, dir, best);
@@ -258,21 +274,147 @@ static void editorNudge(int axis, int way) {
     }
 }
 
-// The part under a point of the screen.
-static void editorTap(float px, float py) {
+// A new object that isn't a part, inside the selected object (GUI objects go to
+// StarterGui unless something that holds them is selected).
+static void editorInsertObject(const char *type) {
+    Node *n = editorMake(type), *in = editor.selected ? editor.selected : editor.workspace;
+    if (GuiNode *g = dynamic_cast<GuiNode*>(n)) {
+        GuiNode *holder = dynamic_cast<GuiNode*>(in);
+        if (!holder || g->kind == GUI_SCREEN) {
+            Node *starter = findChildOfType(editor.dataModel, "StarterGui");
+            if (!starter) { starter = editorMake("StarterGui"); starter->SetParent(editor.dataModel); }
+            in = starter;
+            if (g->kind != GUI_SCREEN) {
+                for (size_t i = 0; i < starter->children.size() && in == starter; i++)
+                    if (!strcmp(starter->children[i]->type, "ScreenGui")) in = starter->children[i];
+                if (in == starter) { Node *screen = editorMake("ScreenGui"); screen->SetParent(starter); in = screen; }
+            }
+        }
+    }
+    n->SetParent(in);
+    for (Node *p = in; p; p = p->parent) editor.open.insert(p);
+    editor.selected = n;
+    editor.propScroll = 0;
+    editor.dirty = true;
+    editor.status.clear();
+}
+
+// The direction into the world through a point of the screen.
+static V3 editorRay(float px, float py) {
     float x, y, w, h;
     editorView(&x, &y, &w, &h);
     V3 fwd = v3norm(v3sub(player.camTarget, player.camEye));
     V3 right = v3norm(v3cross(fwd, v3(0, 1, 0))), up = v3cross(right, fwd);
     float t = tanf(APP_FOV * 0.5f * (float)M_PI / 180.0f);
     float sx = ((px - x) / w * 2 - 1) * t * w / h, sy = (1 - (py - y) / h * 2) * t;
-    V3 dir = v3norm(v3add(fwd, v3add(v3mul(right, sx), v3mul(up, sy))));
-    float distance;
-    Part *hit = editorPick(player.camEye, dir, &distance);
-    editor.selected = hit;
+    return v3norm(v3add(fwd, v3add(v3mul(right, sx), v3mul(up, sy))));
+}
+
+static void editorSelect(Node *p) {
+    editor.selected = p;
     editor.propScroll = 0;
     // Show it in the Explorer
-    for (Node *n = hit ? hit->parent : nullptr; n; n = n->parent) editor.open.insert(n);
+    for (Node *n = p ? p->parent : nullptr; n; n = n->parent) editor.open.insert(n);
+}
+
+// The part under a point of the screen.
+static void editorTap(float px, float py) {
+    float distance;
+    editorSelect(editorPick(player.camEye, editorRay(px, py), &distance));
+}
+
+// ---- dragging a part ----------------------------------------------------------------
+
+static void editorDragEnd() {
+    if (editor.drag.moving) editor.status.clear();
+    editor.drag.part = nullptr;
+    editor.drag.moving = false;
+}
+
+static bool editorDragging(int finger) { return editor.drag.moving && editor.drag.finger == finger; }
+
+// A finger came down on the view: in Move mode it may be about to drag a part.
+static void editorPress(int finger, float px, float py) {
+    editorDragEnd();
+    if (editor.tool != EDIT_MOVE) return;
+    float distance;
+    V3 dir = editorRay(px, py);
+    Part *p = editorPick(player.camEye, dir, &distance);
+    if (!p) return;
+    editor.drag.part = p;
+    editor.drag.finger = finger;
+    editor.drag.x = px; editor.drag.y = py;
+    editor.drag.since = platformTime();
+    editor.drag.grab = v3sub(v3(p->cf.X, p->cf.Y, p->cf.Z), v3add(player.camEye, v3mul(dir, distance)));
+}
+
+// Each frame: a finger that has rested long enough picks its part up.
+static void editorHold() {
+    if (!editor.drag.part || editor.drag.moving || platformTime() - editor.drag.since < EDIT_HOLD) return;
+    if (editor.drag.part->locked) {
+        editor.status = "That part is locked";
+        editorDragEnd();
+        return;
+    }
+    editor.drag.moving = true;
+    editorSelect(editor.drag.part);
+    editor.status = "Drag to move it";
+}
+
+// The held part follows the finger: it rests against whatever surface is under
+// it, on the stud grid; over empty sky it moves level.
+static void editorDragTo(float px, float py) {
+    Part *p = editor.drag.part;
+    if (!p || !editor.drag.moving) return;
+    // Half its size along each world axis, however it is turned
+    float r[3][3] = {{p->cf.R00, p->cf.R01, p->cf.R02}, {p->cf.R10, p->cf.R11, p->cf.R12}, {p->cf.R20, p->cf.R21, p->cf.R22}};
+    float half[3];
+    for (int a = 0; a < 3; a++)
+        half[a] = (fabsf(r[a][0] * p->scale.x) + fabsf(r[a][1] * p->scale.y) + fabsf(r[a][2] * p->scale.z)) * 0.5f;
+    V3 dir = editorRay(px, py), eye = player.camEye;
+    float distance, at[3] = {p->cf.X, p->cf.Y, p->cf.Z};
+    const float *grab = &editor.drag.grab.x;
+    Part *under = editorPick(eye, dir, &distance, p);
+    V3 point = v3add(eye, v3mul(dir, distance));
+    int normal = -1;            // the world axis the surface faces along
+    float way = 1;
+    if (under) {
+        // The face of the part under the finger that the point is on
+        float m[3][3] = {{under->cf.R00, under->cf.R01, under->cf.R02}, {under->cf.R10, under->cf.R11, under->cf.R12},
+                         {under->cf.R20, under->cf.R21, under->cf.R22}};
+        float rel[3] = {point.x - under->cf.X, point.y - under->cf.Y, point.z - under->cf.Z};
+        float size[3] = {under->scale.x, under->scale.y, under->scale.z};
+        int face = 0;
+        float nearest = 1e9f, side = 1;
+        for (int a = 0; a < 3; a++) {
+            float local = m[0][a] * rel[0] + m[1][a] * rel[1] + m[2][a] * rel[2];
+            float gap = fabsf(fabsf(size[a]) * 0.5f - fabsf(local));
+            if (gap < nearest) { nearest = gap; face = a; side = local < 0 ? -1.0f : 1.0f; }
+        }
+        for (int a = 0; a < 3; a++)
+            if (normal < 0 || fabsf(m[a][face]) > fabsf(m[normal][face])) normal = a;
+        way = m[normal][face] * side < 0 ? -1.0f : 1.0f;
+    } else {
+        // Level with where it is now
+        float plane = at[1] - grab[1];
+        if (fabsf(dir.y) < 0.02f) return;
+        distance = (plane - eye.y) / dir.y;
+        if (distance <= 0 || distance > 2000) return;
+        point = v3add(eye, v3mul(dir, distance));
+    }
+    const float *hit = &point.x;
+    for (int a = 0; a < 3; a++) {
+        if (a == normal) at[a] = floorf((hit[a] + way * half[a]) * 100 + 0.5f) / 100;
+        else if (under || a != 1) {
+            float step = a == 1 ? 0.4f : 1.0f;
+            float offset = fmaxf(-half[a], fminf(half[a], grab[a]));
+            // Edges, not middles, line up with the studs
+            at[a] = floorf((hit[a] + offset - half[a]) / step + 0.5f) * step + half[a];
+        }
+    }
+    if (at[0] == p->cf.X && at[1] == p->cf.Y && at[2] == p->cf.Z) return;
+    editorTouch(p);
+    p->cf.X = at[0]; p->cf.Y = at[1]; p->cf.Z = at[2];
 }
 
 // ---- drawing ------------------------------------------------------------------------
@@ -283,9 +425,14 @@ static void editorCamera(float yawDelta, float pitchDelta, float zoom, float pan
     editor.distance = clamp(editor.distance * (1 + zoom * 0.02f), 6.0f, 800.0f);
     float yaw = editor.yaw * (float)M_PI / 180.0f, pitch = editor.pitch * (float)M_PI / 180.0f;
     V3 back = v3(-sinf(yaw) * cosf(pitch), sinf(pitch), -cosf(yaw) * cosf(pitch));
-    V3 right = v3norm(v3cross(v3mul(back, -1), v3(0, 1, 0))), up = v3cross(right, v3mul(back, -1));
+    V3 right = v3norm(v3cross(v3mul(back, -1), v3(0, 1, 0)));
+    // Dragging moves over the ground, the world following the finger; with the
+    // view held level, up and down move the camera up and down instead
     float per = editor.distance * 0.0022f / editorScale();
-    editor.focus = v3add(editor.focus, v3add(v3mul(right, -panX * per), v3mul(up, panY * per)));
+    V3 move = v3mul(right, -panX * per);
+    if (fabsf(editor.pitch) < 8) move.y += panY * per;
+    else move = v3add(move, v3mul(v3(sinf(yaw), 0, cosf(yaw)), panY * per / fmaxf(fabsf(sinf(pitch)), 0.7f)));
+    editor.focus = v3add(editor.focus, move);
     player.camTarget = editor.focus;
     player.camEye = v3add(editor.focus, v3mul(back, editor.distance));
     camera_x = -player.camEye.x; camera_y = -player.camEye.y; camera_z = -player.camEye.z;
@@ -357,7 +504,11 @@ static void editorExplorer(float x, float y, float w, float h) {
             if (isOpen) editor.open.erase(n);
             else editor.open.insert(n);
         }
-        float nx = ix + 32 * s;
+        float nx = ix + 44 * s;
+        UiColor sort = dynamic_cast<Part*>(n) ? uiRGBA(150, 170, 190) : dynamic_cast<ScriptNode*>(n) ? uiRGBA(240, 200, 60) :
+                       dynamic_cast<ValueNode*>(n) ? uiRGBA(90, 200, 110) : dynamic_cast<GuiNode*>(n) ? uiRGBA(180, 120, 230) :
+                       !strcmp(n->type, "Model") ? uiRGBA(230, 130, 70) : uiRGBA(100, 110, 130);
+        uiRect(ix + 32 * s, ry + 10 * s, 10 * s, 10 * s, sort);
         if (n == editor.selected) uiRect(nx, ry, x + w - 22 * s - nx, row, uiRGBA(40, 110, 200, 200));
         if (ui.releasedThisFrame && !ui.dragged && uiInside(nx, ry, x + w - 22 * s - nx, row, ui.pressX, ui.pressY) &&
             editor.popup == POPUP_NONE) {
@@ -373,7 +524,10 @@ static void editorProperties(float x, float y, float w, float h) {
     Node *n = editor.selected;
     if (!n) { uiText(lx, y + 8 * s, 17 * s, "Nothing selected", UI_TEXT_DIM); return; }
     Part *p = dynamic_cast<Part*>(n);
-    int count = p ? 9 : 2;
+    std::vector<EditorRow> rows;
+    if (!p) editorRows(n, rows);
+    ScriptNode *script = dynamic_cast<ScriptNode*>(n);
+    int count = p ? 9 : 2 + (int)rows.size() + (script ? 1 : 0);
     browseScroll(x, y, w, h, count * row, editor.propScroll);
     float ry = y - editor.propScroll;
     int i = 0;
@@ -391,13 +545,50 @@ static void editorProperties(float x, float y, float w, float h) {
         uiField(vx, at + 2 * s, vw, row - 4 * s, editor.rename, "name");
         if (uiTyping == &editor.rename && editor.rename.text != n->name) {
             snprintf(n->name, sizeof(n->name), "%s", editor.rename.text.c_str());
+            placeEdited.insert(std::make_pair((const Node*)n, std::string("Name")));
             editor.dirty = true;
         } else if (uiTyping != &editor.rename) {
             editor.rename.text = n->name;
         }
     }
-    if (!p) return;
     char text[96];
+    if (!p) {
+        bool fresh = editor.valuesOf != n;
+        editor.valuesOf = n;
+        for (size_t k = 0; k < rows.size() && k < 10; k++) {
+            const EditorRow &r = rows[k];
+            UiField &field = editor.values[k];
+            if (fresh && uiTyping == &field) appStopTyping();
+            if (uiTyping != &field) { field.text = editorShown(r); field.most = 200; }
+            if ((at = line(r.label)) < 0) continue;
+            bool changed = false;
+            if (r.kind == PK_BOOL) {
+                bool *v = (bool*)r.value;
+                if (uiButton(vx, at + 2 * s, vw, row - 4 * s, *v ? "yes" : "no", *v)) { *v = !*v; changed = true; }
+            } else if (r.kind == PK_CHOICE) {
+                if (uiButton(vx, at + 2 * s, vw, row - 4 * s, editorShown(r).c_str())) {
+                    int next = (*(int*)r.value + 1) % r.count;
+                    *(int*)r.value = next;
+                    if (!strcmp(r.name, "FontSize")) static_cast<GuiNode*>(n)->fontSize = atoi(r.choices[next]);
+                    changed = true;
+                }
+            } else {
+                uiField(vx, at + 2 * s, vw, row - 4 * s, field, r.label);
+                if (uiTyping == &field && field.text != editorShown(r)) changed = editorTyped(r, field.text);
+            }
+            if (changed) {
+                placeEdited.insert(std::make_pair((const Node*)n, std::string(r.name)));
+                editor.dirty = true;
+                editor.status.clear();
+            }
+        }
+        if (script && (at = line("Lines")) >= 0) {
+            snprintf(text, sizeof(text), "%d", script->source.empty() ? 0 :
+                     (int)std::count(script->source.begin(), script->source.end(), '\n') + 1);
+            uiText(vx, at + 8 * s, 17 * s, text, UI_TEXT);
+        }
+        return;
+    }
     if ((at = line("Position")) >= 0) {
         snprintf(text, sizeof(text), "%.6g, %.6g, %.6g", p->cf.X, p->cf.Y, p->cf.Z);
         uiTextFit(vx, at + 8 * s, 17 * s, text, vw, UI_TEXT);
@@ -431,7 +622,7 @@ static void editorProperties(float x, float y, float w, float h) {
 static void editorPopups() {
     float s = editorScale(), w = (float)ui.width, h = (float)ui.height;
     if (editor.popup == POPUP_NONE || editor.popup == POPUP_LEAVE) return;
-    float pw = 520 * s, ph = 330 * s, x = (w - pw) * 0.5f, y = 70 * s;
+    float pw = 520 * s, ph = (editor.popup == POPUP_INSERT ? 450 : 330) * s, x = (w - pw) * 0.5f, y = 70 * s;
     uiRect(x, y, pw, ph, uiRGBA(15, 20, 30, 245));
     Part *p = dynamic_cast<Part*>(editor.selected);
     bool done = uiButton(x + pw - 110 * s, y + ph - 50 * s, 100 * s, 40 * s, "Close", false, true);
@@ -442,6 +633,12 @@ static void editorPopups() {
         for (int i = 0; i < 5; i++)
             if (uiButton(x + 12 * s + (i % 3) * 166 * s, y + 60 * s + (i / 3) * 72 * s, 160 * s, 64 * s, what[i], false, true)) {
                 editorInsert(shapes[i], i == 4);
+                done = true;
+            }
+        uiText(x + 12 * s, y + 208 * s, 17 * s, "Objects go inside what is selected", UI_TEXT_DIM);
+        for (int i = 0; i < 10; i++)
+            if (uiButton(x + 12 * s + (i % 4) * 124 * s, y + 236 * s + (i / 4) * 54 * s, 118 * s, 48 * s, editorObjectNames[i], false, true)) {
+                editorInsertObject(editorObjects[i]);
                 done = true;
             }
     } else if (!p) {
@@ -482,6 +679,14 @@ static int editorUi() {
     float s = editorScale(), w = (float)ui.width, h = (float)ui.height;
     float vx, vy, vw, vh;
     editorView(&vx, &vy, &vw, &vh);
+    // While a GUI object is selected, the screen GUI as players will see it
+    for (Node *n = editor.selected; n; n = n->parent) {
+        if (strcmp(n->type, "StarterGui")) continue;
+        std::vector<GuiElem> list;
+        guiFlatten(n, list);
+        guiDraw(list, vx, vy, vw, vh, false);
+        break;
+    }
     int result = 0;
     bool busy = editor.popup != POPUP_NONE;
 

@@ -36,7 +36,10 @@ near the minimum. Smaller or weaker devices are told so when the app starts.
 - **Top:** one toolbar: Back, Select, Move, Resize, Rotate, Copy, Delete, then Colour, Surface (the
   material applier: studs, inlet, weld, glue) with Insert beside it, and Save and Play on the
   right. No menu bar, no file buttons, no command bar.
-- **Middle:** the 3D view. Drag to turn, pinch to zoom, two fingers to move, tap to select.
+- **Middle:** the 3D view. Drag to move over the ground (with the view held level, dragging up and
+  down moves up and down), drag two fingers to turn, pinch to zoom, tap to select. In Move mode,
+  hold a finger or the stylus on a part until it highlights, then drag it: it rests against
+  whatever is under it, on the stud grid.
 - **Right:** Explorer above Properties.
 
 ## What the first version does
@@ -47,12 +50,18 @@ near the minimum. Smaller or weaker devices are told so when the app starts.
 - Move, resize (1 stud, 0.4 for thin parts) and rotate (quarter turns) with on-screen buttons.
 - Insert bricks, balls, cylinders, wedges and spawns onto whatever is in the middle of the view;
   copy and delete.
+- Every object shows in the Explorer, with a coloured square for its sort (parts, models,
+  scripts, values, screen GUI). Properties edits scripts (Disabled), values, messages, sounds,
+  decals, meshes, humanoids and GUI objects; positions and sizes are typed as
+  `x scale, x offset, y scale, y offset`, colours as `red, green, blue`.
+- Insert also makes models, scripts, values, messages and GUI objects, inside what is selected
+  (GUI objects go to StarterGui). With a GUI object selected the screen GUI is drawn over the view.
 - Save, and Play to try the saved place, returning to the editor afterwards.
 - Saving keeps every property and script in the file, including those the engine doesn't use.
 
 ## Next
 
-1. Drag handles for move, resize and rotate (the buttons stay for precision), with a stylus in mind.
+1. Drag handles for resize and rotate, and along one axis when moving (the buttons stay for precision), with a stylus in mind.
 2. Undo and redo.
 3. Multiple selection, grouping, and dragging parts in the Explorer.
 4. Publishing a place to a server under your account.

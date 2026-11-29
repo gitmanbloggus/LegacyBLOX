@@ -74,11 +74,20 @@ struct RawProp {
     std::string name, xml;
 };
 
+// A property a script has set that the engine has no field for.
+enum LooseKind { LOOSE_NIL, LOOSE_NUMBER, LOOSE_BOOL, LOOSE_STRING, LOOSE_VECTOR3 };
+struct LooseValue {
+    int kind = LOOSE_NIL;
+    double v[3] = {0, 0, 0};
+    std::string s;
+};
+
 // Base Node
 class Node {
 public:
     virtual ~Node() {}
     std::shared_ptr<const std::vector<RawProp> > raw;
+    std::shared_ptr<std::map<std::string, LooseValue> > loose;
     std::string referent;           // how Ref properties in the file point here
     char name[64];
     char type[32];
@@ -146,6 +155,7 @@ public:
     bool scriptDynamic = false; // being changed by scripts: drawn live until they settle
     double scriptChangedAt = 0; // script clock time of the last change
     bool truss = false;         // TrussPart: drawn as a lattice, can be climbed
+    int pushed = 0;             // physics steps for which a script's push gives it priority
     vec3 velocity = {0, 0, 0};  // anchored: a conveyor (2006 rivers); else the speed its body starts with
 
     void render() {
@@ -234,8 +244,9 @@ void renderWorld(Node *world) {
 // Script / LocalScript: Lua source run by the script runtime (CoreEngine/Script)
 class ScriptNode : public Node {
 public:
-    Node *cloneSelf() const override { return new ScriptNode(*this); }
+    Node *cloneSelf() const override { ScriptNode *s = new ScriptNode(*this); s->started = false; return s; }
     std::string source;
+    bool started = false;
     bool disabled = false;
     bool isLocal = false;       // LocalScript
 };
@@ -266,6 +277,20 @@ public:
     std::string soundId;
     float volume = 0.5f;
     bool looped = false;
+};
+
+// ScreenGui and what it holds (2009+): drawn over the game for its player
+enum GuiNodeKind { GUI_SCREEN, GUI_FRAME, GUI_LABEL, GUI_BUTTON, GUI_IMAGE, GUI_IMAGEBUTTON, GUI_TEXTBOX };
+enum GuiAlign { GUI_LEFT, GUI_RIGHT, GUI_CENTRE };
+class GuiNode : public Node {
+public:
+    Node *cloneSelf() const override { return new GuiNode(*this); }
+    int kind = GUI_FRAME;
+    float pos[4] = {0, 0, 0, 0}, size[4] = {0, 0, 0, 0};    // x scale, x offset, y scale, y offset
+    float back[3] = {0.64f, 0.64f, 0.65f}, ink[3] = {0.1f, 0.1f, 0.1f};
+    float backTransparency = 0, textTransparency = 0;
+    int fontSize = 12, align = GUI_CENTRE;                  // pixels
+    std::string text, image;
 };
 
 class HumanoidNode : public Node {

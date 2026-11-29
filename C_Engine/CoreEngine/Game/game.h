@@ -186,6 +186,25 @@ static void gameFreeBuffers() {
 #endif
 }
 
+// The six parts of a character: name, size, centre from the feet (facing +Z)
+static const struct { const char *name; float size[3], at[3]; int color; } gameBody[6] = {
+    {"Torso", {2, 2, 1}, {0, 3, 0}, 23}, {"Head", {2, 1, 1}, {0, 4.5f, 0}, 24},
+    {"Left Arm", {1, 2, 1}, {1.5f, 3, 0}, 24}, {"Right Arm", {1, 2, 1}, {-1.5f, 3, 0}, 24},
+    {"Left Leg", {1, 2, 1}, {0.5f, 1, 0}, 119}, {"Right Leg", {1, 2, 1}, {-0.5f, 1, 0}, 119},
+};
+
+// Where one of them is for a character standing at `feet`
+static void gamePosePart(Part *q, int i, V3 feet, float yaw) {
+    float a = yaw * (float)M_PI / 180.0f, c = cosf(a), s = sinf(a);
+    const float *at = gameBody[i].at;
+    q->cf.X = feet.x + c * at[0] + s * at[2];
+    q->cf.Y = feet.y + at[1];
+    q->cf.Z = feet.z - s * at[0] + c * at[2];
+    q->cf.R00 = c; q->cf.R01 = 0; q->cf.R02 = s;
+    q->cf.R10 = 0; q->cf.R11 = 1; q->cf.R12 = 0;
+    q->cf.R20 = -s; q->cf.R21 = 0; q->cf.R22 = c;
+}
+
 #ifdef OB_SCRIPTS
 static Node *gameCharacterModel = nullptr;     // the character as an instance in Workspace (for scripts)
 static HumanoidNode *gameHumanoid = nullptr;
@@ -218,6 +237,7 @@ static void gameRebuildStatic() {
 }
 
 static void gameTeleportCharacter(double x, double y, double z) {
+    player.seat = nullptr;
     player.pos = v3((float)x, (float)y - CHAR_TORSO_HEIGHT, (float)z);
     player.vel = v3(0, 0, 0);
 }
@@ -432,7 +452,10 @@ static void gameExplode(ExplosionNode *e) {
         if (v3len(d) > r + fminf(fabsf(p->scale.x), fabsf(p->scale.z)) * 0.5f) continue;
         physicsBreakJoints(p, gameSeeds);
         gameSeeds.push_back(p);
-        if (!p->anchored) thrown.push_back(p);
+#ifdef OB_SCRIPTS
+        fireEventHit(e, p, v3len(d));
+#endif
+        if (!p->anchored) { p->pushed = 60; thrown.push_back(p); }
         gameStructDirty = true;
     }
     gameApplyStructure();
@@ -451,6 +474,16 @@ static void gameExplode(ExplosionNode *e) {
     }
     if (gameExplodeOthers) gameExplodeOthers(at, r);
     if (gameExploded) gameExploded(at, r);
+}
+
+// What StarterGui holds, copied into a player's PlayerGui (starting its scripts).
+static void gameGiveGui(Node *player) {
+    Node *starter = findChildOfType(scripts.game, "StarterGui"), *holder = findChildNamed(player, "PlayerGui");
+    for (size_t i = 0; starter && holder && i < starter->children.size(); i++) {
+        Node *copy = cloneTree(starter->children[i]);
+        copy->parent = nullptr;
+        setParent(copy, holder);
+    }
 }
 
 // Players service, the local player and its character model, then the scripts.
@@ -533,11 +566,23 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
     pl->SetParent(players);                     // after the scripts started, as in 2007 solo play
     fireEvent(players, EV_CHILD_ADDED, pl);
     fireEvent(players, EV_PLAYER_ADDED, pl);
+    gameLocalPlayer = pl;
+    if (!gameRemote) gameGiveGui(pl);
 }
 #endif
 
 // Touched events, death and respawn, script time, and world rebuilds.
 #ifndef OB_SERVER
+// The character's parts in the Workspace go where the player is, so that
+// scripts see where it stands and how fast it moves.
+static void gamePoseCharacter() {
+    for (int i = 0; gameCharacterModel && i < 6; i++)
+        if (Part *q = dynamic_cast<Part*>(findChildNamed(gameCharacterModel, gameBody[i].name))) {
+            gamePosePart(q, i, player.pos, player.yaw);
+            q->velocity.x = player.vel.x; q->velocity.y = player.vel.y; q->velocity.z = player.vel.z;
+        }
+}
+
 static void gameScriptUpdate(float dt) {
     if (!scripts.L) return;
     Part *hit = gameCharacterModel ? dynamic_cast<Part*>(findChildNamed(gameCharacterModel, "Left Leg")) : nullptr;
@@ -549,8 +594,19 @@ static void gameScriptUpdate(float dt) {
     }
     gameTouchingBefore = characterTouching;
 
+    gamePoseCharacter();
+    Part *torso = gameCharacterModel ? dynamic_cast<Part*>(findChildNamed(gameCharacterModel, "Torso")) : nullptr;
+    CFrame torsoAt = torso ? torso->cf : CFrame();
+    V3 torsoVel = player.vel;
     double s0 = platformTime();
     scriptStep(dt);
+    // A script that moved or pushed the torso moves or pushes the player
+    if (torso) {
+        V3 moved = v3(torso->cf.X - torsoAt.X, torso->cf.Y - torsoAt.Y, torso->cf.Z - torsoAt.Z);
+        V3 vel = v3(torso->velocity.x, torso->velocity.y, torso->velocity.z);
+        if (v3len(moved) > 0.5f) gameTeleportCharacter(torso->cf.X, torso->cf.Y, torso->cf.Z);
+        else if (v3len(v3sub(vel, torsoVel)) > 1.0f) player.vel = vel;
+    }
     if (gameStructDirty && scripts.time - gameLastStructure >= STRUCTURE_GAP) {
         gameLastStructure = scripts.time;
         gameApplyStructure();
@@ -570,11 +626,17 @@ static void gameScriptUpdate(float dt) {
         }
     }
 
+    if (player.seat && !gameInWorld(player.seat)) player.seat = nullptr;     // its map is gone
     gameUpdateScriptedParts();
 }
 #endif
 
 #ifndef OB_SERVER
+// The local player's PlayerGui (solo play; online the server sends it)
+static Node *gamePlayerGui() {
+    return scripts.L && gameLocalPlayer ? findChildNamed(gameLocalPlayer, "PlayerGui") : nullptr;
+}
+
 // Reset: the character dies and comes back, as in Roblox.
 static void gameKillCharacter() {
     if (!gameHumanoid || gameHumanoid->health <= 0) { if (!gameHumanoid) characterSpawn(gameWorld); return; }

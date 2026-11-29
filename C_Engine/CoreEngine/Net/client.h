@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "replicate.h"      // needs the engine's nodes.h first
+#include "guiwire.h"
 #include "tls.h"
 
 #define NET_CONNECT_TIMEOUT 10.0
@@ -115,6 +116,8 @@ struct NetClient {
     std::vector<std::pair<int, std::string> > chats;    // who said what, for the app
     std::vector<NetSound> sounds;
     std::vector<NetExplosion> explosions;
+    std::vector<GuiElem> gui;           // my screen GUI, as the server last sent it
+    unsigned guiSerial = 0;
 };
 
 static NetClient net;
@@ -356,6 +359,14 @@ static void netHandle(int type, const unsigned char *p, size_t n, double now) {
             e.x = repFloat(r); e.y = repFloat(r); e.z = repFloat(r); e.radius = repFloat(r);
             if (!r.ok || net.explosions.size() > 32) break;
             net.explosions.push_back(e);
+            return;
+        }
+        case NET_GUI: {
+            unsigned serial = r.u16();
+            std::vector<GuiElem> list;
+            if (!r.ok || !guiRead(r, list)) break;
+            net.gui.swap(list);
+            net.guiSerial = serial;
             return;
         }
         case NET_TELEPORT:
@@ -602,6 +613,12 @@ static void netSendTool(int tool, const float origin[3], const float dir[3]) {
     netSend(NET_TOOL, w);
 }
 
+static void netSendClick(int element) {
+    NetWriter w;
+    w.u16(net.guiSerial);
+    w.u8(element);
+    netSend(NET_CLICK, w);
+}
 static void netSendReset() { netSend(NET_RESET, NetWriter()); }
 
 static void netSendChat(const std::string &text) {

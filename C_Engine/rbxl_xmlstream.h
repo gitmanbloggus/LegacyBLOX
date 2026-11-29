@@ -89,7 +89,16 @@ static void xs_put(char *dst, size_t *len, size_t cap, int c) {
     if (*len + 1 < cap) dst[(*len)++] = (char)c;
 }
 
-// Decode the five predefined entities and numeric character references (ASCII only).
+// The UTF-8 bytes of a character reference; returns how many
+static int xs_utf8(int v, char out[4]) {
+    if (v < 0x80) { out[0] = (char)v; return 1; }
+    int n = v < 0x800 ? 2 : v < 0x10000 ? 3 : 4;
+    for (int i = n - 1; i > 0; i--, v >>= 6) out[i] = (char)(0x80 | (v & 0x3F));
+    out[0] = (char)(((0xF00 >> n) & 0xFF) | v);
+    return n;
+}
+
+// Decode the five predefined entities and numeric character references.
 static int xs_readEntity(XsReader *r) {
     char ent[12];
     size_t n = 0;
@@ -103,7 +112,7 @@ static int xs_readEntity(XsReader *r) {
     if (!strcmp(ent, "apos")) return '\'';
     if (ent[0] == '#') {
         long v = (ent[1] == 'x') ? strtol(ent + 2, NULL, 16) : strtol(ent + 1, NULL, 10);
-        return (v > 0 && v < 128) ? (int)v : '?';
+        return (v > 0 && v < 0x110000) ? (int)v : '?';
     }
     return '?';
 }
@@ -141,7 +150,12 @@ static void xs_readAttrs(XsReader *r, XsEvent *ev) {
         if (quote != '"' && quote != '\'') continue;
         size_t n = 0;
         while ((c = xs_get(r)) != EOF && c != quote) {
-            if (c == '&') c = xs_readEntity(r);
+            if (c == '&') {
+                char bytes[4];
+                int count = xs_utf8(xs_readEntity(r), bytes);
+                for (int i = 0; i < count; i++) xs_put(a->value, &n, XS_ATTR_MAX, bytes[i]);
+                continue;
+            }
             xs_put(a->value, &n, XS_ATTR_MAX, c);
         }
         a->value[n] = 0;
@@ -170,7 +184,16 @@ static XsEventType xs_next(XsReader *r, XsEvent *ev) {
         }
         if (c == EOF) break;
         if (c != '<') {
-            if (c == '&') c = xs_readEntity(r);
+            if (c == '&') {
+                char bytes[4];
+                int count = xs_utf8(xs_readEntity(r), bytes);
+                for (int i = 0; i < count; i++) {
+                    if (!xs_isSpace((unsigned char)bytes[i])) onlySpace = false;
+                    xs_put(ev->text, &tlen, XS_TEXT_MAX, bytes[i]);
+                    if (r->bigText) r->bigText->push_back(bytes[i]);
+                }
+                continue;
+            }
             if (!xs_isSpace(c)) onlySpace = false;
             xs_put(ev->text, &tlen, XS_TEXT_MAX, c);
             if (r->bigText) r->bigText->push_back((char)c);
@@ -292,6 +315,8 @@ static int xs_compIndex(const char *n) {
         return -1;
     }
     if (!strcmp(n, "url")) return 100;      // <Content><url>...</url></Content>
+    if ((n[0] == 'X' || n[0] == 'Y') && (n[1] == 'S' || n[1] == 'O') && !n[2])      // UDim2
+        return (n[0] == 'Y' ? 2 : 0) + (n[1] == 'O' ? 1 : 0);
     if (n[0] == 'R' && n[1] >= '0' && n[1] <= '2' && n[2] >= '0' && n[2] <= '2' && !n[3])
         return 3 + (n[1] - '0') * 3 + (n[2] - '0');
     return -1;
@@ -378,6 +403,27 @@ static void xs_applyProp(Node *node, XsProp *p) {
     }
     if (ScriptNode *sc = dynamic_cast<ScriptNode*>(node)) {
         if (!strcmp(n, "Disabled")) { sc->disabled = !strcmp(p->text, "true"); return; }
+    }
+    if (GuiNode *g = dynamic_cast<GuiNode*>(node)) {
+        if (!strcmp(n, "Position") || !strcmp(n, "Size")) {
+            float *to = n[0] == 'P' ? g->pos : g->size;
+            for (int i = 0; i < 4; i++) to[i] = p->comp[i];
+            return;
+        }
+        if (!strcmp(n, "BackgroundColor3")) { xs_color3(p, g->back); return; }
+        if (!strcmp(n, "TextColor3")) { xs_color3(p, g->ink); return; }
+        if (!strcmp(n, "BackgroundTransparency")) { g->backTransparency = atof(p->text); return; }
+        if (!strcmp(n, "TextTransparency")) { g->textTransparency = atof(p->text); return; }
+        if (!strcmp(n, "Visible")) { g->visible = !strcmp(p->text, "true"); return; }
+        if (!strcmp(n, "Text")) { g->text = p->text; return; }
+        if (!strcmp(n, "Image")) { g->image = p->text; return; }
+        if (!strcmp(n, "TextXAlignment")) { g->align = atoi(p->text); return; }
+        if (!strcmp(n, "FontSize")) {
+            static const int sizes[] = {8, 9, 10, 11, 12, 14, 18, 24, 36, 48};
+            int i = atoi(p->text);
+            g->fontSize = i >= 0 && i < 10 ? sizes[i] : 12;
+            return;
+        }
     }
     if (TextNode *tn = dynamic_cast<TextNode*>(node)) {
         if (!strcmp(n, "Text")) { tn->text = p->text; return; }
@@ -472,6 +518,13 @@ static Node *xs_newNodeForClass(const char *className) {
         else if (!strcmp(className, "ObjectValue")) vn->kind = VALUE_OBJECT;
         vn->integer = !strcmp(className, "IntValue");
         node = vn;
+    } else if (!strcmp(className, "ScreenGui") || !strcmp(className, "Frame") || !strcmp(className, "TextLabel") ||
+               !strcmp(className, "TextButton") || !strcmp(className, "ImageLabel") || !strcmp(className, "ImageButton") ||
+               !strcmp(className, "TextBox")) {
+        static const char *const kinds[] = {"ScreenGui", "Frame", "TextLabel", "TextButton", "ImageLabel", "ImageButton", "TextBox"};
+        GuiNode *g = new GuiNode;
+        for (int i = 0; i < 7; i++) if (!strcmp(className, kinds[i])) g->kind = i;
+        node = g;
     } else if (!strcmp(className, "HopperBin")) {
         node = new HopperNode;
     } else if (!strcmp(className, "Humanoid")) {

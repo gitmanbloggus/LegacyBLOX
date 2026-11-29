@@ -20,7 +20,8 @@
                                   <--   WORLD         what differs from the place file, then changes
                                   <--   UDP BODIES    where the moving parts are
                                   <--   SELF, TELEPORT
-      TOOL, RESET, CHAT           -->
+                                  <--   GUI           your screen GUI, when it changes
+      TOOL, RESET, CHAT, CLICK    -->
                                   <--   CHATTED       to everyone, the speaker too
 
     The server's port is a lobby, reached over TLS (tls.h): it answers HELLO
@@ -41,7 +42,7 @@
 #include <vector>
 
 #define NET_MAGIC        0x584C424Cu    // "LBLX"
-#define NET_VERSION      6
+#define NET_VERSION      7
 #define NET_PORT         53640          // the classic Roblox port
 #define NET_MAX_PLAYERS  32
 #define NET_NAME_MAX     20
@@ -72,6 +73,7 @@ enum NetMessage {
     NET_VIEW,       // u8 place (255: none): send its DETAILS, and again as they change (lobby)
     NET_WANT_PICTURE, // u8 place (lobby)
     NET_API,        // u16 request, then its tab-separated line (accounts, lobby)
+    NET_CLICK,      // u16 which GUI list, u8 element: I tapped that button
     // server to client
     NET_WELCOME = 32, NET_REJECT, NET_PLACE, NET_JOIN, NET_LEAVE, NET_PING,
     NET_WORLD,      // changes to the world (replicate.h)
@@ -88,6 +90,7 @@ enum NetMessage {
     NET_PICTURE,    // u8 place, u32 size, u32 offset, bytes (lobby)
     NET_SORRY,      // why a PICK failed; the lobby connection stays (lobby)
     NET_API_REPLY,  // u16 request, u8 more to come, text (accounts, lobby)
+    NET_GUI,        // u16 which list, then your GUI (guiwire.h)
     // UDP
     NET_STATE = 64, NET_SNAPSHOT, NET_BODIES,
 };

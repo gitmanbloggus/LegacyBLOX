@@ -177,6 +177,26 @@ static void appHud() {
             }
         }
     }
+    // The place's own screen GUI, under the top bar and the menus
+    {
+        static std::vector<GuiElem> mine;
+        mine.clear();
+        if (app.online) mine = net.gui;
+#ifdef OB_SCRIPTS
+        else guiFlatten(gamePlayerGui(), mine);
+#endif
+        int tapped = guiDraw(mine, 0, bar, w, h - bar, !app.chatOpen);
+        if (tapped >= 0) {
+            if (app.online) netSendClick(tapped);
+#ifdef OB_SCRIPTS
+            else {
+                scriptScreenW = w / s; scriptScreenH = (h - bar) / s;
+                scriptClick(mine[tapped].node);
+            }
+#endif
+            soundClick();
+        }
+    }
     hudTopBar();
     if (app.screen != SCREEN_GAME) return;
     if (app.settings.showFps) {

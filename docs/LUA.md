@@ -108,6 +108,24 @@ Also: `Sound` objects (`SoundId`, `Volume`, `Looped`, `Play`, `Stop`) with sound
 client content (`rbxasset://`), `Player.Chatted`, and the 2007 health regeneration. Online,
 Scripts run on the server and what they play and explode reaches every player.
 
+**For later places (2010-2011), as Natural Disasters uses them:**
+
+- `Region3.new`, `Ray.new`, `Workspace:FindPartsInRegion3(region, ignore, most)` and
+  `FindPartOnRay(ray, ignore)` (parts count as boxes; both take an instance or a list to leave out).
+- `Part:GetMass()`, `Shape`, `FormFactor` (accepted); `Explosion.Hit(part, distance)`.
+- Scripts that arrive later (cloned in, or enabled) start, and a script's waiting threads end when
+  it leaves the game.
+- `Touched` also fires for scripted parts in flight (meteors).
+- Objects that aren't parts keep any property a script gives them (`Fire.Size`, `BodyForce.force`).
+- Solo, the character's parts follow the player, and moving or pushing the Torso moves it.
+- **Screen GUI:** `ScreenGui`, `Frame`, `TextLabel`, `TextButton`, `ImageLabel`, `ImageButton`,
+  `TextBox` (no typing yet), `UDim2`, `MouseButton1Click`. `StarterGui` is copied to each player's
+  `PlayerGui`; online the server runs the scripts and sends each player their own GUI.
+- Seats: walking onto a `Seat` or `VehicleSeat` sits down; jump to get up (vehicles don't drive).
+
+Not yet: pictures and meshes that live on Roblox's site (the part's own shape is drawn),
+`Tool` objects, body movers' forces.
+
 ## 4. Results on the test places
 
 - **2006 boat place:** 2 scripts start, no errors.
@@ -122,7 +140,8 @@ Scripts run on the server and what they play and explode reaches every player.
   - The player is teleported onto the map.
   - Survival data is saved, and the badge is awarded at the end.
   
-  Disasters that break joints now bring the maps apart; body movers are still missing.
+  All six disasters (meteors, flood, lightning, fire, tornado, tsunami) and its stats, survivors
+  and next-map screens run without script errors, solo and online.
 
 ## 5. Next steps (in order)
 
@@ -135,8 +154,7 @@ Scripts run on the server and what they play and explode reaches every player.
      where it is.
 4. **More events:** `TouchEnded`, `Changed` for more properties, `Chatted` (with chat, server plan),
    `Players.PlayerRemoving`.
-5. **GUIs (2009+):** `ScreenGui`, `Frame`, `TextLabel`, `TextButton`, `ImageLabel` in `PlayerGui`,
-   drawn by the engine UI.
+5. **GUIs:** typing in a TextBox, pictures, borders, ZIndex.
 6. **Tools:** the Backpack and `Tool` objects (the 2006 Hammer, Clone and Move HopperBins work).
 7. **Performance on the N900 and ARMv6:**
    - profile `scriptStep`;

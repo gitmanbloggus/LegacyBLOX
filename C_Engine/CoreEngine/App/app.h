@@ -107,7 +107,7 @@ struct App {
 
     // Fingers (multi-touch on Android 2.0+; one on the N900 and Android 1.6).
     // Each takes a role when it touches down.
-    struct Finger { int id; int role; float x, y; bool used; float startX, startY; bool moved; } fingers[5];
+    struct Finger { int id; int role; float x, y; bool used; float startX, startY; bool moved, multi; } fingers[5];
     int tool = 0;                       // GameTool in hand
     std::vector<int> tools;             // the place's building tools
     bool tapPending = false;            // a tap on the world with a tool in hand
@@ -266,6 +266,10 @@ static void accountSaveAvatar();
 static void accountInit();
 #ifdef OB_EDITOR_APP
 static bool editorTouchesView(float x, float y);        // Editor/editor.h
+static void editorPress(int finger, float x, float y);
+static bool editorDragging(int finger);
+static void editorDragTo(float x, float y);
+static void editorDragEnd();
 static void editorListPlaces();                         // Editor/home.h
 #endif
 
@@ -477,6 +481,8 @@ static void appReleaseStick() {
     app.stickJump = false;
 }
 
+static bool guiTouches(float x, float y);                // gui.h
+
 // A finger (id) touched down, moved or lifted at x, y (pixels).
 static void appTouch(int id, TouchAction what, float x, float y) {
     App::Finger *f = nullptr;
@@ -488,10 +494,18 @@ static void appTouch(int id, TouchAction what, float x, float y) {
         for (int i = 0; i < 5 && !f; i++) if (!app.fingers[i].used) f = &app.fingers[i];
         if (!f) return;
         f->used = true; f->id = id; f->x = x; f->y = y;
-        f->startX = x; f->startY = y; f->moved = false;
+        f->startX = x; f->startY = y; f->moved = f->multi = false;
         f->role = ROLE_UI;
 #ifdef OB_EDITOR_APP
-        if (app.screen == SCREEN_EDITOR && editorTouchesView(x, y)) f->role = ROLE_CAMERA;
+        if (app.screen == SCREEN_EDITOR && editorTouchesView(x, y)) {
+            f->role = ROLE_CAMERA;
+            for (int i = 0; i < 5; i++) {
+                App::Finger &o = app.fingers[i];
+                if (&o != f && o.used && o.role == ROLE_CAMERA) o.multi = o.moved = f->multi = f->moved = true;
+            }
+            if (f->multi) editorDragEnd();      // two fingers are for the view
+            else editorPress(id, x, y);
+        }
 #endif
         if (app.screen == SCREEN_GAME) {
             HudLayout l = hudLayout();
@@ -506,7 +520,7 @@ static void appTouch(int id, TouchAction what, float x, float y) {
             float zdx = x - l.zoomX, zin = y - l.zoomInY, zout = y - l.zoomOutY, zr = l.zoomR * 1.2f;
             // The top bar, and the chat's Send button under it
             bool onChat = app.chatOpen && x < ui.width * 0.6f && y < ui.height * 0.6f;
-            if (y < HUD_BAR * s || onTool || onChat) f->role = ROLE_UI;
+            if (y < HUD_BAR * s || onTool || onChat || guiTouches(x, y)) f->role = ROLE_UI;
             else if (app.settings.touchControls && (zdx * zdx + zin * zin < zr * zr || zdx * zdx + zout * zout < zr * zr)) {
                 f->role = ROLE_ZOOM;
                 app.zoomTouch = fabsf(zin) < fabsf(zout) ? -1 : 1;
@@ -547,12 +561,33 @@ static void appTouch(int id, TouchAction what, float x, float y) {
                 if (other) {
                     float before = hypotf(f->x - other->x, f->y - other->y), after = hypotf(x - other->x, y - other->y);
                     app.zoomPending += (before - after) * 0.12f / uiScale();
-                    app.panX += (x - f->x) * 0.5f; app.panY += (y - f->y) * 0.5f;
+#ifdef OB_EDITOR_APP
+                    // Two fingers dragging together turn the editor's view
+                    if (app.screen == SCREEN_EDITOR) {
+                        app.dragYaw -= (x - f->x) * 0.2f; app.dragPitch += (y - f->y) * 0.2f;
+                    }
+#endif
                     f->moved = other->moved = true;
                     break;
                 }
+#ifdef OB_EDITOR_APP
+                if (app.screen == SCREEN_EDITOR && editorDragging(id)) {
+                    // A wobble of the held finger doesn't move the part
+                    if (!f->moved && fabsf(x - f->startX) + fabsf(y - f->startY) <= 20.0f * uiScale()) return;
+                    f->moved = true;
+                    editorDragTo(x, y);
+                    break;
+                }
+#endif
                 if (fabsf(x - f->startX) + fabsf(y - f->startY) > 20.0f * uiScale()) f->moved = true;
                 if ((app.tool || app.screen == SCREEN_EDITOR) && !f->moved) return;      // maybe a tap
+#ifdef OB_EDITOR_APP
+                if (app.screen == SCREEN_EDITOR) {
+                    editorDragEnd();                    // moved before it was held: the camera's
+                    if (!f->multi) { app.panX += x - f->x; app.panY += y - f->y; }
+                    break;
+                }
+#endif
                 app.dragYaw -= (x - f->x) * 0.4f; app.dragPitch += (y - f->y) * 0.4f; break;
             }
             default: break;
@@ -574,6 +609,12 @@ static void appTouch(int id, TouchAction what, float x, float y) {
             break;
         }
         case ROLE_CAMERA:
+#ifdef OB_EDITOR_APP
+            if (app.screen == SCREEN_EDITOR) {
+                if (editorDragging(id)) f->moved = true;        // put down where it is: not a tap
+                editorDragEnd();
+            }
+#endif
             if (!f->moved && ((app.tool && app.screen == SCREEN_GAME) || app.screen == SCREEN_EDITOR)) {
                 app.tapPending = true; app.tapX = x; app.tapY = y;
             }
@@ -754,6 +795,7 @@ static std::string appWhen(long t) {
     return buf;
 }
 
+#include "gui.h"
 #include "browse.h"
 #include "accounts.h"
 #ifdef OB_EDITOR_APP
@@ -951,6 +993,7 @@ static void appFrame(float dt, int width, int height) {
 #ifdef OB_EDITOR_APP
     if (app.screen == SCREEN_EDITOR && editor.dataModel) {
         uiBegin(width, height);
+        editorHold();
         int result = editorUi();
         if (app.tapPending) editorTap(app.tapX, app.tapY);
         app.tapPending = false;

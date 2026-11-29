@@ -722,7 +722,8 @@ static void physicsStep(float dt) {
         if (PHYS_ACTIVE_RADIUS > 0) {
             V3 d = v3sub(b.pos, physicsFocus);
             float r = PHYS_ACTIVE_RADIUS + b.bound;
-            b.frozen = v3dot(d, d) > r * r;
+            // (a meteor a script has just thrown from far above still falls)
+            b.frozen = v3dot(d, d) > r * r && b.parts[0].part->pushed <= 0;
         }
     }
     if (physicsMaxAwake > 0) {
@@ -733,7 +734,10 @@ static void physicsStep(float dt) {
             Body &b = physics.bodies[i];
             if (b.removed || bodyIdle(b)) continue;
             V3 d = v3sub(b.pos, physicsFocus);
-            awake.push_back(std::make_pair(v3dot(d, d) / (float)(b.parts.size() * b.parts.size()), (int)i));   // big assemblies first
+            float key = v3dot(d, d) / (float)(b.parts.size() * b.parts.size());     // big assemblies first
+            // What a script has just pushed (a tornado, a wave) comes before what merely lies near
+            if (b.parts[0].part->pushed > 0) { b.parts[0].part->pushed--; key *= 0.001f; }
+            awake.push_back(std::make_pair(key, (int)i));
         }
         if (physicsFollow) {
             // Online: large assemblies cost the most and the server has them anyway

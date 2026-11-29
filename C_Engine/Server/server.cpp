@@ -104,6 +104,9 @@ struct Client {
     int colors[NET_COLORS];
     int user = 0;                       // the account, 0 for a guest
     double chatTimes[5] = {0, 0, 0, 0, 0};     // when the last messages were sent
+    std::vector<unsigned char> guiSent;         // their screen GUI as last sent
+    unsigned guiSerial = 0;
+    double lastClick = 0;
 
     bool hasUdp = false, hasState = false;
     sockaddr_in udp;
@@ -291,6 +294,21 @@ static void handleFrame(Client *c, int type, const unsigned char *p, size_t n) {
             simChatted(c->id, text);
             break;
         }
+        case NET_CLICK: {
+            unsigned serial = r.u16();
+            unsigned element = r.u8();
+            double t = now();
+            if (!r.ok || c->stage != STAGE_PLAYING || serial != c->guiSerial || t - c->lastClick < 0.1) break;
+            c->lastClick = t;
+            // The list is made again so a button that has gone since is not used
+            std::vector<GuiElem> list;
+            simGui(c->id, list);
+            NetWriter w;
+            guiWrite(w, list);
+            if (w.data == c->guiSent && element < list.size() &&
+                (list[element].kind == GUI_BUTTON || list[element].kind == GUI_IMAGEBUTTON)) simClick(list[element].node);
+            break;
+        }
         case NET_RESET:
             if (c->stage == STAGE_PLAYING) simReset(c->id);
             break;
@@ -414,6 +432,25 @@ static void sendSnapshots(int udp, double start) {
         }
         w.data[countAt] = (unsigned char)count;
         sendto(udp, w.data.data(), w.data.size(), 0, (sockaddr *)&to->udp, sizeof(to->udp));
+    }
+}
+
+// Each player's screen GUI, whenever it has changed.
+static void sendGui() {
+    for (size_t i = 0; i < clients.size(); i++) {
+        Client *c = clients[i];
+        if (c->stage != STAGE_PLAYING || c->drop || !simFindPlayer(c->id)) continue;
+        std::vector<GuiElem> list;
+        simGui(c->id, list);
+        NetWriter body;
+        guiWrite(body, list);
+        if (body.data == c->guiSent || (list.empty() && c->guiSent.empty())) continue;
+        c->guiSent = body.data;
+        c->guiSerial = (c->guiSerial + 1) & 0xFFFF;
+        NetWriter w;
+        w.u16(c->guiSerial);
+        w.bytes(body.data.data(), body.data.size());
+        send(c, NET_GUI, w);
     }
 }
 
@@ -620,6 +657,8 @@ int main(int argc, char **argv) {
              place.size() / 1048576.0, port, maxPlayers);
     logLine("Serving %s", info);
 
+    double nextGui = 0;
+
     double start = now(), nextSnapshot = start, nextSim = start, nextChanges = start, nextBodies = start;
     bool profile = getenv("OB_PROFILE") != nullptr;
     double busy = 0, worst = 0, reportAt = start + 5;
@@ -650,6 +689,7 @@ int main(int argc, char **argv) {
             double work = now();
             simStep(1.0f / simRate);
             sendSelf();
+            if (t >= nextGui) { nextGui = t + 0.1; sendGui(); }
             if (!simSoundsOut.empty()) {
                 for (size_t i = 0; i < clients.size(); i++)
                     if (clients[i]->stage == STAGE_PLAYING && !clients[i]->drop)

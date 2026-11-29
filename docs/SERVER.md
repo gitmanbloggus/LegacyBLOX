@@ -143,7 +143,7 @@ On a phone, large moving assemblies are not simulated while online: they follow 
 
 ## Protocol
 
-See `C_Engine/CoreEngine/Net/protocol.h` and `replicate.h`. TCP carries joining, the place file,
+See `C_Engine/CoreEngine/Net/protocol.h` and `replicate.h`. TCP carries joining, each player's screen GUI and button taps, the place file,
 the player list and changes to the world; UDP on the same port carries character positions (15
 times a second) and moving assemblies. Other players are drawn 0.12 s in the past so their
 movement stays smooth.

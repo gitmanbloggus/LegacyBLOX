@@ -52,6 +52,7 @@ struct WaitingThread {
     int ref;            // registry reference that keeps the thread alive
     double wakeAt;      // game time
     double since;       // when it started waiting
+    Node *owner;        // its script: the thread ends if that leaves the game
 };
 
 struct Connection {
@@ -64,9 +65,10 @@ struct Connection {
 };
 
 enum ScriptEvent { EV_TOUCHED, EV_CHILD_ADDED, EV_CHILD_REMOVED, EV_CHANGED, EV_PLAYER_ADDED, EV_DIED, EV_CHATTED,
-                   EV_TOUCH_ENDED, EV_COUNT };
+                   EV_TOUCH_ENDED, EV_HIT, EV_CLICK, EV_MOUSE_DOWN, EV_MOUSE_UP, EV_COUNT };
 static const char *const scriptEventNames[EV_COUNT] = {"Touched", "ChildAdded", "ChildRemoved", "Changed", "PlayerAdded",
-                                                       "Died", "Chatted", "TouchEnded"};
+                                                       "Died", "Chatted", "TouchEnded", "Hit",
+                                                       "MouseButton1Click", "MouseButton1Down", "MouseButton1Up"};
 
 struct ScriptRuntime {
     lua_State *L = nullptr;
@@ -77,6 +79,8 @@ struct ScriptRuntime {
     std::unordered_map<Node*, std::vector<int> > connectionsByNode;   // indexes into connections
     int nextConnection = 1;
     int scriptsRun = 0, errors = 0;
+    bool running = false;           // this game runs the place's scripts (not online)
+    std::vector<ScriptNode*> starting;      // arrived since, to be started
 };
 
 static ScriptRuntime scripts;
@@ -438,6 +442,12 @@ static int color3New(lua_State *L) {
     lua_setmetatable(L, -2);
     return 1;
 }
+static void pushColor3(lua_State *L, const float c[3]) {
+    LColor3 *u = (LColor3 *)lua_newuserdata(L, sizeof(LColor3));
+    u->r = c[0]; u->g = c[1]; u->b = c[2];
+    luaL_getmetatable(L, MT_COLOR3);
+    lua_setmetatable(L, -2);
+}
 static int color3Index(lua_State *L) {
     LColor3 *c = (LColor3 *)luaL_checkudata(L, 1, MT_COLOR3);
     const char *k = luaL_checkstring(L, 2);
@@ -478,14 +488,14 @@ static Node *toInstance(lua_State *L, int i) {
     return *(Node **)p;
 }
 
-enum NodeKind { K_NODE, K_PART, K_SCRIPT, K_TEXT, K_VALUE, K_HUMANOID, K_PLAYER, K_SOUND };
+enum NodeKind { K_NODE, K_PART, K_SCRIPT, K_TEXT, K_VALUE, K_HUMANOID, K_PLAYER, K_SOUND, K_GUI };
 // The class, worked out once per object (dynamic_cast is slow on the N900's ARM)
 static inline int nodeKind(Node *n) {
     if (n->scriptKind < 0) {
         n->scriptKind = dynamic_cast<Part*>(n) ? K_PART : dynamic_cast<ScriptNode*>(n) ? K_SCRIPT :
                         dynamic_cast<TextNode*>(n) ? K_TEXT : dynamic_cast<ValueNode*>(n) ? K_VALUE :
                         dynamic_cast<HumanoidNode*>(n) ? K_HUMANOID : dynamic_cast<PlayerNode*>(n) ? K_PLAYER :
-                        dynamic_cast<SoundNode*>(n) ? K_SOUND : K_NODE;
+                        dynamic_cast<SoundNode*>(n) ? K_SOUND : dynamic_cast<GuiNode*>(n) ? K_GUI : K_NODE;
     }
     return n->scriptKind;
 }
@@ -494,6 +504,18 @@ static const char *className(Node *n) { return n->type[0] ? n->type : "Instance"
 
 static void fireEvent(Node *n, int event, Node *arg);
 static void fireEventString(Node *n, int event, const char *arg);
+
+// Scripts run in the Workspace, and in a player's PlayerGui.
+static bool scriptRunsThere(Node *n) {
+    for (; n; n = n->parent)
+        if (n == scripts.workspace || (!strcmp(n->type, "PlayerGui") && n->parent && n->parent->parent == scripts.players)) return true;
+    return false;
+}
+static void scriptQueueScripts(Node *n) {
+    if (ScriptNode *s = dynamic_cast<ScriptNode*>(n))
+        if (!s->started && !s->disabled && !s->source.empty()) scripts.starting.push_back(s);
+    for (size_t i = 0; i < n->children.size(); i++) scriptQueueScripts(n->children[i]);
+}
 
 static void setParent(Node *n, Node *newParent) {
     Node *old = n->parent;
@@ -508,6 +530,7 @@ static void setParent(Node *n, Node *newParent) {
     markDirty(n);
     if (!was && is && scriptOnExplosion)
         if (ExplosionNode *e = dynamic_cast<ExplosionNode*>(n)) scriptOnExplosion(e);
+    if (scripts.running && newParent && scriptRunsThere(n)) scriptQueueScripts(n);
     if (old) fireEvent(old, EV_CHILD_REMOVED, n);
     if (newParent) fireEvent(newParent, EV_CHILD_ADDED, n);
     fireEventString(n, EV_CHANGED, "Parent");
@@ -690,6 +713,9 @@ static int soundCall(lua_State *L, bool play) {
 static int mPlay(lua_State *L) { return soundCall(L, true); }
 static int mStop(lua_State *L) { return soundCall(L, false); }
 
+#include "world.h"
+#include "gui.h"
+
 static const struct { const char *name; lua_CFunction fn; } instanceMethods[] = {
     {"Play", mPlay}, {"play", mPlay}, {"Stop", mStop}, {"stop", mStop}, {"Pause", mStop}, {"pause", mStop},
     {"GetChildren", mGetChildren}, {"FindFirstChild", mFindFirstChild}, {"Remove", mRemove}, {"Destroy", mRemove},
@@ -699,6 +725,9 @@ static const struct { const char *name; lua_CFunction fn; } instanceMethods[] = 
     {"GetService", mGetService}, {"service", mGetService}, {"GetPlayers", mGetPlayers}, {"AddItem", mDebrisAddItem},
     {"MoveTo", mMoveTo}, {"SaveNumber", mSaveValue}, {"SaveString", mSaveValue}, {"SaveBoolean", mSaveValue},
     {"LoadNumber", mLoadNumber}, {"LoadString", mLoadString}, {"LoadBoolean", mLoadBoolean},
+    {"FindPartsInRegion3", mFindPartsInRegion3}, {"FindPartsInRegion3WithIgnoreList", mFindPartsInRegion3},
+    {"FindPartOnRay", mFindPartOnRay}, {"FindPartOnRayWithIgnoreList", mFindPartOnRay}, {"findPartOnRay", mFindPartOnRay},
+    {"GetMass", mGetMass}, {"getMass", mGetMass},
     {"WaitForDataReady", mWaitForDataReady}, {"AwardBadge", mAwardBadge}, {"UserHasBadge", mUserHasBadge},
     {nullptr, nullptr}};
 
@@ -786,13 +815,64 @@ static void fireEventWith(Node *n, int event, PushArg pushArg) {
         int ref = luaL_ref(scripts.L, LUA_REGISTRYINDEX);
         lua_rawgeti(th, LUA_REGISTRYINDEX, c.funcRef);
         pushArg(th);
-        resumeThread(th, 1, scriptEventNames[event]);
+        resumeThread(th, lua_gettop(th) - 1, scriptEventNames[event]);
         luaL_unref(scripts.L, LUA_REGISTRYINDEX, ref);
     }
 }
 static void fireEvent(Node *n, int event, Node *arg) { fireEventWith(n, event, [&](lua_State *th) { pushInstance(th, arg); }); }
 static void fireEventString(Node *n, int event, const char *arg) {
     fireEventWith(n, event, [&](lua_State *th) { lua_pushstring(th, arg); });
+}
+// Explosion.Hit(part, distance)
+static void fireEventHit(Node *n, Node *part, double distance) {
+    fireEventWith(n, EV_HIT, [&](lua_State *th) { pushInstance(th, part); lua_pushnumber(th, distance); });
+}
+
+// Touched for parts in flight (a meteor): what each moving part with a handler
+// has run into since it was last looked at. The character's touches come from
+// the character code.
+static void scriptTouchSweep() {
+    static std::unordered_map<Node*, std::vector<Part*> > before;
+    static Node *world = nullptr;
+    if (world != scripts.workspace) { before.clear(); world = scripts.workspace; }
+    std::vector<Part*> movers;
+    for (size_t i = 0; i < scripts.connections.size(); i++) {
+        const Connection &c = scripts.connections[i];
+        if (!c.connected || c.event != EV_TOUCHED || nodeKind(c.node) != K_PART) continue;
+        Part *p = static_cast<Part*>(c.node);
+        if (p->anchored || !inWorld(p)) continue;
+        Body *b = p->simulated && !p->scriptDynamic ? physicsBodyOf(p) : nullptr;
+        if (b && !b->asleep && v3len(b->vel) > 2.0f && std::find(movers.begin(), movers.end(), p) == movers.end())
+            movers.push_back(p);
+    }
+    for (size_t i = 0; i < movers.size() && i < 16; i++) {
+        Part *p = movers[i];
+        const float *m = &p->cf.R00, *at = &p->cf.X, *s = &p->scale.x;
+        float lo[3], hi[3];
+        for (int k = 0; k < 3; k++) {
+            float e = (fabsf(m[k * 3] * s[0]) + fabsf(m[k * 3 + 1] * s[1]) + fabsf(m[k * 3 + 2] * s[2])) * 0.5f + 0.5f;
+            lo[k] = at[k] - e; hi[k] = at[k] + e;
+        }
+        const std::vector<ScriptPartBox> &boxes = scriptPartBoxes();
+        std::vector<Part*> now;
+        for (size_t j = 0; j < boxes.size() && now.size() < 8; j++) {
+            const ScriptPartBox &b = boxes[j];
+            if (b.part == p || b.lo[0] > hi[0] || b.hi[0] < lo[0] || b.lo[2] > hi[2] || b.hi[2] < lo[2] ||
+                b.lo[1] > hi[1] || b.hi[1] < lo[1] || !inWorld(b.part)) continue;
+            now.push_back(b.part);
+        }
+        std::vector<Part*> &was = before[p];
+        for (size_t j = 0; j < now.size(); j++)
+            if (std::find(was.begin(), was.end(), now[j]) == was.end()) fireEvent(p, EV_TOUCHED, now[j]);
+        was.swap(now);
+    }
+}
+
+// The player used one of their GUI buttons
+static void scriptClick(Node *n) {
+    fireEventWith(n, EV_MOUSE_DOWN, [](lua_State *) {});
+    fireEventWith(n, EV_MOUSE_UP, [](lua_State *) {});
+    fireEventWith(n, EV_CLICK, [](lua_State *) {});
 }
 
 // Members: every name scripts can index is looked up once in a hash table
@@ -801,7 +881,7 @@ enum PropId {
     P_TRANSPARENCY, P_REFLECTANCE, P_ANCHORED, P_CANCOLLIDE, P_LOCKED, P_VELOCITY, P_ROTVELOCITY,
     P_SURFACE, P_DISABLED, P_TEXT, P_VALUE, P_HEALTH, P_MAXHEALTH, P_WALKSPEED, P_CHARACTER,
     P_DATAREADY, P_USERID, P_LOCALPLAYER, P_WORKSPACE, P_BLASTRADIUS, P_BLASTPRESSURE,
-    P_SOUNDID, P_VOLUME, P_LOOPED
+    P_SOUNDID, P_VOLUME, P_LOOPED, P_SHAPE, P_FORMFACTOR
 };
 enum MemberType { M_PROP, M_METHOD, M_EVENT };
 struct Member { int type, id; };
@@ -821,6 +901,7 @@ static const std::unordered_map<std::string, Member> &memberTable() {
         {"Character", P_CHARACTER}, {"DataReady", P_DATAREADY}, {"userId", P_USERID}, {"UserId", P_USERID},
         {"LocalPlayer", P_LOCALPLAYER}, {"Workspace", P_WORKSPACE}, {"BlastRadius", P_BLASTRADIUS},
         {"BlastPressure", P_BLASTPRESSURE}, {"SoundId", P_SOUNDID}, {"Volume", P_VOLUME}, {"Looped", P_LOOPED},
+        {"Shape", P_SHAPE}, {"shape", P_SHAPE}, {"FormFactor", P_FORMFACTOR}, {"formFactor", P_FORMFACTOR},
         {nullptr, 0}};
     for (int i = 0; props[i].name; i++) t[props[i].name] = Member{M_PROP, props[i].id};
     for (int i = 0; instanceMethods[i].name; i++) t[instanceMethods[i].name] = Member{M_METHOD, i};
@@ -869,6 +950,8 @@ static bool getProperty(lua_State *L, Node *n, int id) {
                 return true;
             }
             case P_SURFACE: lua_pushinteger(L, 0); return true;
+            case P_SHAPE: lua_pushstring(L, p->shape == SHAPE_BALL ? "Ball" : p->shape == SHAPE_CYLINDER ? "Cylinder" : "Block"); return true;
+            case P_FORMFACTOR: lua_pushstring(L, "Custom"); return true;
         }
         return false;
     }
@@ -934,13 +1017,20 @@ static bool setProperty(lua_State *L, Node *n, int id, const char *k) {
                 V3 to = v3((float)v->x, (float)v->y, (float)v->z);
                 Body *b = p->simulated && !p->scriptDynamic ? physicsBodyOf(p) : nullptr;
                 if (id == P_VELOCITY) { p->velocity.x = to.x; p->velocity.y = to.y; p->velocity.z = to.z; }
+                p->pushed = 150;
                 if (b) {
                     (id == P_VELOCITY ? b->vel : b->angVel) = to;
                     b->asleep = false; b->sleepTimer = b->restTimer = 0;
                 }
                 return true;
             }
-            case P_REFLECTANCE: case P_SURFACE:
+            case P_SHAPE: {
+                if (p->shape > SHAPE_CYLINDER) return true;     // wedges stay wedges
+                if (lua_type(L, 3) == LUA_TNUMBER) { int v = (int)lua_tonumber(L, 3); p->shape = v >= 0 && v <= 2 ? v : SHAPE_BLOCK; }
+                else { const char *v = luaL_checkstring(L, 3); p->shape = !strcmp(v, "Ball") ? SHAPE_BALL : !strcmp(v, "Cylinder") ? SHAPE_CYLINDER : SHAPE_BLOCK; }
+                break;
+            }
+            case P_REFLECTANCE: case P_SURFACE: case P_FORMFACTOR:
                 return true;     // not modelled yet: accepted, nothing changes, nothing to redraw
             default: return false;
         }
@@ -961,7 +1051,14 @@ static bool setProperty(lua_State *L, Node *n, int id, const char *k) {
         }
     }
     switch (kind) {
-        case K_SCRIPT: if (id == P_DISABLED) { static_cast<ScriptNode*>(n)->disabled = lua_toboolean(L, 3) != 0; return true; } break;
+        case K_SCRIPT:
+            if (id == P_DISABLED) {
+                ScriptNode *s = static_cast<ScriptNode*>(n);
+                s->disabled = lua_toboolean(L, 3) != 0;
+                if (scripts.running && !s->disabled && scriptRunsThere(s)) scriptQueueScripts(s);
+                return true;
+            }
+            break;
         case K_TEXT: if (id == P_TEXT) { static_cast<TextNode*>(n)->text = luaL_checkstring(L, 3); return true; } break;
         case K_SOUND: {
             SoundNode *s = static_cast<SoundNode*>(n);
@@ -999,6 +1096,7 @@ static bool setProperty(lua_State *L, Node *n, int id, const char *k) {
 
 // 2007 lookup order: property, method, event, child with that name.
 static int instIndexName(lua_State *L, Node *n, const char *k) {
+    if (nodeKind(n) == K_GUI && guiGet(L, static_cast<GuiNode*>(n), k)) return 1;
     if (const Member *m = findMember(k)) {
         if (m->type == M_PROP) {
             if (getProperty(L, n, m->id)) return 1;
@@ -1014,13 +1112,22 @@ static int instIndexName(lua_State *L, Node *n, const char *k) {
             return 1;
         }
     }
+    if (looseGet(L, n, k)) return 1;
     if (Node *c = findChildNamed(n, k)) { pushInstance(L, c); return 1; }
     return 0;
 }
 
 static bool instSetName(lua_State *L, Node *n, const char *k) {
+    if (nodeKind(n) == K_GUI && guiSet(L, static_cast<GuiNode*>(n), k)) { fireEventString(n, EV_CHANGED, k); return true; }
     const Member *m = findMember(k);
     return m && m->type == M_PROP && setProperty(L, n, m->id, k);
+}
+
+// Objects that aren't parts keep whatever else a script gives them.
+static bool instSetLoose(lua_State *L, Node *n, const char *k) {
+    if (nodeKind(n) == K_PART || !looseSet(L, n, k, 3)) return false;
+    fireEventString(n, EV_CHANGED, k);
+    return true;
 }
 
 static int instIndex(lua_State *L) {
@@ -1045,6 +1152,7 @@ static int instNewIndex(lua_State *L) {
         cap[0] = (char)(cap[0] - 'a' + 'A');
         if (instSetName(L, n, cap.c_str())) return 0;
     }
+    if (instSetLoose(L, n, k)) return 0;
     return luaL_error(L, "%s is not a valid member of %s", k, className(n));
 }
 
@@ -1075,6 +1183,7 @@ static int instanceNew(lua_State *L) {
     } else if (!strcmp(c, "Decal") || !strcmp(c, "Texture")) n = new Decal;
     else if (!strcmp(c, "Explosion")) n = new ExplosionNode;
     else if (!strcmp(c, "HopperBin")) n = new HopperNode;
+    else if (guiClassKind(c) >= 0) { GuiNode *g = new GuiNode; g->kind = guiClassKind(c); n = g; }
     else n = new Node;      // Model, Folder, Explosion, ... (behaviour comes later)
     snprintf(n->type, sizeof(n->type), "%s", c);
     snprintf(n->name, sizeof(n->name), "%s", c);
@@ -1121,6 +1230,10 @@ static void queueThread(lua_State *L, lua_State *thread, double delay) {
     if (delay < SCRIPT_MIN_WAIT) delay = SCRIPT_MIN_WAIT;
     w.wakeAt = scripts.time + delay;
     w.since = scripts.time;
+    lua_getfield(thread, LUA_GLOBALSINDEX, "script");
+    Node **owner = (Node **)lua_touserdata(thread, -1);
+    w.owner = owner ? *owner : nullptr;
+    lua_pop(thread, 1);
     scripts.waiting.push_back(w);
 }
 
@@ -1195,6 +1308,7 @@ static void scriptFindScripts(Node *n, std::vector<ScriptNode*> &out) {
 
 static void scriptStart(ScriptNode *s) {
     lua_State *L = scripts.L;
+    s->started = true;
     lua_State *th = lua_newthread(L);
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
     // Its own globals, falling back to the shared ones
@@ -1278,6 +1392,19 @@ static void scriptInit(Node *game, Node *workspace) {
     registerLib(L, "BrickColor", brickLib);
     registerLib(L, "Color3", colorLib);
     registerLib(L, "Instance", instLib);
+    static const luaL_Reg regionMeta[] = {{"__index", regionIndex}, {nullptr, nullptr}};
+    static const luaL_Reg rayMeta[] = {{"__index", rayIndex}, {nullptr, nullptr}};
+    registerMeta(L, MT_REGION3, regionMeta);
+    registerMeta(L, MT_RAY, rayMeta);
+    static const luaL_Reg regionLib[] = {{"new", regionNew}, {nullptr, nullptr}};
+    static const luaL_Reg rayLib[] = {{"new", rayNew}, {nullptr, nullptr}};
+    registerLib(L, "Region3", regionLib);
+    registerLib(L, "Ray", rayLib);
+    static const luaL_Reg udimMeta[] = {{"__index", udim2Index}, {nullptr, nullptr}};
+    registerMeta(L, MT_UDIM2, udimMeta);
+    static const luaL_Reg udimLib[] = {{"new", udim2New}, {nullptr, nullptr}};
+    registerLib(L, "UDim2", udimLib);
+    scriptBoxesOf = nullptr;
 
     lua_register(L, "print", luaPrint);
     lua_register(L, "tick", luaTick);
@@ -1303,6 +1430,7 @@ static void scriptInit(Node *game, Node *workspace) {
 // Run every enabled Script in Workspace.
 static void scriptRunAll() {
     if (!scripts.L || !scripts.workspace) return;
+    scripts.running = true;
     std::vector<ScriptNode*> list;
     scriptFindScripts(scripts.workspace, list);
     for (size_t i = 0; i < list.size(); i++)
@@ -1326,7 +1454,18 @@ static void scriptStep(double dt) {
             i++;
         }
     }
+    scriptTouchSweep();
+    std::vector<ScriptNode*> starting;
+    starting.swap(scripts.starting);
+    for (size_t i = 0; i < starting.size(); i++)
+        if (!starting[i]->started && !starting[i]->disabled && scriptRunsThere(starting[i])) scriptStart(starting[i]);
     for (size_t i = 0; i < due.size(); i++) {
+        // A script that has been taken out of the game (an old character's) is over
+        if (due[i].owner) {
+            Node *top = due[i].owner;
+            while (top->parent) top = top->parent;
+            if (top != scripts.game) { luaL_unref(scripts.L, LUA_REGISTRYINDEX, due[i].ref); continue; }
+        }
         if (platformTime() - start > SCRIPT_TIME_BUDGET) {
             scripts.waiting.push_back(due[i]);      // next frame
             continue;
