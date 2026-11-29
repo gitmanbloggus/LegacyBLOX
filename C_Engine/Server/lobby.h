@@ -15,6 +15,8 @@
 #ifndef _LOBBY_H_
 #define _LOBBY_H_
 
+#include "../CoreEngine/Net/web.h"
+#include <algorithm>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -73,9 +75,15 @@ struct Visitor {
     size_t pictureSent = 0;
     bool sent = false;              // redirected: close once it has gone out
     const char *drop = nullptr;
+    // A web connection (WebSocket, from a tunnel or proxy on this machine)
+    bool web = false, upgraded = false;
+    std::vector<unsigned char> webIn, wire;
+    int relay = -1;                 // the instance this one is passed on to
+    std::vector<unsigned char> up;  // waiting to go to it
 };
 
 struct Lobby {
+    int web = -1;                   // its listening socket
     std::vector<LobbyPlace> places;
     std::list<Instance> instances;
     std::vector<Visitor*> visitors;
@@ -612,6 +620,104 @@ static void lobbyFrames(Lobby &l, Visitor &v) {
     v.in.erase(v.in.begin(), v.in.begin() + pos);
 }
 
+// A web visitor's first words: "GET path" asking for a WebSocket.
+static void lobbyUpgrade(Lobby &l, Visitor &v) {
+    static const char ending[] = "\r\n\r\n";
+    std::vector<unsigned char>::iterator end = std::search(v.webIn.begin(), v.webIn.end(), ending, ending + 4);
+    if (end == v.webIn.end()) { if (v.webIn.size() > WS_MAX_HEAD) v.drop = "bad request"; return; }
+    std::string head(v.webIn.begin(), end + 2);
+    v.webIn.erase(v.webIn.begin(), end + 4);
+    std::string key = wsHeader(head, "Sec-WebSocket-Key");
+    size_t space = head.find(' ', 4);
+    if (head.compare(0, 4, "GET ") || space == std::string::npos || key.empty() || key.size() > 64 ||
+        strcasecmp(wsHeader(head, "Upgrade").c_str(), "websocket")) {
+        static const char sorry[] = "HTTP/1.1 426 Upgrade Required\r\nContent-Length: 31\r\nConnection: close\r\n\r\n"
+                                    "This is a LegacyBLOX server.\r\n\r\n";
+        v.wire.insert(v.wire.end(), sorry, sorry + sizeof(sorry) - 1);
+        v.sent = true;
+        return;
+    }
+    std::string path = head.substr(4, space - 4);
+    // Who it really is, as the tunnel says; only believed from this machine
+    in_addr real;
+    if ((ntohl(v.address.s_addr) >> 24) == 127) {
+        std::string from = wsHeader(head, "CF-Connecting-IP");
+        if (!from.empty() && inet_pton(AF_INET, from.c_str(), &real) == 1) v.address = real;
+        else if (!from.empty()) v.address.s_addr = htonl(0x0A000000u | (netHash((const unsigned char *)from.data(), from.size()) & 0xFFFFFF));
+    }
+    int same = 0;
+    for (size_t i = 0; i < l.visitors.size(); i++)
+        if (l.visitors[i]->address.s_addr == v.address.s_addr) same++;
+    if (same > MAX_PER_ADDRESS) { v.drop = "too many connections"; return; }
+    if (path.compare(0, 10, "/instance/") == 0) {
+        Instance *i = lobbyByPort(l, atoi(path.c_str() + 10));
+        if (!i || !i->ready) { v.drop = "no such server"; return; }
+        sockaddr_in to;
+        memset(&to, 0, sizeof(to));
+        to.sin_family = AF_INET;
+        to.sin_port = htons(i->port);
+        to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (l.bind) inet_pton(AF_INET, l.bind, &to.sin_addr);
+        v.relay = socket(AF_INET, SOCK_STREAM, 0);
+        if (v.relay < 0) { v.drop = "no socket"; return; }
+        setNonBlocking(v.relay);
+        fcntl(v.relay, F_SETFD, FD_CLOEXEC);
+        if (connect(v.relay, (sockaddr *)&to, sizeof(to)) && errno != EINPROGRESS) { v.drop = "can't reach that server"; return; }
+    }
+    std::string answer = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+                         wsAccept(key) + "\r\n\r\n";
+    v.wire.insert(v.wire.end(), answer.begin(), answer.end());
+    v.upgraded = true;
+}
+
+// Read what a web visitor has sent, and what its instance has for it.
+static void lobbyWebReceive(Lobby &l, Visitor &v, double t) {
+    unsigned char buf[4096];
+    for (int reads = 0; reads < 16 && !v.drop && v.up.size() < 64 * 1024; reads++) {
+        ssize_t n = recv(v.fd, buf, sizeof(buf), 0);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) v.drop = "left";
+        if (n <= 0) break;
+        v.webIn.insert(v.webIn.end(), buf, buf + n);
+        v.heard = t;
+        if (!v.upgraded && !v.sent) lobbyUpgrade(l, v);
+        if (v.upgraded && !v.drop) {
+            std::vector<unsigned char> ping;
+            int got = wsDecode(v.webIn, v.relay >= 0 ? v.up : v.in, ping, true);
+            if (got) v.drop = got > 0 ? "left" : "bad data";
+            if (!ping.empty() && v.wire.size() < 64 * 1024) wsEncode(v.wire, 10, ping.data(), ping.size(), nullptr);
+            if (v.relay < 0) lobbyFrames(l, v);
+        }
+    }
+    if (v.relay < 0 || v.drop) return;
+    while (!v.up.empty()) {
+        ssize_t n = send(v.relay, v.up.data(), v.up.size(), MSG_NOSIGNAL);
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR && errno != ENOTCONN) v.drop = "that server closed";
+        if (n <= 0) break;
+        v.up.erase(v.up.begin(), v.up.begin() + n);
+    }
+    // Only as much as the player is keeping up with: the instance holds the rest
+    for (int reads = 0; reads < 32 && !v.drop && v.wire.size() < 128 * 1024; reads++) {
+        ssize_t n = recv(v.relay, buf, sizeof(buf), 0);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR && errno != ENOTCONN))
+            v.drop = "that server closed";
+        if (n <= 0) break;
+        wsEncode(v.wire, 2, buf, (size_t)n, nullptr);
+    }
+}
+
+static void lobbyWebTransmit(Visitor &v) {
+    if (v.upgraded && !v.out.empty() && v.wire.size() < 64 * 1024) {
+        wsEncode(v.wire, 2, v.out.data(), v.out.size(), nullptr);
+        v.out.clear();
+    }
+    while (!v.wire.empty()) {
+        ssize_t n = send(v.fd, v.wire.data(), v.wire.size(), MSG_NOSIGNAL);
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) v.drop = "left";
+        if (n <= 0) break;
+        v.wire.erase(v.wire.begin(), v.wire.begin() + n);
+    }
+}
+
 static int lobbyRun(Lobby &l, int listener) {
     double nextPing = 0;
     while (!stopping) {
@@ -619,7 +725,7 @@ static int lobbyRun(Lobby &l, int listener) {
         pollfd first = {listener, POLLIN, 0};
         fds.push_back(first);
         for (size_t i = 0; i < l.visitors.size(); i++) {
-            bool more = !l.visitors[i]->out.empty() || l.visitors[i]->picture >= 0;
+            bool more = !l.visitors[i]->out.empty() || !l.visitors[i]->wire.empty() || l.visitors[i]->picture >= 0;
             pollfd p = {l.visitors[i]->fd, (short)(POLLIN | (more ? POLLOUT : 0)), 0};
             fds.push_back(p);
         }
@@ -629,10 +735,18 @@ static int lobbyRun(Lobby &l, int listener) {
         }
         for (std::list<ApiCall>::iterator c = apiCalls.begin(); c != apiCalls.end(); ++c)
             if (c->pid) { pollfd p = {c->out, POLLIN, 0}; fds.push_back(p); }
+        if (l.web >= 0) { pollfd p = {l.web, POLLIN, 0}; fds.push_back(p); }
+        for (size_t i = 0; i < l.visitors.size(); i++) {
+            Visitor &v = *l.visitors[i];
+            if (v.relay < 0) continue;
+            pollfd p = {v.relay, (short)((v.wire.size() < 128 * 1024 ? POLLIN : 0) | (v.up.empty() ? 0 : POLLOUT)), 0};
+            fds.push_back(p);
+        }
         if (poll(fds.data(), fds.size(), apiCalls.empty() ? 200 : 20) < 0 && errno != EINTR) break;
         double t = now();
         for (size_t i = 0; i < l.visitors.size(); i++) {
             Visitor &v = *l.visitors[i];
+            if (v.web) { lobbyWebReceive(l, v, t); continue; }
             if (fds[i + 1].revents & (POLLIN | POLLOUT | POLLERR | POLLHUP)) {
                 int ready = tlsHandshake(v.tls);
                 if (ready < 0) v.drop = "no secure connection";
@@ -668,6 +782,24 @@ static int lobbyRun(Lobby &l, int listener) {
                 l.visitors.push_back(v);
             }
         }
+        if (l.web >= 0) {
+            sockaddr_in from;
+            socklen_t len = sizeof(from);
+            int fd = accept(l.web, (sockaddr *)&from, &len);
+            // (all may come from the tunnel's address: who they are is known at the upgrade)
+            if (fd >= 0 && l.visitors.size() >= MAX_CONNECTIONS) close(fd);
+            else if (fd >= 0) {
+                setNonBlocking(fd);
+                fcntl(fd, F_SETFD, FD_CLOEXEC);
+                Visitor *v = new Visitor;
+                v->fd = fd;
+                v->web = true;
+                v->serial = ++l.serial;
+                v->address = from.sin_addr;
+                v->connected = v->heard = t;
+                l.visitors.push_back(v);
+            }
+        }
         lobbyReports(l);
         apiStep(l);
         lobbyMatch(l);
@@ -676,8 +808,9 @@ static int lobbyRun(Lobby &l, int listener) {
         for (size_t i = 0; i < l.visitors.size();) {
             Visitor &v = *l.visitors[i];
             if (!v.drop) {
-                if (!v.hello && t - v.connected > HELLO_TIMEOUT) v.drop = "no hello";
-                else if (t - v.heard > LOBBY_QUIET_LIMIT || (v.sent && v.out.empty() && t > v.nextList)) v.drop = "done";
+                if (v.relay >= 0) { if (t - v.heard > LOBBY_QUIET_LIMIT) v.drop = "done"; }
+                else if (!v.hello && t - v.connected > HELLO_TIMEOUT) v.drop = "no hello";
+                else if (t - v.heard > LOBBY_QUIET_LIMIT || (v.sent && v.out.empty() && v.wire.empty() && t > v.nextList)) v.drop = "done";
                 else if (v.hello && !v.sent) {
                     if (ping) { NetWriter w; w.u32(0); netFrame(v.out, NET_PING, w); }
                     if (t >= v.nextList) { lobbyList(l, v); lobbyDetails(l, v); v.nextList = t + 3; }
@@ -685,7 +818,8 @@ static int lobbyRun(Lobby &l, int listener) {
                 }
                 if (v.out.size() > 256 * 1024) v.drop = "not receiving";
             }
-            while (v.tls->connected && !v.out.empty()) {
+            if (v.web && !v.drop) lobbyWebTransmit(v);
+            while (v.tls && v.tls->connected && !v.out.empty()) {
                 int n = tlsWrite(v.tls, v.out.data(), v.out.size());
                 if (n < 0) v.drop = "left";
                 if (n <= 0) break;
@@ -694,6 +828,7 @@ static int lobbyRun(Lobby &l, int listener) {
             if (v.drop) {
                 tlsClose(v.tls);
                 close(v.fd);
+                if (v.relay >= 0) close(v.relay);
                 delete l.visitors[i];
                 l.visitors.erase(l.visitors.begin() + i);
             } else {

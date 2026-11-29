@@ -20,6 +20,7 @@ LegacyBLOX is a fan project. It is not made or endorsed by Roblox.
 - LegacyBLOX Editor, an early place editor app for tablets of 7" and up, with block-based scripting
   ([docs/EDITOR.md](docs/EDITOR.md)).
 - Accounts on each server, with profiles, friends and blocking; guests can play too
+- Servers can be reached through a web tunnel (`wss://`, see [docs/SERVER.md](docs/SERVER.md))
   ([docs/SERVER.md](docs/SERVER.md)).
 - Sound, chat, explosions, fire, smoke and sparkles, and characters that fall apart.
 - Avatar editor: body colours, face and player name.

@@ -22,6 +22,8 @@ Makefiles/build_server/legacyblox-server MyPlace.rbxl        # or just some file
 | `--max-instances N` | run at most this many instances (default 8) |
 | `--empty-close N` | close an instance left empty for N seconds (default 60) |
 | `--bind ADDRESS` | listen on one address only, for example `127.0.0.1` |
+| `--web-port N` | also take WebSocket connections, for a web tunnel (default off) |
+| `--web-bind ADDRESS` | where those are taken (default `127.0.0.1`) |
 | `--sync-rate N` | times a second moving parts are sent (default 5) |
 | `--sim-rate N` | times a second the world is simulated (default 30) |
 
@@ -72,6 +74,25 @@ For testing, `OB_JOIN=address` shows a server's places as soon as the game start
 On your home network, use the server computer's local address. From elsewhere, forward the port
 and the next `--max-instances` ports (TCP and UDP) on your router, and allow them through the
 computer's firewall.
+
+## Playing over the internet with a Cloudflare tunnel
+
+A tunnel carries web traffic from a name on your domain to the server, without opening ports on your
+router or showing your home address. Players add the server as `wss://that.name`; direct addresses
+keep working at home.
+
+1. Run the server with `--web-port 53600`. It takes WebSocket connections there from the same
+   machine only.
+2. Install `cloudflared` on that machine (Cloudflare's package repository has Debian arm64 builds).
+3. In the Cloudflare dashboard, under Zero Trust > Networks > Tunnels, create a tunnel and run the
+   install command it shows on the server.
+4. Give the tunnel a published application route: your name (for example `play.example.com`),
+   service type HTTP, URL `localhost:53600`.
+
+The game checks Cloudflare's certificate against the root certificates built into it
+(`CoreEngine/Net/roots.h`), so the device's date must be right. The server believes Cloudflare's
+`CF-Connecting-IP` header (for its per-person limits) only from its own machine. Movement goes
+inside the connection instead of by UDP, so it lags more than a direct connection on a poor network.
 
 ## Accounts, friends and profiles
 

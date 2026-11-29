@@ -30,6 +30,11 @@
     to the port of an instance running the place, with a ticket (ticket.h), or
     with SORRY. The game then joins the instance as above, without TLS, giving
     the ticket at the end of its HELLO (starting one first if need be).
+
+    Over the web (wss://, web.h) the same frames travel in WebSocket messages on
+    the lobby's web port, which a proxy such as a Cloudflare tunnel reaches:
+    path "/" is the lobby, "/instance/PORT" is passed on to that instance. UP
+    and DOWN frames carry what would have gone by UDP.
 */
 
 #ifndef _NET_PROTOCOL_H_
@@ -74,6 +79,7 @@ enum NetMessage {
     NET_WANT_PICTURE, // u8 place (lobby)
     NET_API,        // u16 request, then its tab-separated line (accounts, lobby)
     NET_CLICK,      // u16 which GUI list, u8 element: I tapped that button
+    NET_UP,         // what a direct connection sends by UDP (a web connection has none)
     // server to client
     NET_WELCOME = 32, NET_REJECT, NET_PLACE, NET_JOIN, NET_LEAVE, NET_PING,
     NET_WORLD,      // changes to the world (replicate.h)
@@ -91,6 +97,7 @@ enum NetMessage {
     NET_SORRY,      // why a PICK failed; the lobby connection stays (lobby)
     NET_API_REPLY,  // u16 request, u8 more to come, text (accounts, lobby)
     NET_GUI,        // u16 which list, then your GUI (guiwire.h)
+    NET_DOWN,       // what a direct connection receives by UDP
     // UDP
     NET_STATE = 64, NET_SNAPSHOT, NET_BODIES,
 };

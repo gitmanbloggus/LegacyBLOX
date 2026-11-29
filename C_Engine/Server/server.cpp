@@ -11,6 +11,8 @@
         --max-instances N a lobby runs at most this many servers (default 8)
         --empty-close N   a lobby closes a server left empty this many seconds (60)
         --bind ADDRESS    listen on one address only (default: all)
+        --web-port N      also take WebSocket connections, for a web tunnel (default: off)
+        --web-bind ADDRESS  where those are taken (default 127.0.0.1)
         --sync-rate N     times a second the moving parts are sent (default 5)
         --sim-rate N      times a second the world is simulated (default 30)
 
@@ -110,6 +112,7 @@ struct Client {
 
     bool hasUdp = false, hasState = false;
     sockaddr_in udp;
+    bool tunnelled = false;         // a web connection: no UDP, UP and DOWN frames
     uint32_t stateSeq = 0;
     NetCharState state;
 
@@ -310,6 +313,19 @@ static void handleFrame(Client *c, int type, const unsigned char *p, size_t n) {
                  list[element].kind == GUI_TOOL || list[element].kind == GUI_TOOL_ON)) simClick(c->id, list[element].node);
             break;
         }
+        case NET_UP: {
+            if (r.u8() != NET_STATE) break;
+            uint64_t token = r.u64();
+            uint32_t seq = r.u32();
+            NetCharState s;
+            if (token != c->token || !netReadState(r, s) || c->stage == STAGE_HELLO ||
+                (c->hasState && (int32_t)(seq - c->stateSeq) <= 0)) break;
+            c->tunnelled = c->hasUdp = c->hasState = true;
+            c->stateSeq = seq;
+            c->state = s;
+            if (c->stage == STAGE_PLAYING) simPlayerState(c->id, s);
+            break;
+        }
         case NET_RESET:
             if (c->stage == STAGE_PLAYING) simReset(c->id);
             break;
@@ -372,7 +388,9 @@ static void acceptClient(int listener) {
     int same = 0;
     for (size_t i = 0; i < clients.size(); i++)
         if (clients[i]->address.s_addr == from.sin_addr.s_addr) same++;
-    if (clients.size() >= MAX_CONNECTIONS || same >= MAX_PER_ADDRESS) { close(fd); return; }
+    // (the lobby passes web players on from this machine, and counts them itself)
+    bool passedOn = !ticketKey.empty() && (ntohl(from.sin_addr.s_addr) >> 24) == 127;
+    if (clients.size() >= MAX_CONNECTIONS || (same >= MAX_PER_ADDRESS && !passedOn)) { close(fd); return; }
     setNonBlocking(fd);
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -381,6 +399,13 @@ static void acceptClient(int listener) {
     c->address = from.sin_addr;
     c->connected = c->heard = now();
     clients.push_back(c);
+}
+
+// A packet for a player: by UDP, or inside their connection (left out while
+// that is behind, as only the newest matters)
+static void sendPacket(int udp, Client *c, const NetWriter &w) {
+    if (!c->tunnelled) sendto(udp, w.data.data(), w.data.size(), 0, (sockaddr *)&c->udp, sizeof(c->udp));
+    else if (c->out.size() < 24 * 1024) send(c, NET_DOWN, w);
 }
 
 static void readUdp(int udp) {
@@ -432,7 +457,7 @@ static void sendSnapshots(int udp, double start) {
             count++;
         }
         w.data[countAt] = (unsigned char)count;
-        sendto(udp, w.data.data(), w.data.size(), 0, (sockaddr *)&to->udp, sizeof(to->udp));
+        sendPacket(udp, to, w);
     }
 }
 
@@ -491,7 +516,7 @@ static void sendBodies(int udp, double start) {
         for (size_t i = 0; i < clients.size(); i++) {
             Client *c = clients[i];
             if (c->stage == STAGE_PLAYING && c->hasUdp)
-                sendto(udp, w.data.data(), w.data.size(), 0, (sockaddr *)&c->udp, sizeof(c->udp));
+                sendPacket(udp, c, w);
         }
     }
 }
@@ -555,7 +580,7 @@ static std::string besideProgram(const char *relative) {
 
 static int usage() {
     fprintf(stderr, "Usage: legacyblox-server [--name TEXT] [--port N] [--max-players N] [--max-instances N] [--empty-close SECONDS]\n"
-                    "                       [--bind ADDRESS] [--sync-rate N] [--sim-rate N] place.rbxl | folder ...\n");
+                    "                       [--bind ADDRESS] [--web-port N] [--web-bind ADDRESS] [--sync-rate N] [--sim-rate N] place.rbxl | folder ...\n");
     return 2;
 }
 
@@ -567,6 +592,8 @@ int main(int argc, char **argv) {
     const char *serverName = nullptr, *dataDir = "legacyblox-data", *phpDir = nullptr;
     int maxInstances = 8;
     double emptyClose = LOBBY_EMPTY_CLOSE;
+    int webPort = 0;
+    const char *webBind = "127.0.0.1";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--name") && i + 1 < argc) serverName = argv[++i];
@@ -578,6 +605,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--sim-rate") && i + 1 < argc) simRate = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-instances") && i + 1 < argc) maxInstances = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--empty-close") && i + 1 < argc) emptyClose = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--web-port") && i + 1 < argc) webPort = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--web-bind") && i + 1 < argc) webBind = argv[++i];
         else if (!strcmp(argv[i], "--instance")) instance = true;       // started by a lobby
         else if (argv[i][0] != '-') paths.push_back(argv[i]);
         else return usage();
@@ -643,6 +672,21 @@ int main(int argc, char **argv) {
                  l.places.size() == 1 ? "" : "s", port, maxInstances, maxPlayers);
         logLine("Lobby: %s", info);
         for (size_t i = 0; i < l.places.size(); i++) logLine("  %s", l.places[i].name.c_str());
+        if (webPort) {
+            sockaddr_in at;
+            memset(&at, 0, sizeof(at));
+            at.sin_family = AF_INET;
+            at.sin_port = htons(webPort);
+            if (webPort > 65535 || inet_pton(AF_INET, webBind, &at.sin_addr) != 1) return usage();
+            l.web = socket(AF_INET, SOCK_STREAM, 0);
+            setsockopt(l.web, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            if (l.web < 0 || bind(l.web, (sockaddr *)&at, sizeof(at)) || listen(l.web, 8)) { perror("Can't listen for the web"); return 1; }
+            setNonBlocking(l.web);
+            fcntl(l.web, F_SETFD, FD_CLOEXEC);
+            char number[16];
+            snprintf(number, sizeof(number), "%d", webPort);
+            logLine("Web (WebSocket) connections on %s port %s, for a tunnel or proxy", webBind, number);
+        }
         return lobbyRun(l, listener);
     }
     // For the lobby that started us: ready, and later how many are playing

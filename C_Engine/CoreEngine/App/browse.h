@@ -521,8 +521,22 @@ static void browseAddScreen() {
     browseBackground(150);
     float kw0 = 480 * s, x = w * 0.5f - kw0 * 0.5f, y = 66 * s;
     uiText(w * 0.5f, 18 * s, 32 * s, "Add a server", UI_TEXT, UI_CENTER);
-    uiRect(x, y, kw0, 52 * s, uiRGBA(0, 0, 0, 170));
-    std::string label = browse.address.empty() ? "its address, e.g. 192.168.1.10" : browse.address + "_";
+    // The keys below do for an address in numbers; tap the box to type a name
+    static UiField typed;
+    if (uiTyping == &typed) {
+        std::string clean;
+        for (size_t i = 0; i < typed.text.size() && clean.size() < ADDRESS_MAX; i++)
+            if (appAddressChar(typed.text[i])) clean += typed.text[i];
+        browse.address = clean;
+    }
+    if (uiButton(x, y, kw0, 52 * s, "", false, true)) {
+        typed.text = browse.address;
+        typed.most = ADDRESS_MAX;
+        appType(&typed);
+    }
+    if (typed.entered) { typed.entered = false; appStopTyping(); browse.addBack = false; browseAddServer(); return; }
+    uiRect(x, y, kw0, 52 * s, uiRGBA(0, 0, 0, uiTyping == &typed ? 220 : 170));
+    std::string label = browse.address.empty() ? "address (tap to type: wss://name)" : browse.address + "_";
     uiTextFit(w * 0.5f, y + 13 * s, 26 * s, label.c_str(), kw0 - 16 * s,
               browse.address.empty() ? UI_TEXT_DIM : UI_TEXT, UI_CENTER);
     y += 52 * s + 2 * gap;
@@ -537,6 +551,7 @@ static void browseAddScreen() {
     bool add = uiButton(x + 3 * (kw + gap), y + 2 * (kh + gap), kw, 2 * kh + gap, "Add", false, true);
     bool back = uiButton(12 * s, 8 * s, 96 * s, 46 * s, "<  Back", false, true) || browse.addBack;
     browse.addBack = false;
+    if (add || back) appStopTyping();
     if (add) browseAddServer();
     else if (back) browseGo(SCREEN_SERVERS);
 }

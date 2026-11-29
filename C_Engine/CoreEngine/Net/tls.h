@@ -40,6 +40,9 @@ static struct {
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context random;
     mbedtls_ssl_config client, serving;
+    mbedtls_ssl_config web;                 // a public server, checked against the roots
+    mbedtls_x509_crt roots;
+    bool webReady = false;
     mbedtls_x509_crt cert;
     mbedtls_pk_context key;
 } tlsShared;
@@ -94,6 +97,34 @@ static std::string tlsHmac(const std::string &key, const std::string &text) {
     return tlsHex(out, 32);
 }
 
+#ifndef OB_SERVER
+#include "roots.h"
+
+// For wss://: the certificate must be signed by one of the known authorities,
+// be for the name asked for, and be in date.
+static bool tlsWebInit() {
+    if (tlsShared.webReady) return true;
+    if (!tlsInit()) return false;
+    mbedtls_ssl_config *c = &tlsShared.web;
+    mbedtls_ssl_config_init(c);
+    mbedtls_x509_crt_init(&tlsShared.roots);
+    if (mbedtls_x509_crt_parse(&tlsShared.roots, (const unsigned char *)netRoots, sizeof(netRoots)) < 0 ||
+        mbedtls_ssl_config_defaults(c, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT))
+        return false;
+#ifdef OB_HOST_DESKTOP_GL
+    // Testing on a PC: one more authority, from a file
+    if (const char *extra = getenv("OB_WEB_CA")) mbedtls_x509_crt_parse_file(&tlsShared.roots, extra);
+#endif
+    mbedtls_ssl_conf_authmode(c, MBEDTLS_SSL_VERIFY_REQUIRED);
+    mbedtls_ssl_conf_ca_chain(c, &tlsShared.roots, nullptr);
+    mbedtls_ssl_conf_rng(c, mbedtls_ctr_drbg_random, &tlsShared.random);
+    mbedtls_ssl_conf_min_tls_version(c, MBEDTLS_SSL_VERSION_TLS1_2);
+    mbedtls_ssl_conf_max_tls_version(c, MBEDTLS_SSL_VERSION_TLS1_2);
+    tlsShared.webReady = true;
+    return true;
+}
+#endif
+
 // ---- one connection ----------------------------------------------------------------
 
 struct TlsLink {
@@ -135,6 +166,21 @@ static TlsLink *tlsOpen(int fd, bool server) {
     mbedtls_ssl_set_bio(&l->ssl, &l->fd, tlsSocketSend, tlsSocketRecv, nullptr);
     return l;
 }
+
+#ifndef OB_SERVER
+static TlsLink *tlsOpenWeb(int fd, const std::string &host) {
+    if (!tlsWebInit()) return nullptr;
+    TlsLink *l = new TlsLink;
+    l->fd = fd;
+    mbedtls_ssl_init(&l->ssl);
+    if (mbedtls_ssl_setup(&l->ssl, &tlsShared.web) || mbedtls_ssl_set_hostname(&l->ssl, host.c_str())) {
+        tlsClose(l);
+        return nullptr;
+    }
+    mbedtls_ssl_set_bio(&l->ssl, &l->fd, tlsSocketSend, tlsSocketRecv, nullptr);
+    return l;
+}
+#endif
 
 // 1: ready, 0: not yet, -1: failed.
 static int tlsHandshake(TlsLink *l) {

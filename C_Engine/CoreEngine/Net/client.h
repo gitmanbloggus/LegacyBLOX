@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <algorithm>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -19,6 +20,7 @@
 #include "replicate.h"      // needs the engine's nodes.h first
 #include "guiwire.h"
 #include "tls.h"
+#include "web.h"
 
 #define NET_CONNECT_TIMEOUT 10.0
 #define NET_SILENCE_TIMEOUT 15.0
@@ -89,6 +91,11 @@ struct NetClient {
     int redirect = 0;                       // port
     int tcp = -1, udp = -1;
     std::vector<unsigned char> in, out;
+    // A web connection: frames wrapped as WebSocket messages
+    bool web = false;
+    int webStage = 0;                       // 0: not asked yet, 1: asked, 2: open
+    std::string webBase, webPath, webKey;   // the address without a path, the path, our handshake key
+    std::vector<unsigned char> webIn, wire; // as received, and waiting to go
     double since = 0, heard = 0, nextSend = 0;
 
     int id = 0;
@@ -146,14 +153,38 @@ static bool netParseAddress(const std::string &address, std::string &host, int &
     return !host.empty() && port > 0 && port < 65536;
 }
 
+// "wss://host[:port][/path]", or ws:// (not encrypted: only to this machine)
+static bool netIsWeb(const std::string &address) {
+    return address.compare(0, 6, "wss://") == 0 || address.compare(0, 5, "ws://") == 0 ||
+           address.compare(0, 8, "https://") == 0;
+}
+
+static bool netParseWeb(const std::string &address, std::string &host, int &port, bool &secure, std::string &base,
+                        std::string &path) {
+    size_t at = address.find("://") + 3, slash = address.find('/', at);
+    secure = address.compare(0, 3, "ws:") != 0;
+    base = address.substr(0, slash);
+    path = slash == std::string::npos ? "/" : address.substr(slash);
+    std::string where = address.substr(at, slash == std::string::npos ? std::string::npos : slash - at);
+    size_t colon = where.rfind(':');
+    host = where.substr(0, colon);
+    port = colon == std::string::npos ? (secure ? 443 : 80) : atoi(where.c_str() + colon + 1);
+    if (!secure && host != "127.0.0.1" && host != "localhost") return false;
+    return !host.empty() && port > 0 && port < 65536;
+}
+
 // secure: a lobby, over TLS, whose key must be `expected` if that is known.
 static void netConnect(const std::string &address, const std::string &name, const int *colors,
                        const std::string &face, double now, bool secure, const std::string &expected = std::string(),
                        const std::string &ticket = std::string()) {
     netClose();
-    std::string host;
+    std::string host, base, path;
     int port;
-    if (!netParseAddress(address, host, port)) { netFail("That isn't a server address"); return; }
+    bool web = netIsWeb(address), webSecure = false;
+    if (web ? !netParseWeb(address, host, port, webSecure, base, path) : !netParseAddress(address, host, port)) {
+        netFail("That isn't a server address");
+        return;
+    }
     char service[16];
     snprintf(service, sizeof(service), "%d", port);
     struct addrinfo hints, *found = nullptr;
@@ -176,8 +207,12 @@ static void netConnect(const std::string &address, const std::string &name, cons
     freeaddrinfo(found);
     if (!ok) { netFail("Can't reach the server"); return; }
 
-    net.secure = secure;
-    net.expected = expected;
+    net.web = web;
+    net.webBase = base;
+    net.webPath = path;
+    // A web connection is checked by its public certificate instead
+    net.secure = web ? webSecure : secure;
+    net.expected = web ? std::string() : expected;
     net.host = host;
     net.stage = NET_CONNECTING;
     net.since = net.heard = now;
@@ -197,6 +232,9 @@ static NetPlayer *netFindPlayer(int id) {
         if (net.players[i].id == id) return &net.players[i];
     return nullptr;
 }
+
+static void netReadBodies(const unsigned char *p, size_t n);
+static void netReadSnapshot(const unsigned char *p, size_t n, double now);
 
 static void netHandle(int type, const unsigned char *p, size_t n, double now) {
     NetReader r(p, n);
@@ -369,6 +407,12 @@ static void netHandle(int type, const unsigned char *p, size_t n, double now) {
             net.guiSerial = serial;
             return;
         }
+        case NET_DOWN:
+            if (net.stage == NET_PLAYING && n && n <= 2048) {
+                netReadSnapshot(p, n, now);
+                netReadBodies(p, n);
+            }
+            return;
         case NET_TELEPORT:
             for (int i = 0; i < 3; i++) net.teleport[i] = repFloat(r);
             if (!r.ok) break;
@@ -459,7 +503,7 @@ static void netPoll(double now) {
             socklen_t len = sizeof(err);
             getsockopt(net.tcp, SOL_SOCKET, SO_ERROR, &err, &len);
             if (err || (p.revents & (POLLERR | POLLHUP))) { netFail("No server answered at that address"); return; }
-            if (net.secure && !(net.tls = tlsOpen(net.tcp, false))) { netFail("Encryption couldn't start"); return; }
+            if (net.secure && !(net.tls = (net.web ? tlsOpenWeb(net.tcp, net.host) : tlsOpen(net.tcp, false)))) { netFail("Encryption couldn't start"); return; }
             net.stage = NET_JOINING;
             net.heard = now;
         } else {
@@ -469,30 +513,53 @@ static void netPoll(double now) {
     }
     if (net.tls && !net.tls->connected) {
         int done = tlsHandshake(net.tls);
-        if (done < 0) { netFail("That isn't a LegacyBLOX server, or it runs another version"); return; }
+        if (done < 0) {
+            netFail(net.web ? "Not secure: check the address and date" :
+                              "That isn't a LegacyBLOX server, or it runs another version");
+            return;
+        }
         if (!done) {
             if (now - net.heard > NET_CONNECT_TIMEOUT) netFail("The server stopped answering");
             return;
         }
         // Nothing is sent before the server has shown the key we know it by
         net.fingerprint = tlsFingerprint(net.tls);
-        if (net.fingerprint.empty() || (!net.expected.empty() && net.expected != net.fingerprint)) {
+        if (net.web) net.fingerprint.clear();
+        else if (net.fingerprint.empty() || (!net.expected.empty() && net.expected != net.fingerprint)) {
             netFail("This server's key has changed. Remove and add it again if you trust it.");
             return;
         }
         net.heard = now;
     }
-    while (!net.out.empty()) {
+    if (net.web && net.webStage == 0) {
+        // Ask for the connection to become a WebSocket
+        unsigned char random[16] = {0};
+        if (!tlsInit() || mbedtls_ctr_drbg_random(&tlsShared.random, random, sizeof(random))) { netFail("Can't start a connection"); return; }
+        net.webKey = wsBase64(random, sizeof(random));
+        std::string ask = "GET " + net.webPath + " HTTP/1.1\r\nHost: " + net.host +
+                          "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " +
+                          net.webKey + "\r\nUser-Agent: LegacyBLOX\r\n\r\n";
+        net.wire.assign(ask.begin(), ask.end());
+        net.webStage = 1;
+    }
+    if (net.web && net.webStage == 2 && !net.out.empty() && net.wire.size() < 65536) {
+        unsigned char mask[4] = {0};
+        mbedtls_ctr_drbg_random(&tlsShared.random, mask, sizeof(mask));
+        wsEncode(net.wire, 2, net.out.data(), net.out.size(), mask);
+        net.out.clear();
+    }
+    std::vector<unsigned char> &going = net.web ? net.wire : net.out;
+    while (!going.empty()) {
         int n;
         if (net.tls) {
-            n = tlsWrite(net.tls, net.out.data(), net.out.size());
+            n = tlsWrite(net.tls, going.data(), going.size());
         } else {
-            ssize_t r = send(net.tcp, net.out.data(), net.out.size(), MSG_NOSIGNAL);
-            n = r >= 0 ? (int)r : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? 0 : -1;
+            ssize_t r = send(net.tcp, going.data(), going.size(), MSG_NOSIGNAL);
+            n = r >= 0 ? (int)r : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ENOTCONN ? 0 : -1;
         }
         if (n < 0) { netFail("Connection lost"); return; }
         if (n == 0) break;
-        net.out.erase(net.out.begin(), net.out.begin() + n);
+        going.erase(going.begin(), going.begin() + n);
     }
     // A bounded amount each frame, so a download doesn't stall the screen
     bool closed = false;
@@ -505,9 +572,39 @@ static void netPoll(double now) {
             ssize_t r = recv(net.tcp, buf, sizeof(buf), 0);
             n = r > 0 ? (int)r : r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
         }
-        if (n > 0) { net.in.insert(net.in.end(), buf, buf + n); net.heard = now; continue; }
+        if (n > 0) {
+            std::vector<unsigned char> &to = net.web ? net.webIn : net.in;
+            to.insert(to.end(), buf, buf + n);
+            net.heard = now;
+            continue;
+        }
         if (n < 0) closed = true;
         break;
+    }
+    if (net.web && net.webStage == 1) {
+        static const char ending[] = "\r\n\r\n";
+        std::vector<unsigned char>::iterator end = std::search(net.webIn.begin(), net.webIn.end(), ending, ending + 4);
+        if (end != net.webIn.end()) {
+            std::string head(net.webIn.begin(), end + 2);
+            net.webIn.erase(net.webIn.begin(), end + 4);
+            if (head.compare(0, 12, "HTTP/1.1 101") || wsHeader(head, "Sec-WebSocket-Accept") != wsAccept(net.webKey)) {
+                netFail(head.compare(0, 12, "HTTP/1.1 101") ? "The web address has no LegacyBLOX server behind it" :
+                                                               "That isn't a LegacyBLOX server");
+                return;
+            }
+            net.webStage = 2;
+        } else if (net.webIn.size() > WS_MAX_HEAD) { netFail("That isn't a LegacyBLOX server"); return; }
+    }
+    if (net.web && net.webStage == 2) {
+        std::vector<unsigned char> ping;
+        int got = wsDecode(net.webIn, net.in, ping, false);
+        if (got < 0) { netFail("The server sent something unexpected"); return; }
+        if (got > 0) closed = true;
+        if (!ping.empty()) {
+            unsigned char mask[4] = {1, 2, 3, 4};
+            mbedtls_ctr_drbg_random(&tlsShared.random, mask, sizeof(mask));
+            wsEncode(net.wire, 10, ping.data(), ping.size(), mask);
+        }
     }
     size_t pos = 0;
     int type;
@@ -525,7 +622,7 @@ static void netPoll(double now) {
     if (closed && net.stage != NET_REDIRECT_READY) { netFail("The server closed the connection"); return; }
     for (int i = 0; i < 64; i++) {
         unsigned char u[2048];
-        ssize_t n = recv(net.udp, u, sizeof(u), 0);
+        ssize_t n = net.web ? -1 : recv(net.udp, u, sizeof(u), 0);
         if (n <= 0) break;
         if (net.stage != NET_PLAYING) continue;
         netReadSnapshot(u, n, now);
@@ -636,7 +733,8 @@ static void netSendState(const NetCharState &s, double now) {
     w.u64(net.token);
     w.u32(++net.seq);
     netWriteState(w, s);
-    send(net.udp, w.data.data(), w.data.size(), MSG_NOSIGNAL);
+    if (!net.web) send(net.udp, w.data.data(), w.data.size(), MSG_NOSIGNAL);
+    else if (net.out.size() + net.wire.size() < 4096) netSend(NET_UP, w);    // else it is already out of date
 }
 
 #endif // _NET_CLIENT_H_

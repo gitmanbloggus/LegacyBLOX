@@ -256,7 +256,7 @@ static void appLoadUiImages() {
 
 #define ADDRESS_MAX 80
 
-static bool appAddressChar(char c) { return isalnum((unsigned char)c) || c == '.' || c == '-' || c == ':'; }
+static bool appAddressChar(char c) { return isalnum((unsigned char)c) || c == '.' || c == '-' || c == ':' || c == '/'; }
 
 static void appJoin(const std::string &address);        // browse.h
 static SavedServer &browseCurrent();
@@ -689,7 +689,8 @@ static void appConnecting() {
     }
     if (net.stage == NET_REDIRECT_READY) {
         char to[200];
-        snprintf(to, sizeof(to), "%s:%d", net.host.c_str(), net.redirect);
+        if (net.web) snprintf(to, sizeof(to), "%s/instance/%d", net.webBase.c_str(), net.redirect);
+        else snprintf(to, sizeof(to), "%s:%d", net.host.c_str(), net.redirect);
         std::string ticket = net.ticket;
         netConnect(to, avatar.name, avatar.colors, avatar.face, platformTime(), false, std::string(), ticket);
     }
