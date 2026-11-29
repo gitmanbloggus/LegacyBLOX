@@ -205,6 +205,8 @@ static bool uiPressedIn(float x, float y, float w, float h) {
     return false;
 }
 
+static void (*uiOnActivate)() = nullptr;      // a button was used (the click sound)
+
 // A button: activated by a tap/click that starts and ends on it, or Enter when focused.
 // loose: a press and release inside the button count even if the finger moved
 // in between (for buttons where nothing scrolls; fingers and resistive screens wobble).
@@ -219,6 +221,7 @@ static bool uiButton(float x, float y, float w, float h, const char *label, bool
     }
     if (ui.pressedThisFrame && uiInside(x, y, w, h, ui.pressX, ui.pressY)) ui.pointerUsed = true;
     if (focused && ui.keyPressed[UIKEY_ENTER]) activated = true;
+    if (activated && uiOnActivate) uiOnActivate();
 
     uiRect(x, y, w, h, hot ? UI_BUTTON_HOT : (on ? UI_BUTTON_ON : UI_BUTTON));
     if (focused) uiFrame(x, y, w, h, 2 * uiScale(), UI_FOCUS);

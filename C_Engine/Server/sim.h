@@ -31,7 +31,7 @@ struct SimPlayer {
     V3 lastPos;                             // where the character was a step ago
     std::vector<Part*> touching;
     Part *held = nullptr;                   // by the move tool
-    float respawn = 0, teleportHold = 0, toolWait = 0;
+    float respawn = 0, teleportHold = 0, toolWait = 0, regen = 0;
     V3 teleportTo;
 
     // Waiting to be sent
@@ -174,6 +174,11 @@ static void simExplodePlayers(V3 at, float radius) {
     }
 }
 
+// The 2007 Player.Chatted event, for the place's scripts
+static void simChatted(int id, const std::string &text) {
+    if (SimPlayer *p = simFindPlayer(id)) fireEventString(p->player, EV_CHATTED, text.c_str());
+}
+
 static void simReset(int id) {
     if (SimPlayer *p = simFindPlayer(id)) simKill(*p);
 }
@@ -279,6 +284,7 @@ static void simStep(float dt) {
         } else {
             p.respawn = 0;
         }
+        gameRegenerate(p.humanoid, p.regen, dt);
         bool holding = p.held != nullptr;
         if (p.humanoid->health != p.sentHealth || p.humanoid->maxHealth != p.sentMax ||
             p.humanoid->walkSpeed != p.sentSpeed || holding != p.sentHolding) {
@@ -537,6 +543,33 @@ static void simBodies(std::vector<RepBody> &out) {
     wasAwake.swap(awake);
 }
 
+// ---- sounds ----------------------------------------------------------------------
+
+// Sounds scripts play: passed on to the players, looping ones to newcomers too.
+static std::vector<unsigned char> simSoundsOut;                        // sounds and explosions not yet sent
+static std::map<uint32_t, std::vector<unsigned char> > simLoops;
+
+static void simSound(SoundNode *s, bool play) {
+    uint32_t key = simTrack(s).id;
+    NetWriter w;
+    w.u32(key);
+    w.u8((play ? NET_SOUND_PLAY : 0) | (s->looped ? NET_SOUND_LOOP : 0));
+    w.u8((unsigned)fminf(fmaxf(s->volume * 100, 0), 200));
+    w.str(s->soundId);
+    std::vector<unsigned char> frame;
+    netFrame(frame, NET_SOUND, w);
+    if (play && s->looped && simLoops.size() < 32) simLoops[key] = frame;
+    else simLoops.erase(key);
+    if (simSoundsOut.size() < 16384) simSoundsOut.insert(simSoundsOut.end(), frame.begin(), frame.end());
+}
+
+// Explosions are shown by the games.
+static void simExploded(V3 at, float radius) {
+    NetWriter w;
+    w.f32(at.x); w.f32(at.y); w.f32(at.z); w.f32(radius);
+    if (simSoundsOut.size() < 16384) netFrame(simSoundsOut, NET_EXPLOSION, w);
+}
+
 // ---- loading ---------------------------------------------------------------------
 
 static bool simLoad(const char *path) {
@@ -574,6 +607,8 @@ static bool simLoad(const char *path) {
     simTools.clear();
     gameFindTools(dm, simTools);
     gameExplodeOthers = simExplodePlayers;
+    scriptOnSound = simSound;
+    gameExploded = simExploded;
     gameInit(dm, nullptr);
     return true;
 }

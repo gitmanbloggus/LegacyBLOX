@@ -2,7 +2,7 @@
     OpenBLOX avatar editor: body colours, face and player name, with a live 3D
     preview. Opened from the player button on the home screen.
 
-    Saved in $HOME/.openblox/avatar.txt:
+    Saved in $HOME/.legacyblox/avatar.txt:
         name <player name>
         colors <head> <torso> <left arm> <right arm> <left leg> <right leg>
         face <classic | none | file name in content/textures/faces>

@@ -250,6 +250,15 @@ public:
     Node *object = nullptr;
 };
 
+// Sound: played by scripts (Sound:Play())
+class SoundNode : public Node {
+public:
+    Node *cloneSelf() const override { return new SoundNode(*this); }
+    std::string soundId;
+    float volume = 0.5f;
+    bool looped = false;
+};
+
 class HumanoidNode : public Node {
 public:
     Node *cloneSelf() const override { return new HumanoidNode(*this); }

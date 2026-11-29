@@ -16,6 +16,8 @@ LegacyBLOX is a fan project. It is not made or endorsed by Roblox.
 - Trusses can be climbed, and anchored parts with a Velocity carry what rests on them.
 - Runs place scripts with Lua 5.1.5 (a basic framework, see [docs/LUA.md](docs/LUA.md)).
 - Home screen with local and online places, saved servers, settings and touch controls.
+- A top bar with menu, chat and tools, health, a player list, and a pause menu.
+- Sound, chat, explosions, fire, smoke and sparkles, and characters that fall apart.
 - Avatar editor: body colours, face and player name.
 - Early multiplayer: join a server by address, pick a place and play in the same world, with new
   server instances started as they fill ([docs/SERVER.md](docs/SERVER.md)).
@@ -45,6 +47,12 @@ The game reads:
 - optional: `ui/home_bkg.png`, `ui/placeholder.png`, `ui/roblox_logo.png`
   (`C_Engine/tools/extract_apk_ui.sh` takes them from the ROBLOX 1.0 Android app)
 - optional: `textures/faces/*.png` for more faces in the avatar editor
+- optional: `textures/explosion.png`, `Smoke.png`, `spark.png`, `sparkle.png` for effects
+- optional: `sounds/*.wav`. The footsteps are MP3 in the client:
+  `sh C_Engine/tools/convert_sounds.sh /path/to/content /path/to/content/sounds` adds WAV copies
+  (needs ffmpeg).
+
+Without a content folder the game still runs, with plain colours and no sounds.
 
 ## Building and installing
 
@@ -55,12 +63,12 @@ set with `ANDROID_NDK`, `ANDROID_JAR` and `BUILD_TOOLS`.
 
 ```sh
 sh C_Engine/Platform/Android/build.sh
-adb install -r C_Engine/Platform/Android/build/openblox.apk
-adb push content /sdcard/openblox/content
-adb push MyPlace.rbxl /sdcard/openblox/
+adb install -r C_Engine/Platform/Android/build/legacyblox.apk
+adb push content /sdcard/legacyblox/content
+adb push MyPlace.rbxl /sdcard/legacyblox/
 ```
 
-Places go in `openblox/` or `openblox/places/` on the SD card.
+Places go in `legacyblox/` or `legacyblox/places/` on the SD card.
 
 ### Nokia N900
 
@@ -71,8 +79,8 @@ cd C_Engine
 make n900-dist CLIENT_CONTENT=/path/to/content
 ```
 
-Copy `Makefiles/build_n900/dist/openblox` to the phone and run `./openblox.sh`. Run it from a
-folder that allows programs to execute (`MyDocs` does not). Places can go in `MyDocs/openblox` or
+Copy `Makefiles/build_n900/dist/legacyblox` to the phone and run `./legacyblox.sh`. Run it from a
+folder that allows programs to execute (`MyDocs` does not). Places can go in `MyDocs/legacyblox` or
 `MyDocs`.
 
 ### Linux
@@ -80,7 +88,7 @@ folder that allows programs to execute (`MyDocs` does not). Places can go in `My
 ```sh
 cd C_Engine
 make n900-host
-OB_CONTENT=/path/to/content OB_WINDOWED=1 Makefiles/build_n900_host/openblox /path/to/places
+OB_CONTENT=/path/to/content OB_WINDOWED=1 Makefiles/build_n900_host/legacyblox /path/to/places
 ```
 
 ## Multiplayer
@@ -90,23 +98,38 @@ On a Linux computer:
 ```sh
 cd C_Engine
 make server
-Makefiles/build_server/openblox-server MyPlace.rbxl   # or a folder of places
+Makefiles/build_server/legacyblox-server MyPlace.rbxl   # or a folder of places
 ```
 
 Then add that computer's address under **Servers** in the game and pick a place under **Online**. Details and
 limitations are in [docs/SERVER.md](docs/SERVER.md).
 
+## Release files
+
+```sh
+sh C_Engine/tools/release.sh
+```
+
+writes the Android APK and an N900 package (`legacyblox_VERSION_armel.deb`) into
+`C_Engine/release/`. Neither contains Roblox content. The version is in
+`C_Engine/CoreEngine/version.h`. The N900 package installs to `/opt/legacyblox` with a menu icon;
+install it with `dpkg -i` as root and put the content folder in `MyDocs/legacyblox/content`. Keep the
+Android signing key (`openblox-debug.keystore`): updates must be signed with the same one.
+
 ## Controls
 
-| Action | Touch | Keyboard |
+| Action | Touch | Keyboard and mouse |
 |---|---|---|
 | Walk | joystick | W A S D |
 | Jump | Jump button, or push the single-touch joystick past its top | Space |
-| Turn the camera | drag the screen | arrow keys |
-| Zoom | | I / O |
-| Menu | Menu button | Backspace or Escape (Back on Android) |
+| Turn the camera | drag the screen | arrow keys, drag |
+| Zoom | + and - buttons, or pinch | I / O, mouse wheel |
+| Chat | chat button | / or Enter |
+| Player list | tap your name | Tab |
+| Menu | menu button | Backspace or Escape (Back on Android) |
+| In the menu | | R resets your character, L leaves |
 
-To use a building tool, tap its button at the bottom of the screen, then tap a brick. Locked
+To use a building tool (the backpack button shows them), tap its button at the bottom of the screen, then tap a brick. Locked
 bricks are not affected. In the 2006 boat map, break the part anchoring a boat to set it sailing.
 
 To climb a truss, walk into it. Keep walking forward to go up, back to go down, or jump off.

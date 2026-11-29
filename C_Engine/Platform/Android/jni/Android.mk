@@ -1,7 +1,7 @@
 LOCAL_PATH := $(call my-dir)
 
 include $(CLEAR_VARS)
-LOCAL_MODULE    := openblox
+LOCAL_MODULE    := legacyblox
 LOCAL_SRC_FILES := android_main.cpp ../../../ThirdParty/lua-5.1.5/onelua.c
 # C_Engine (the shared engine, UI and app code)
 LOCAL_C_INCLUDES := $(LOCAL_PATH)/../../..

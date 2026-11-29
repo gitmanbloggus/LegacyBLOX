@@ -20,7 +20,8 @@
                                   <--   WORLD         what differs from the place file, then changes
                                   <--   UDP BODIES    where the moving parts are
                                   <--   SELF, TELEPORT
-      TOOL, RESET                 -->
+      TOOL, RESET, CHAT           -->
+                                  <--   CHATTED       to everyone, the speaker too
 
     The server's port is a lobby: it answers HELLO with PLACES (again every few
     seconds). VIEW and WANT_PICTURE ask about a place; PICK is answered with
@@ -38,10 +39,11 @@
 #include <vector>
 
 #define NET_MAGIC        0x584C424Cu    // "LBLX"
-#define NET_VERSION      4
+#define NET_VERSION      5
 #define NET_PORT         53640          // the classic Roblox port
 #define NET_MAX_PLAYERS  32
 #define NET_NAME_MAX     20
+#define NET_CHAT_MAX     120
 #define NET_FACE_MAX     48
 #define NET_COLORS       6
 #define NET_MAX_PLACE    (32u * 1024 * 1024)
@@ -60,6 +62,7 @@ enum NetMessage {
     NET_HELLO = 1, NET_WANT_PLACE, NET_READY, NET_PONG,
     NET_TOOL,       // u8 tool, ray origin and direction (6 f32)
     NET_RESET,      // reset my character
+    NET_CHAT,       // something I say (a string)
     NET_PICK,       // u8 place, u16 instance: join it (lobby)
     NET_VIEW,       // u8 place (255: none): send its DETAILS, and again as they change (lobby)
     NET_WANT_PICTURE, // u8 place (lobby)
@@ -68,6 +71,9 @@ enum NetMessage {
     NET_WORLD,      // changes to the world (replicate.h)
     NET_SELF,       // my health, max health, walk speed (f32), u8 flags
     NET_TELEPORT,   // a script moved me: feet position (3 f32)
+    NET_CHATTED,    // u8 player, what they said
+    NET_SOUND,      // u32 key, u8 flags, u8 volume (percent), the sound's address
+    NET_EXPLOSION,  // position (3 f32), radius (f32)
     NET_PLACES,     // server name, u8 count, then per place: name, u32 file time, u16 players,
                     // u8 servers, u8 max players, u64 picture hash (0: none) (lobby)
     NET_REDIRECT,   // u16 port: join the server there (lobby)
@@ -156,6 +162,14 @@ static std::string netCleanFace(const std::string &s) {
     return s;
 }
 
+// Chat: printable characters, at most NET_CHAT_MAX of them.
+static std::string netCleanChat(const std::string &s) {
+    std::string r;
+    for (size_t i = 0; i < s.size() && r.size() < NET_CHAT_MAX; i++)
+        if (s[i] >= 32 && s[i] < 127) r += s[i];
+    return r;
+}
+
 // Text shown on screen (place names, reasons): printable characters only.
 static std::string netCleanText(const std::string &s, size_t max) {
     std::string r;
@@ -177,6 +191,8 @@ static uint64_t netHash(const unsigned char *p, size_t n) {
 #define NET_FLAG_DEAD       2
 
 #define NET_SELF_HOLDING    1       // the move tool is holding a part
+#define NET_SOUND_PLAY      1       // else stop
+#define NET_SOUND_LOOP      2
 #define NET_INSTANCE_STARTING 1
 
 struct NetCharState {

@@ -1,10 +1,10 @@
 /*
     Multi-touch for Android 2.0+ (API 5): sends every finger to the engine with
-    its pointer id. Only used when OpenBlox.MULTI_TOUCH is true. The API 5
+    its pointer id. Only used when LegacyBlox.MULTI_TOUCH is true. The API 5
     MotionEvent methods are looked up by reflection (once), because the app is
     compiled against the Android 1.6 (API 4) android.jar, which lacks them.
 */
-package org.openblox;
+package org.legacyblox;
 
 import android.opengl.GLSurfaceView;
 import android.view.MotionEvent;
@@ -59,7 +59,7 @@ final class MultiTouch {
             }
             view.queueEvent(new Runnable() {
                 public void run() {
-                    for (int i = 0; i < ids.length; i++) OpenBlox.nativeTouch(ids[i], 2, xs[i], ys[i]);
+                    for (int i = 0; i < ids.length; i++) LegacyBlox.nativeTouch(ids[i], 2, xs[i], ys[i]);
                 }
             });
             return;
@@ -75,7 +75,7 @@ final class MultiTouch {
             }
             view.queueEvent(new Runnable() {
                 public void run() {
-                    for (int i = 0; i < ids.length; i++) OpenBlox.nativeTouch(ids[i], 1, xs[i], ys[i]);
+                    for (int i = 0; i < ids.length; i++) LegacyBlox.nativeTouch(ids[i], 1, xs[i], ys[i]);
                 }
             });
             return;
@@ -89,7 +89,7 @@ final class MultiTouch {
         final int id = id(e, i);
         final float x = x(e, i), y = y(e, i);
         view.queueEvent(new Runnable() {
-            public void run() { OpenBlox.nativeTouch(id, what, x, y); }
+            public void run() { LegacyBlox.nativeTouch(id, what, x, y); }
         });
     }
 }

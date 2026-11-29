@@ -371,6 +371,11 @@ static void xs_applyProp(Node *node, XsProp *p) {
         if (!strcmp(n, "Command")) { hop->command = p->text; return; }
         if (!strcmp(n, "TextureName") && hop->command.empty()) { hop->command = p->text; return; }
     }
+    if (SoundNode *snd = dynamic_cast<SoundNode*>(node)) {
+        if (!strcmp(n, "SoundId")) { snd->soundId = p->text; return; }
+        if (!strcmp(n, "Volume")) { snd->volume = atof(p->text); return; }
+        if (!strcmp(n, "Looped")) { snd->looped = !strcmp(p->text, "true"); return; }
+    }
     if (ScriptNode *sc = dynamic_cast<ScriptNode*>(node)) {
         if (!strcmp(n, "Disabled")) { sc->disabled = !strcmp(p->text, "true"); return; }
     }
@@ -458,6 +463,8 @@ static Node *xs_newNodeForClass(const char *className) {
         node = sn;
     } else if (!strcmp(className, "Message") || !strcmp(className, "Hint")) {
         node = new TextNode;
+    } else if (!strcmp(className, "Sound")) {
+        node = new SoundNode;
     } else if (strstr(className, "Value") && strcmp(className, "Value")) {
         ValueNode *vn = new ValueNode;      // IntValue, NumberValue, StringValue, ...
         if (!strcmp(className, "StringValue")) vn->kind = VALUE_STRING;

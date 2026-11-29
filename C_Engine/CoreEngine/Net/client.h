@@ -52,6 +52,14 @@ struct NetPlace {
 
 struct NetInstance { int id, number, players; unsigned flags; };
 
+struct NetSound {
+    uint32_t key;
+    unsigned flags, volume;
+    std::string id;
+};
+
+struct NetExplosion { float x, y, z, radius; };
+
 struct NetClient {
     NetStage stage = NET_OFF;
     std::string error;
@@ -92,6 +100,9 @@ struct NetClient {
     float health = 100, maxHealth = 100, walkSpeed = 16;
     unsigned selfFlags = 0;
     float teleport[3];
+    std::vector<std::pair<int, std::string> > chats;    // who said what, for the app
+    std::vector<NetSound> sounds;
+    std::vector<NetExplosion> explosions;
 };
 
 static NetClient net;
@@ -286,6 +297,29 @@ static void netHandle(int type, const unsigned char *p, size_t n, double now) {
             if (!r.ok) break;
             net.selfFresh = true;
             return;
+        case NET_CHATTED: {
+            int who = r.u8();
+            std::string text = netCleanChat(r.str());
+            if (!r.ok || net.chats.size() > 64) break;
+            net.chats.push_back(std::make_pair(who, text));
+            return;
+        }
+        case NET_SOUND: {
+            NetSound s;
+            s.key = r.u32() & 0x7fffffffu;
+            s.flags = r.u8(); s.volume = r.u8();
+            s.id = r.str();
+            if (!r.ok || net.sounds.size() > 64) break;
+            net.sounds.push_back(s);
+            return;
+        }
+        case NET_EXPLOSION: {
+            NetExplosion e;
+            e.x = repFloat(r); e.y = repFloat(r); e.z = repFloat(r); e.radius = repFloat(r);
+            if (!r.ok || net.explosions.size() > 32) break;
+            net.explosions.push_back(e);
+            return;
+        }
         case NET_TELEPORT:
             for (int i = 0; i < 3; i++) net.teleport[i] = repFloat(r);
             if (!r.ok) break;
@@ -476,6 +510,12 @@ static void netSendTool(int tool, const float origin[3], const float dir[3]) {
 }
 
 static void netSendReset() { netSend(NET_RESET, NetWriter()); }
+
+static void netSendChat(const std::string &text) {
+    NetWriter w;
+    w.str(netCleanChat(text));
+    netSend(NET_CHAT, w);
+}
 
 static void netSendState(const NetCharState &s, double now) {
     if (net.stage != NET_PLAYING || now < net.nextSend) return;

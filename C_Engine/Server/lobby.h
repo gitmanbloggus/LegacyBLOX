@@ -99,7 +99,7 @@ static int lobbyStart(Lobby &l, int place) {
     snprintf(syncText, sizeof(syncText), "%d", l.syncRate);
     snprintf(simText, sizeof(simText), "%d", l.simRate);
     std::vector<const char*> args;
-    args.push_back("openblox-server");
+    args.push_back("legacyblox-server");
     args.push_back("--instance");
     args.push_back("--port"); args.push_back(portText);
     args.push_back("--max-players"); args.push_back(maxText);

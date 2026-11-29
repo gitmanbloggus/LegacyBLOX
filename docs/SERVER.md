@@ -8,8 +8,8 @@ players join a server by address, pick a place, and share its world.
 ```sh
 cd C_Engine
 make server
-Makefiles/build_server/openblox-server places/              # every place in a folder
-Makefiles/build_server/openblox-server MyPlace.rbxl        # or just some files
+Makefiles/build_server/legacyblox-server places/              # every place in a folder
+Makefiles/build_server/legacyblox-server MyPlace.rbxl        # or just some files
 ```
 
 | Option | Meaning |
@@ -53,7 +53,7 @@ The server is a **lobby** for its places:
 2. Under **Online**, browse the server's places with the **New**, **Active** and **All** tabs. The
    left side shows the one with the most players.
 3. Tap a place to see its description and running instances, then **Play**. If the device doesn't
-   have the place, it downloads it to `$HOME/.openblox/cache/`.
+   have the place, it downloads it to `$HOME/.legacyblox/cache/`.
 
 For testing, `OB_JOIN=address` shows a server's places as soon as the game starts, and
 `OB_PLACE=name` joins one of them.
@@ -76,14 +76,19 @@ Each device moves its own character. The server places a copy of it in its world
 events, pushing loose parts, explosions and scripts, and tells the device about its health, walk
 speed and being moved by a script. The building tools act on the server.
 
+Chat goes through the server (at most five messages in ten seconds from each player, 120
+characters each), which also fires `Player.Chatted` for the place's scripts. Sounds that scripts
+play and explosions are passed on to every player; looping sounds also to those who join later.
+Players who die fall to pieces on everyone's screen.
+
 On a phone, large moving assemblies are not simulated while online: they follow the server.
 
 ## Limits
 
-- Not shared: lighting changes, sounds, changes scripts make to characters (their colours or
-  parts), and other players' health.
+- Not shared: lighting changes, changes scripts make to characters (their colours or parts), and
+  other players' health. Footsteps of others are not heard.
 - LocalScripts are not run online.
-- Players don't collide with each other. No chat yet.
+- Players don't collide with each other. Chat has no filter.
 - No accounts and no passwords: anyone who can reach the port can join, under any name.
 - Nothing is encrypted.
 - Join only servers you trust: their places run on your device. Scripts from a server are not run

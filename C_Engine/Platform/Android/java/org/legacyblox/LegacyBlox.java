@@ -6,9 +6,11 @@
     the GL thread so the engine only ever runs on one thread. Only APIs from
     Android 1.6 are used.
 */
-package org.openblox;
+package org.legacyblox;
 
 import android.app.Activity;
+import android.content.Context;
+import android.media.AudioManager;
 import android.opengl.GLSurfaceView;
 import android.os.Bundle;
 import android.os.Environment;
@@ -16,15 +18,16 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 
 import javax.microedition.khronos.egl.EGL10;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.egl.EGLDisplay;
 import javax.microedition.khronos.opengles.GL10;
 
-public class OpenBlox extends Activity {
+public class LegacyBlox extends Activity {
     static {
-        System.loadLibrary("openblox");
+        System.loadLibrary("legacyblox");
     }
 
     static native void nativeSurfaceCreated(String baseDir, String filesDir);
@@ -34,12 +37,30 @@ public class OpenBlox extends Activity {
     static native void nativeChar(int c);
     static native void nativeTouch(int pointerId, int action, float x, float y);
     static native void nativePause();
+    static native boolean nativeWantsKeyboard();
 
     // Multi-touch arrived in Android 2.0 (API 5). The calls are in MultiTouch,
     // which only uses them on 2.0 and newer, so Android 1.6 never sees them.
     static final boolean MULTI_TOUCH = android.os.Build.VERSION.SDK_INT >= 5 && MultiTouch.init();
 
     private GLSurfaceView view;
+    private Sound sound;
+    private boolean keyboardShown;      // touched on the GL thread only
+
+    // Show or hide the on-screen keyboard as the game asks (typing a chat message).
+    private void showKeyboard(final boolean show) {
+        runOnUiThread(new Runnable() {
+            public void run() {
+                InputMethodManager input = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (show) {
+                    view.requestFocus();
+                    input.showSoftInput(view, InputMethodManager.SHOW_FORCED);
+                } else {
+                    input.hideSoftInputFromWindow(view.getWindowToken(), 0);
+                }
+            }
+        });
+    }
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -48,7 +69,7 @@ public class OpenBlox extends Activity {
         getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                              WindowManager.LayoutParams.FLAG_FULLSCREEN | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
-        final String baseDir = Environment.getExternalStorageDirectory().getAbsolutePath() + "/openblox";
+        final String baseDir = Environment.getExternalStorageDirectory().getAbsolutePath() + "/legacyblox";
         final String filesDir = getFilesDir().getAbsolutePath();
 
         view = new GLSurfaceView(this) {
@@ -83,7 +104,13 @@ public class OpenBlox extends Activity {
                 nativeResize(width, height);
             }
             public void onDrawFrame(GL10 gl) {
-                if (nativeFrame()) {
+                boolean quit = nativeFrame();
+                boolean wants = nativeWantsKeyboard();
+                if (wants != keyboardShown) {
+                    keyboardShown = wants;
+                    showKeyboard(wants);
+                }
+                if (quit) {
                     runOnUiThread(new Runnable() {
                         public void run() { finish(); }
                     });
@@ -156,6 +183,10 @@ public class OpenBlox extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        if (sound != null) {
+            sound.finishPlaying();
+            sound = null;
+        }
         view.queueEvent(new Runnable() {
             public void run() { nativePause(); }
         });
@@ -165,6 +196,9 @@ public class OpenBlox extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);      // the volume keys set the game's sound
+        sound = new Sound();
+        sound.start();
         view.onResume();
     }
 }

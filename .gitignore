@@ -30,3 +30,6 @@ C_Engine/Makefiles/build_server/
 
 # Android build output
 C_Engine/Platform/Android/build/
+
+# Release files
+C_Engine/release/

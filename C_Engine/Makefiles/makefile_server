@@ -1,6 +1,6 @@
 # The game server: the engine without graphics, plus Lua. Run:
-#   build_server/openblox-server place.rbxl
-TARGET   := build_server/openblox-server
+#   build_server/legacyblox-server place.rbxl
+TARGET   := build_server/legacyblox-server
 CXXFLAGS := -std=gnu++11 -O2 -g -ffast-math -Wall -Wno-unused-variable -Wno-unused-function -fno-exceptions -I..
 
 $(TARGET): ../Server/server.cpp ../Server/sim.h ../Server/lobby.h build_server/lua.o $(wildcard ../CoreEngine/*/*.h ../*.h)

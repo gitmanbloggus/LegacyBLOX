@@ -2,14 +2,14 @@
     OpenBLOX for Android 1.6+ (API 4): the native half.
 
     Android 1.6 has no NativeActivity, so a small Java activity
-    (org.openblox.OpenBlox) owns the window: its GLSurfaceView creates the
+    (org.legacyblox.LegacyBlox) owns the window: its GLSurfaceView creates the
     OpenGL ES 1.1 context and calls these JNI functions on its GL thread.
     Touches and keys are queued onto the same thread, so the engine is only
     ever used from one thread.
 
     Files live on the SD card: <base>/content (the client content: textures,
     sky, fonts) and places in <base> or <base>/places, with <base> =
-    /sdcard/openblox. Settings go to the app's private files folder.
+    /sdcard/legacyblox. Settings go to the app's private files folder.
 */
 
 #include <jni.h>
@@ -28,7 +28,7 @@
 void print_message(const char *text, ...) {
     va_list ap;
     va_start(ap, text);
-    __android_log_vprint(ANDROID_LOG_INFO, "OpenBLOX", text, ap);
+    __android_log_vprint(ANDROID_LOG_INFO, "LegacyBLOX", text, ap);
     va_end(ap);
 }
 
@@ -100,23 +100,19 @@ extern "C" {
 
 // First surface: set everything up. Later surfaces (after the app was paused,
 // which loses the GL context on Android 1.6): upload textures and the world again.
-JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeSurfaceCreated(JNIEnv *env, jclass, jstring base, jstring files) {
+JNIEXPORT void JNICALL Java_org_legacyblox_LegacyBlox_nativeSurfaceCreated(JNIEnv *env, jclass, jstring base, jstring files) {
     if (started) {
         print_message("GL context recreated: uploading textures and the world again\n");
         gameReloadGL();
         appReloadGL();
-        if (contentDir[0]) {
-            char path[1200];
-            snprintf(path, sizeof(path), "%s/fonts/arial.fnt", contentDir);
-            fontLoad(ui.font, path);
-        }
+        fontLoadDefault(ui.font, contentDir);
         glState();
         return;
     }
     std::string baseDir = jstr(env, base), filesDir = jstr(env, files);
     setenv("HOME", filesDir.c_str(), 1);
     if (!getenv("OB_CONTENT")) setenv("OB_CONTENT", (baseDir + "/content").c_str(), 1);
-    print_message("OpenBLOX: %s / %s\n", glGetString(GL_VENDOR), glGetString(GL_RENDERER));
+    print_message("LegacyBLOX: %s / %s\n", glGetString(GL_VENDOR), glGetString(GL_RENDERER));
 
     gameInitContent();
     Node *characterModel = nullptr;
@@ -137,13 +133,13 @@ JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeSurfaceCreated(JNIEnv *e
     started = true;
 }
 
-JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeResize(JNIEnv *, jclass, jint w, jint h) {
+JNIEXPORT void JNICALL Java_org_legacyblox_LegacyBlox_nativeResize(JNIEnv *, jclass, jint w, jint h) {
     screenW = w;
     screenH = h;
 }
 
 // One frame. Returns true when the app wants to close.
-JNIEXPORT jboolean JNICALL Java_org_openblox_OpenBlox_nativeFrame(JNIEnv *, jclass) {
+JNIEXPORT jboolean JNICALL Java_org_legacyblox_LegacyBlox_nativeFrame(JNIEnv *, jclass) {
     double now = platformTime();
     float dt = (float)(now - lastTime);
     lastTime = now;
@@ -162,20 +158,34 @@ JNIEXPORT jboolean JNICALL Java_org_openblox_OpenBlox_nativeFrame(JNIEnv *, jcla
     return app.quit ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeKey(JNIEnv *, jclass, jint code, jboolean down) {
+JNIEXPORT void JNICALL Java_org_legacyblox_LegacyBlox_nativeKey(JNIEnv *, jclass, jint code, jboolean down) {
     appKey(mapKey(code), down == JNI_TRUE);
 }
 
-JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeChar(JNIEnv *, jclass, jint c) {
+JNIEXPORT void JNICALL Java_org_legacyblox_LegacyBlox_nativeChar(JNIEnv *, jclass, jint c) {
     if (c > 0 && c < 128) appChar((char)c);
 }
 
+JNIEXPORT jboolean JNICALL Java_org_legacyblox_LegacyBlox_nativeWantsKeyboard(JNIEnv *, jclass) {
+    return appWantsKeyboard() ? JNI_TRUE : JNI_FALSE;
+}
+
+// The sound thread: fill a block; false when it is silence.
+JNIEXPORT jboolean JNICALL Java_org_legacyblox_Sound_nativeMix(JNIEnv *env, jclass, jshortArray block) {
+    static int16_t mix[2048];
+    jsize n = env->GetArrayLength(block);
+    if (n > 2048) n = 2048;
+    bool any = audioMix(mix, n);
+    env->SetShortArrayRegion(block, 0, n, (const jshort *)mix);
+    return any ? JNI_TRUE : JNI_FALSE;
+}
+
 // A finger (pointer id) went down (0), up (1) or moved (2), as MotionEvent.ACTION_*.
-JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativeTouch(JNIEnv *, jclass, jint id, jint action, jfloat x, jfloat y) {
+JNIEXPORT void JNICALL Java_org_legacyblox_LegacyBlox_nativeTouch(JNIEnv *, jclass, jint id, jint action, jfloat x, jfloat y) {
     appTouch(id, action == 0 ? TOUCH_DOWN : action == 2 ? TOUCH_MOVE : TOUCH_UP, x, y);
 }
 
-JNIEXPORT void JNICALL Java_org_openblox_OpenBlox_nativePause(JNIEnv *, jclass) {
+JNIEXPORT void JNICALL Java_org_legacyblox_LegacyBlox_nativePause(JNIEnv *, jclass) {
     appFocusLost();
 }
 

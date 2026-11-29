@@ -1,7 +1,7 @@
 /*
     LegacyBLOX game server.
 
-    Usage: openblox-server [options] folder | place.rbxl ...
+    Usage: legacyblox-server [options] folder | place.rbxl ...
         --name TEXT       what players see the server called
         --port N          TCP and UDP port (default 53640); a lobby's instances
                           use the ports after it
@@ -99,6 +99,7 @@ struct Client {
     uint64_t token = 0;
     std::string name, face;
     int colors[NET_COLORS];
+    double chatTimes[5] = {0, 0, 0, 0, 0};     // when the last messages were sent
 
     bool hasUdp = false, hasState = false;
     sockaddr_in udp;
@@ -194,6 +195,8 @@ static void handleReady(Client *c) {
     broadcastWorld();
     c->stage = STAGE_PLAYING;
     simSnapshot(c->out);
+    for (std::map<uint32_t, std::vector<unsigned char> >::iterator it = simLoops.begin(); it != simLoops.end(); ++it)
+        c->out.insert(c->out.end(), it->second.begin(), it->second.end());
     // Tell the newcomer who is here, and everyone about the newcomer.
     for (size_t i = 0; i < clients.size(); i++) {
         Client *o = clients[i];
@@ -232,6 +235,22 @@ static void handleFrame(Client *c, int type, const unsigned char *p, size_t n) {
             float v[6];
             for (int i = 0; i < 6; i++) v[i] = repFloat(r);
             if (r.ok && c->stage == STAGE_PLAYING) simTool(c->id, tool, v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
+            break;
+        }
+        case NET_CHAT: {
+            std::string text = netCleanChat(r.str());
+            double t = now();
+            // At most five messages in ten seconds
+            if (!r.ok || c->stage != STAGE_PLAYING || text.empty() || t - c->chatTimes[0] < 10) break;
+            memmove(c->chatTimes, c->chatTimes + 1, 4 * sizeof(double));
+            c->chatTimes[4] = t;
+            NetWriter w;
+            w.u8(c->id);
+            w.str(text);
+            for (size_t i = 0; i < clients.size(); i++)
+                if (clients[i]->stage == STAGE_PLAYING && !clients[i]->drop) send(clients[i], NET_CHATTED, w);
+            logLine("%s says: %s", c->name.c_str(), text.c_str());
+            simChatted(c->id, text);
             break;
         }
         case NET_RESET:
@@ -444,7 +463,7 @@ static bool loadPlace(const char *path) {
 }
 
 static int usage() {
-    fprintf(stderr, "Usage: openblox-server [--name TEXT] [--port N] [--max-players N] [--max-instances N] [--empty-close SECONDS]\n"
+    fprintf(stderr, "Usage: legacyblox-server [--name TEXT] [--port N] [--max-players N] [--max-instances N] [--empty-close SECONDS]\n"
                     "                       [--bind ADDRESS] [--sync-rate N] [--sim-rate N] place.rbxl | folder ...\n");
     return 2;
 }
@@ -558,6 +577,12 @@ int main(int argc, char **argv) {
             double work = now();
             simStep(1.0f / simRate);
             sendSelf();
+            if (!simSoundsOut.empty()) {
+                for (size_t i = 0; i < clients.size(); i++)
+                    if (clients[i]->stage == STAGE_PLAYING && !clients[i]->drop)
+                        clients[i]->out.insert(clients[i]->out.end(), simSoundsOut.begin(), simSoundsOut.end());
+                simSoundsOut.clear();
+            }
             if (t >= nextChanges) {
                 nextChanges += 1.0 / CHANGE_RATE;
                 if (nextChanges < t) nextChanges = t + 1.0 / CHANGE_RATE;

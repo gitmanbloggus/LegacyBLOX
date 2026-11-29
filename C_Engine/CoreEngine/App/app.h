@@ -11,7 +11,7 @@
     and the GL helpers platformPerspective() / platformLookAt().
 
     Places are found in the folders given to appInit() (*.rbxl, *.rbxlx).
-    Settings are saved to $HOME/.openblox.cfg.
+    Settings are saved to $HOME/.legacyblox.cfg.
 */
 
 #ifndef _APP_H_
@@ -26,16 +26,20 @@
 #include <vector>
 #include <algorithm>
 
+#include "../version.h"
 #include "../UI/ui.h"
 #include "library.h"
 #include "avatar.h"
 #include "online.h"
+#include "../Audio/audio.h"
+#include "sounds.h"
+#include "effects.h"
 
 // Game keys (held state) and menu keys, as sent by the platform
 enum AppKey {
     KEY_NONE, KEY_W, KEY_A, KEY_S, KEY_D, KEY_JUMP,
     KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_ZOOM_IN, KEY_ZOOM_OUT,
-    KEY_ENTER, KEY_BACK, KEY_COUNT
+    KEY_ENTER, KEY_BACK, KEY_LIST, KEY_COUNT
 };
 
 enum AppScreen { SCREEN_PICKER, SCREEN_LOADING, SCREEN_GAME, SCREEN_MENU, SCREEN_SETTINGS, SCREEN_AVATAR, SCREEN_CONNECTING,
@@ -47,6 +51,7 @@ struct AppSettings {
     bool sky = true;
     bool showFps = false;
     bool touchControls = true;
+    bool sound = true;
     // Single-touch joystick: left/right turns and pushing past the top jumps, so
     // one finger does everything (resistive screens). Off: the stick walks in
     // every direction, for screens where another finger can turn and jump.
@@ -109,6 +114,18 @@ struct App {
     float dragYaw = 0, dragPitch = 0;
     float lastPX = 0, lastPY = 0;
 
+    // The game screen (hud.h)
+    bool chatOpen = false;
+    std::string chatLine;
+    bool showTools = true, showList = true;
+    int menuTab = 0, menuAsk = 0;
+    char menuKey = 0;               // a letter typed in the menu
+    float menuScroll = 0;
+    float lastHealth = 100;
+    double hurtAt = -10;
+    int zoomTouch = 0;              // the zoom button held: -1 in, 1 out
+    float zoomPending = 0;          // from pinching and the mouse wheel
+
     // FPS counter
     double fpsTime = 0;
     int fpsFrames = 0;
@@ -140,7 +157,7 @@ static Browse browse;
 
 static std::string appSettingsPath() {
     const char *home = getenv("HOME");
-    return std::string(home ? home : ".") + "/.openblox.cfg";
+    return std::string(home ? home : ".") + "/.legacyblox.cfg";
 }
 
 static void appLoadSettings() {
@@ -155,6 +172,7 @@ static void appLoadSettings() {
         else if (!strcmp(key, "showFps")) app.settings.showFps = v != 0;
         else if (!strcmp(key, "touchControls")) app.settings.touchControls = v != 0;
         else if (!strcmp(key, "singleTouchStick")) app.settings.singleTouchStick = v != 0;
+        else if (!strcmp(key, "sound")) app.settings.sound = v != 0;
     }
     fclose(f);
 }
@@ -162,9 +180,9 @@ static void appLoadSettings() {
 static void appSaveSettings() {
     FILE *f = fopen(appSettingsPath().c_str(), "w");
     if (!f) return;
-    fprintf(f, "drawDistance %g\ntextures %d\nsky %d\nshowFps %d\ntouchControls %d\nsingleTouchStick %d\n",
+    fprintf(f, "drawDistance %g\ntextures %d\nsky %d\nshowFps %d\ntouchControls %d\nsingleTouchStick %d\nsound %d\n",
             app.settings.drawDistance, app.settings.textures, app.settings.sky,
-            app.settings.showFps, app.settings.touchControls, app.settings.singleTouchStick);
+            app.settings.showFps, app.settings.touchControls, app.settings.singleTouchStick, app.settings.sound);
     fclose(f);
 }
 
@@ -172,6 +190,7 @@ static void appApplySettings() {
     batchWorld.drawDistance = app.settings.drawDistance;
     renderTextures = app.settings.textures;
     renderSky = app.settings.sky;
+    audioSetEnabled(app.settings.sound);
 }
 
 // ---- places --------------------------------------------------------------------
@@ -224,6 +243,10 @@ static void appLoadUiImages() {
 static bool appAddressChar(char c) { return isalnum((unsigned char)c) || c == '.' || c == '-' || c == ':'; }
 
 static void appJoin(const std::string &address);        // browse.h
+static void hudChatOpen();                              // hud.h
+static void hudChatClose();
+static void hudChatType(char c);
+static void hudChatSend();
 static void browseAddServer();
 static void browseLoadServers();
 
@@ -235,12 +258,62 @@ static void appReloadGL() {
         app.places[i].thumbTried = false;
     }
     browse.pictures.clear();
+    effectsReloadGL();
+}
+
+static void appExploded(V3 at, float radius) {
+    effectsExplode(at, radius);
+    audioPlay(SOUND_PATH "collide.wav");
+}
+
+#ifdef OB_SCRIPTS
+// A place's own Sound objects (solo; online the server says what plays)
+static void appScriptSound(SoundNode *s, bool play) {
+    uint32_t key = (uint32_t)((uintptr_t)s >> 3) & 0x7fffffffu;
+    if (play) audioPlay(s->soundId, s->volume, s->looped, key);
+    else audioStop(key);
+}
+#endif
+
+// Without the client's character model: the same six parts, made here.
+static Node *appPlainCharacter() {
+    static const struct { const char *name; float size[3], at[3]; } body[6] = {
+        {"Torso", {2, 2, 1}, {0, 3, 0}}, {"Head", {2, 1, 1}, {0, 4.5f, 0}},
+        {"Left Arm", {1, 2, 1}, {1.5f, 3, 0}}, {"Right Arm", {1, 2, 1}, {-1.5f, 3, 0}},
+        {"Left Leg", {1, 2, 1}, {0.5f, 1, 0}}, {"Right Leg", {1, 2, 1}, {-0.5f, 1, 0}},
+    };
+    Node *model = new Node;
+    snprintf(model->name, sizeof(model->name), "Character");
+    snprintf(model->type, sizeof(model->type), "Model");
+    model->parent = nullptr;
+    for (int i = 0; i < 6; i++) {
+        Part *p = new Part;
+        snprintf(p->name, sizeof(p->name), "%s", body[i].name);
+        snprintf(p->type, sizeof(p->type), "Part");
+        p->scale.x = body[i].size[0]; p->scale.y = body[i].size[1]; p->scale.z = body[i].size[2];
+        p->cf.X = body[i].at[0]; p->cf.Y = body[i].at[1]; p->cf.Z = body[i].at[2];
+        p->surface[FACE_TOP] = p->surface[FACE_BOTTOM] = SURF_SMOOTH;
+        p->anchored = false;
+        p->parent = nullptr;
+        p->SetParent(model);
+        if (i == 1) {                       // the rounded head
+            Mesh *m = new Mesh;
+            snprintf(m->name, sizeof(m->name), "Mesh");
+            snprintf(m->type, sizeof(m->type), "SpecialMesh");
+            m->meshType = MESH_HEAD;
+            m->meshScale.x = m->meshScale.y = m->meshScale.z = 1.25f;
+            m->parent = nullptr;
+            m->SetParent(p);
+        }
+    }
+    return model;
 }
 
 static void appInit(const std::vector<std::string> &placeDirs, Node *characterModel) {
     memset(app.keys, 0, sizeof(app.keys));
     memset(app.fingers, 0, sizeof(app.fingers));
     app.placeDirs = placeDirs;
+    if (!characterModel) characterModel = appPlainCharacter();
     app.characterModel = characterModel;
     const char *user = getenv("USER");
     std::string defaultName = (user && *user && strcmp(user, "user") && strcmp(user, "root")) ? user : "Player";
@@ -248,15 +321,17 @@ static void appInit(const std::vector<std::string> &placeDirs, Node *characterMo
     appLoadSettings();
     appApplySettings();
     appScanPlaces();
-    if (contentDir[0]) {
-        char path[1200];
-        snprintf(path, sizeof(path), "%s/fonts/arial.fnt", contentDir);
-        if (!fontLoad(ui.font, path)) print_message("UI: can't load the font %s\n", path);
-    }
+    fontLoadDefault(ui.font, contentDir);
     appLoadUiImages();
     libraryLoad();
     browseLoadServers();
     gameDrawOthers = onlineDrawPlayers;
+    uiOnActivate = soundClick;
+    gameDrawEffects = effectsDraw;
+#ifdef OB_SCRIPTS
+    gameExploded = appExploded;
+    scriptOnSound = appScriptSound;
+#endif
     avatarLoad(defaultName);
     avatarApply(characterModel);
 }
@@ -265,9 +340,15 @@ static void appInit(const std::vector<std::string> &placeDirs, Node *characterMo
 
 static void appKey(AppKey k, bool down) {
     if (k <= KEY_NONE || k >= KEY_COUNT) return;
+    bool inGame = app.screen == SCREEN_GAME;
+    if (inGame && app.chatOpen) {               // typing: only Enter and Backspace act
+        if (!down) app.keys[k] = false;
+        else if (k == KEY_ENTER) hudChatSend();
+        else if (k == KEY_BACK) { if (!app.chatLine.empty()) app.chatLine.erase(app.chatLine.size() - 1); else hudChatClose(); }
+        return;
+    }
     app.keys[k] = down;
     if (!down) return;
-    bool inGame = app.screen == SCREEN_GAME;
     switch (k) {
         case KEY_UP:    if (!inGame) uiKey(UIKEY_UP); break;
         case KEY_DOWN:  if (!inGame) uiKey(UIKEY_DOWN); break;
@@ -275,6 +356,7 @@ static void appKey(AppKey k, bool down) {
         case KEY_RIGHT: if (!inGame) uiKey(UIKEY_RIGHT); break;
         case KEY_ENTER:
             if (app.screen == SCREEN_ADD_SERVER && ui.focus < 0) browseAddServer();
+            else if (inGame) hudChatOpen();
             else uiKey(UIKEY_ENTER);
             break;
         case KEY_BACK:
@@ -288,6 +370,7 @@ static void appKey(AppKey k, bool down) {
                 uiKey(UIKEY_BACK);
             }
             break;
+        case KEY_LIST: if (inGame) app.showList = !app.showList; break;
         default: break;
     }
 }
@@ -295,6 +378,12 @@ static void appKey(AppKey k, bool down) {
 
 // Typed characters (for the search box)
 static void appChar(char c) {
+    if (app.screen == SCREEN_GAME) {
+        if (app.chatOpen) hudChatType(c);
+        else if (c == '/') hudChatOpen();
+        return;
+    }
+    if (app.screen == SCREEN_MENU) { app.menuKey = (char)tolower((unsigned char)c); return; }
     if (app.screen == SCREEN_AVATAR) {
         if (avatar.tab == 2 && avatarNameChar(c)) { avatar.typing = true; avatarType(c); }
         return;
@@ -305,7 +394,10 @@ static void appChar(char c) {
 // ---- touch / pointer -----------------------------------------------------------
 
 enum TouchAction { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP };
-enum FingerRole { ROLE_NONE, ROLE_UI, ROLE_STICK, ROLE_JUMP, ROLE_CAMERA };
+enum FingerRole { ROLE_NONE, ROLE_UI, ROLE_STICK, ROLE_JUMP, ROLE_CAMERA, ROLE_ZOOM };
+
+// Zoom with the mouse wheel: positive moves away
+static void appZoom(float studs) { if (app.screen == SCREEN_GAME) app.zoomPending += studs; }
 
 // The tool buttons along the bottom of the screen
 static void hudToolRect(int i, int count, float *x, float *y, float *w, float *h) {
@@ -316,13 +408,14 @@ static void hudToolRect(int i, int count, float *x, float *y, float *w, float *h
 }
 
 // Where the HUD's controls are (shared by drawing and touch handling)
-struct HudLayout { float menuX, menuY, menuW, menuH, stickX, stickY, stickR, jumpX, jumpY, jumpR; };
+#define HUD_BAR 40.0f           // the top bar's height at 480 lines
+struct HudLayout { float stickX, stickY, stickR, jumpX, jumpY, jumpR, zoomX, zoomInY, zoomOutY, zoomR; };
 static HudLayout hudLayout() {
     float s = ui.height / 480.0f, w = (float)ui.width, h = (float)ui.height;
     HudLayout l;
-    l.menuX = 10 * s; l.menuY = 10 * s; l.menuW = 110 * s; l.menuH = 44 * s;
     l.stickR = 70 * s; l.stickX = 30 * s + l.stickR; l.stickY = h - 30 * s - l.stickR;
     l.jumpR = 50 * s; l.jumpX = w - 40 * s - l.jumpR; l.jumpY = h - 40 * s - l.jumpR;
+    l.zoomR = 24 * s; l.zoomX = w - 36 * s; l.zoomOutY = h - 178 * s; l.zoomInY = h - 236 * s;
     return l;
 }
 
@@ -349,12 +442,20 @@ static void appTouch(int id, TouchAction what, float x, float y) {
             HudLayout l = hudLayout();
             float sdx = x - l.stickX, sdy = y - l.stickY, jdx = x - l.jumpX, jdy = y - l.jumpY;
             bool onTool = false;
-            for (int i = 0; i < (int)app.tools.size() && !onTool; i++) {
+            for (int i = 0; i < (int)app.tools.size() && app.showTools && !onTool; i++) {
                 float bx, by, bw, bh;
                 hudToolRect(i, (int)app.tools.size(), &bx, &by, &bw, &bh);
                 onTool = uiInside(bx, by, bw, bh, x, y);
             }
-            if (uiInside(l.menuX, l.menuY, l.menuW, l.menuH, x, y) || onTool) f->role = ROLE_UI;
+            float s = ui.height / 480.0f;
+            float zdx = x - l.zoomX, zin = y - l.zoomInY, zout = y - l.zoomOutY, zr = l.zoomR * 1.2f;
+            // The top bar, and the chat's Send button under it
+            bool onChat = app.chatOpen && x < ui.width * 0.6f && y < ui.height * 0.6f;
+            if (y < HUD_BAR * s || onTool || onChat) f->role = ROLE_UI;
+            else if (app.settings.touchControls && (zdx * zdx + zin * zin < zr * zr || zdx * zdx + zout * zout < zr * zr)) {
+                f->role = ROLE_ZOOM;
+                app.zoomTouch = fabsf(zin) < fabsf(zout) ? -1 : 1;
+            }
             else if (app.settings.touchControls && sdx * sdx + sdy * sdy < (l.stickR * 1.4f) * (l.stickR * 1.4f)) f->role = ROLE_STICK;
             else if (app.settings.touchControls && jdx * jdx + jdy * jdy < (l.jumpR * 1.3f) * (l.jumpR * 1.3f)) f->role = ROLE_JUMP;
             else f->role = ROLE_CAMERA;
@@ -383,10 +484,21 @@ static void appTouch(int id, TouchAction what, float x, float y) {
             case ROLE_STICK:  app.stickPX = x; app.stickPY = y; break;
             // Dragging right turns the view right; dragging up swings the camera
             // down behind the character so the view tilts up.
-            case ROLE_CAMERA:
+            case ROLE_CAMERA: {
+                // Two fingers on the world: pinch to zoom
+                App::Finger *other = nullptr;
+                for (int i = 0; i < 5; i++)
+                    if (&app.fingers[i] != f && app.fingers[i].used && app.fingers[i].role == ROLE_CAMERA) other = &app.fingers[i];
+                if (other) {
+                    float before = hypotf(f->x - other->x, f->y - other->y), after = hypotf(x - other->x, y - other->y);
+                    app.zoomPending += (before - after) * 0.12f * 480.0f / ui.height;
+                    f->moved = other->moved = true;
+                    break;
+                }
                 if (fabsf(x - f->startX) + fabsf(y - f->startY) > 20.0f * ui.height / 480.0f) f->moved = true;
                 if (app.tool && !f->moved) return;      // maybe a tap: don't turn yet
                 app.dragYaw -= (x - f->x) * 0.4f; app.dragPitch += (y - f->y) * 0.4f; break;
+            }
             default: break;
         }
         f->x = x; f->y = y;
@@ -397,6 +509,7 @@ static void appTouch(int id, TouchAction what, float x, float y) {
     switch (f->role) {
         case ROLE_UI:    uiPointerUp(x, y); app.uiFinger = -1; break;
         case ROLE_STICK: appReleaseStick(); break;
+        case ROLE_ZOOM:  app.zoomTouch = 0; break;
         case ROLE_JUMP: {
             bool other = false;
             for (int i = 0; i < 5; i++)
@@ -444,6 +557,9 @@ static void appImageCover(const UiImage &img, float x, float y, float w, float h
 static void appEnterGame() {
     memset(app.keys, 0, sizeof(app.keys));
     app.stickActive = app.jumpTouch = app.cameraDrag = false;
+    app.zoomTouch = 0;
+    app.zoomPending = 0;
+    hudChatClose();
     app.stickX = app.stickY = 0;
     for (int i = 0; i < 5; i++)
         if (app.fingers[i].used && app.fingers[i].role != ROLE_UI) app.fingers[i].used = false;
@@ -602,7 +718,7 @@ static void appLoading() {
         appImageCover(app.background, 0, 0, (float)ui.width, (float)ui.height, uiRGBA(255, 255, 255));
         uiRect(0, 0, (float)ui.width, (float)ui.height, uiRGBA(10, 20, 40, 150));
     }
-    appTitle("OpenBLOX");
+    appTitle("LegacyBLOX");
     char msg[300];
     snprintf(msg, sizeof(msg), "Loading %s...", app.placeName.c_str());
     uiText(ui.width * 0.5f, ui.height * 0.5f - 15 * s, 26 * s, msg, UI_TEXT, UI_CENTER);
@@ -632,6 +748,11 @@ static void appDoLoading() {
     app.tool = 0;
     app.tapPending = false;
     app.tools.clear();
+    chatLines.clear();
+    soundsReset();
+    app.showTools = true;
+    app.lastHealth = 100;
+    app.hurtAt = -10;
 #ifdef OB_SCRIPTS
     gameFindTools(dm, app.tools);
 #endif
@@ -649,163 +770,65 @@ static void appLeavePlace() {
         avatarApply(app.characterModel);        // our own name again
         app.online = false;
     }
+    soundsReset();
+    effectsClear();
+    gameHideCharacter = false;
     gameUnload(app.dataModel);
     app.dataModel = nullptr;
     app.screen = SCREEN_PICKER;
     ui.focus = -1;
 }
 
-static void appSettings() {
-    float s = uiScale(), w = (float)ui.width;
-    if (app.settingsReturn == SCREEN_PICKER && app.background.tex) {
-        appImageCover(app.background, 0, 0, w, (float)ui.height, uiRGBA(255, 255, 255));
-        uiRect(0, 0, w, (float)ui.height, uiRGBA(10, 20, 40, 120));
-    }
-    uiRect(w * 0.5f - 280 * s, 10 * s, 560 * s, ui.height - 20 * s, UI_PANEL);
-    appTitle("Settings");
-    float x = w * 0.5f - 250 * s, bw = 500 * s, bh = 44 * s, y = 70 * s, gap = 51 * s;
+// The settings, two to a row: also a tab of the pause menu.
+static void appSettingsRows(float x, float y, float w, float h) {
+    float s = uiScale(), gap = 8 * s, bw = (w - gap) * 0.5f, bh = fminf(48 * s, (h - 3 * gap) / 4);
     char label[96];
-
-    snprintf(label, sizeof(label), "Draw distance: %d studs", (int)app.settings.drawDistance);
-    uiText(x, y + 12 * s, 22 * s, label, UI_TEXT);
-    if (uiButton(x + bw - 130 * s, y, 60 * s, bh, "-")) app.settings.drawDistance = fmaxf(100, app.settings.drawDistance - 50);
-    if (uiButton(x + bw - 60 * s, y, 60 * s, bh, "+")) app.settings.drawDistance = fminf(1000, app.settings.drawDistance + 50);
-    y += gap;
-    if (uiButton(x, y, bw, bh, app.settings.textures ? "Surface textures: on" : "Surface textures: off", app.settings.textures))
-        app.settings.textures = !app.settings.textures;
-    y += gap;
-    if (uiButton(x, y, bw, bh, app.settings.sky ? "Sky: on" : "Sky: off", app.settings.sky))
-        app.settings.sky = !app.settings.sky;
-    y += gap;
-    if (uiButton(x, y, bw, bh, app.settings.touchControls ? "Touch controls: on" : "Touch controls: off", app.settings.touchControls))
-        app.settings.touchControls = !app.settings.touchControls;
-    y += gap;
-    if (uiButton(x, y, bw, bh, app.settings.singleTouchStick ? "Joystick: single-touch" : "Joystick: regular",
-                 app.settings.singleTouchStick))
-        app.settings.singleTouchStick = !app.settings.singleTouchStick;
-    y += gap;
-    if (uiButton(x, y, bw, bh, app.settings.showFps ? "Show FPS: on" : "Show FPS: off", app.settings.showFps))
-        app.settings.showFps = !app.settings.showFps;
-    y += gap + 10 * s;
-    if (app.settingsReturn == SCREEN_PICKER) {
-        if (uiButton(x, y, bw * 0.32f, bh, "Back") || ui.keyPressed[UIKEY_BACK]) {
-            appSaveSettings();
-            app.screen = SCREEN_PICKER;
-            ui.focus = -1;
-        }
-        if (uiButton(x + bw * 0.34f, y, bw * 0.32f, bh, "Rescan places")) { appScanPlaces(); app.message.clear(); }
-        if (uiButton(x + bw * 0.68f, y, bw * 0.32f, bh, "Quit")) { appSaveSettings(); app.quit = true; }
-        appApplySettings();
-        return;
-    }
-    if (uiButton(x, y, bw, bh, "Back") || ui.keyPressed[UIKEY_BACK]) {
-        appSaveSettings();
-        app.screen = app.settingsReturn;
-        ui.focus = -1;
+    snprintf(label, sizeof(label), "Draw distance: %d", (int)app.settings.drawDistance);
+    uiTextFit(x + 6 * s, y + bh * 0.5f - 11 * s, 22 * s, label, bw - 140 * s, UI_TEXT);
+    if (uiButton(x + bw - 124 * s, y, 58 * s, bh, "-")) app.settings.drawDistance = fmaxf(100, app.settings.drawDistance - 50);
+    if (uiButton(x + bw - 60 * s, y, 58 * s, bh, "+")) app.settings.drawDistance = fminf(1000, app.settings.drawDistance + 50);
+    struct Toggle { const char *on, *off; bool *value; } toggles[6] = {
+        {"Sound: on", "Sound: off", &app.settings.sound},
+        {"Surface textures: on", "Surface textures: off", &app.settings.textures},
+        {"Sky: on", "Sky: off", &app.settings.sky},
+        {"Touch controls: on", "Touch controls: off", &app.settings.touchControls},
+        {"Joystick: single-touch", "Joystick: regular", &app.settings.singleTouchStick},
+        {"Show FPS: on", "Show FPS: off", &app.settings.showFps},
+    };
+    for (int i = 0; i < 6; i++) {
+        int cell = i + 1;
+        if (uiButton(x + (cell % 2) * (bw + gap), y + (cell / 2) * (bh + gap), bw, bh,
+                     *toggles[i].value ? toggles[i].on : toggles[i].off, *toggles[i].value))
+            *toggles[i].value = !*toggles[i].value;
     }
     appApplySettings();
 }
 
-static void appMenu() {
+static void appSettings() {
     float s = uiScale(), w = (float)ui.width;
-    float bw = 360 * s, bh = 52 * s, x = w * 0.5f - bw * 0.5f, y = 100 * s, gap = 64 * s;
-    uiRect(x - 20 * s, 20 * s, bw + 40 * s, 5 * gap + 100 * s, UI_PANEL);
-    appTitle(app.placeName.c_str());
-    if (uiButton(x, y, bw, bh, "Resume") || ui.keyPressed[UIKEY_BACK]) appEnterGame();
-    y += gap;
-    if (uiButton(x, y, bw, bh, "Reset character")) {
-        if (app.online) netSendReset();         // the server decides: die, then respawn
-        else characterSpawn(gameWorld);
-        appEnterGame();
+    if (app.background.tex) {
+        appImageCover(app.background, 0, 0, w, (float)ui.height, uiRGBA(255, 255, 255));
+        uiRect(0, 0, w, (float)ui.height, uiRGBA(10, 20, 40, 120));
     }
-    y += gap;
-    if (uiButton(x, y, bw, bh, "Settings")) { app.settingsReturn = SCREEN_MENU; app.screen = SCREEN_SETTINGS; ui.focus = -1; }
-    y += gap;
-    if (uiButton(x, y, bw, bh, "Leave place")) appLeavePlace();
-    y += gap;
-    if (uiButton(x, y, bw, bh, "Quit")) app.quit = true;
+    uiRect(w * 0.5f - 320 * s, 10 * s, 640 * s, ui.height - 20 * s, UI_PANEL);
+    appTitle("Settings");
+    uiText(w - 16 * s, ui.height - 26 * s, 15 * s, "LegacyBLOX " LB_VERSION, UI_TEXT_DIM, UI_RIGHT);
+    float x = w * 0.5f - 300 * s, bw = 600 * s, bh = 52 * s;
+    appSettingsRows(x, 80 * s, bw, 250 * s);
+    float y = ui.height - 90 * s;
+    if (uiButton(x, y, bw * 0.32f, bh, "Back") || ui.keyPressed[UIKEY_BACK]) {
+        appSaveSettings();
+        app.screen = SCREEN_PICKER;
+        ui.focus = -1;
+    }
+    if (uiButton(x + bw * 0.34f, y, bw * 0.32f, bh, "Rescan places")) { appScanPlaces(); app.message.clear(); }
+    if (uiButton(x + bw * 0.68f, y, bw * 0.32f, bh, "Quit")) { appSaveSettings(); app.quit = true; }
 }
 
-// In-game overlay: menu button, FPS, touch joystick and jump button.
-static void appHud() {
-    float s = uiScale(), w = (float)ui.width;
-    HudLayout l = hudLayout();
-    if (uiButton(l.menuX, l.menuY, l.menuW, l.menuH, "Menu") || ui.keyPressed[UIKEY_BACK]) {
-        app.screen = SCREEN_MENU;
-        ui.focus = 0;
-        return;
-    }
-    if (app.online) onlineHud((app.settings.showFps ? 40 : 10) * s);
-    if (app.settings.showFps) {
-        char t[32];
-        snprintf(t, sizeof(t), "%.0f fps", app.fps);
-        uiText(w - 10 * s, 12 * s, 20 * s, t, UI_TEXT, UI_RIGHT);
-    }
-    // Messages and hints that scripts put in Workspace (2007 style)
-    if (gameWorld) {
-        for (size_t i = 0; i < gameWorld->children.size(); i++) {
-            TextNode *t = dynamic_cast<TextNode*>(gameWorld->children[i]);
-            if (!t || t->text.empty()) continue;
-            if (!strcmp(t->type, "Hint")) {
-                uiRect(0, 0, w, 30 * s, uiRGBA(0, 0, 0, 150));
-                uiTextFit(w * 0.5f, 4 * s, 20 * s, t->text.c_str(), w - 20 * s, UI_TEXT, UI_CENTER);
-            } else {
-                float h = (float)ui.height;
-                uiRect(0, h * 0.35f, w, h * 0.2f, uiRGBA(0, 0, 0, 150));
-                uiTextFit(w * 0.5f, h * 0.45f - 14 * s, 28 * s, t->text.c_str(), w - 40 * s, UI_TEXT, UI_CENTER);
-            }
-        }
-    }
-#ifdef OB_SCRIPTS
-    // Building tools: tap one to hold it, then tap the world
-    static const char *toolNames[4] = {"", "Hammer", "Clone", "Move"};
-    for (int i = 0; i < (int)app.tools.size(); i++) {
-        float bx, by, bw, bh;
-        hudToolRect(i, (int)app.tools.size(), &bx, &by, &bw, &bh);
-        int t = app.tools[i];
-        if (uiButton(bx, by, bw, bh, toolNames[t], app.tool == t, true)) {
-            app.tool = app.tool == t ? 0 : t;
-            gameHeldPart = nullptr;
-            net.selfFlags = 0;
-        }
-    }
-    if (app.tool) {
-        const char *hint = app.tool == TOOL_HAMMER ? "Tap a brick to break it" : app.tool == TOOL_CLONE ? "Tap a brick to copy it" :
-                           gameHeldPart || (net.selfFlags & NET_SELF_HOLDING) ? "Tap where to put it" : "Tap a brick to pick it up";
-        uiText(w * 0.5f, ui.height - 78 * s, 18 * s, hint, UI_TEXT, UI_CENTER);
-    }
-#endif
-    if (!app.settings.touchControls) return;
+#include "hud.h"
 
-    // Fingers were given their roles in appTouch(); here the stick is read and drawn.
-    float r = l.stickR, cx = l.stickX, cy = l.stickY;
-    float kx = cx, ky = cy;
-    app.stickJump = false;
-    if (app.stickActive) {
-        float dx = app.stickPX - cx, dy = app.stickPY - cy, len = sqrtf(dx * dx + dy * dy);
-        app.stickJump = app.settings.singleTouchStick && dy < -r * 1.25f;   // pushed past the top of the ring
-        if (len > r) { dx *= r / len; dy *= r / len; }
-        // Single-touch: a small dead zone so walking straight doesn't also turn
-        app.stickX = (app.settings.singleTouchStick && fabsf(dx) < r * 0.15f) ? 0 : dx / r;
-        app.stickY = dy / r;
-        kx = cx + dx; ky = cy + dy;
-    }
-    uiCircle(cx, cy, r, uiRGBA(0, 0, 0, 90));
-    if (app.settings.singleTouchStick) {
-        // Jump marker above the ring
-        float my = cy - r * 1.25f;
-        UiColor mc = app.stickJump ? uiRGBA(255, 210, 60, 230) : uiRGBA(255, 255, 255, 120);
-        uiPush(0);
-        UiVtx tri[3] = {{cx, my - 14 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}},
-                        {cx - 14 * s, my + 4 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}},
-                        {cx + 14 * s, my + 4 * s, 0, 0, {mc.r, mc.g, mc.b, mc.a}}};
-        ui.verts.insert(ui.verts.end(), tri, tri + 3);
-        ui.segments.back().count += 3;
-    }
-    uiCircle(kx, ky, r * 0.45f, uiRGBA(255, 255, 255, app.stickActive ? 170 : 110));
-    uiCircle(l.jumpX, l.jumpY, l.jumpR, uiRGBA(0, 0, 0, app.jumpTouch ? 150 : 90));
-    uiText(l.jumpX, l.jumpY - 13 * s, 24 * s, "Jump", UI_TEXT, UI_CENTER);
-}
+// Platforms without a physical keyboard show theirs while this is true.
+static bool appWantsKeyboard() { return app.screen == SCREEN_GAME && app.chatOpen; }
 
 static void appRenderWorld() {
     glViewport(0, 0, ui.width, ui.height);
@@ -853,14 +876,12 @@ static void appFrame(float dt, int width, int height) {
     }
     browsePictures();
 
-    bool inPlace = app.dataModel && (app.screen == SCREEN_GAME || app.screen == SCREEN_MENU ||
-                                     (app.screen == SCREEN_SETTINGS && app.settingsReturn == SCREEN_MENU));
+    bool inPlace = app.dataModel && (app.screen == SCREEN_GAME || app.screen == SCREEN_MENU);
     if (inPlace) {
         // The HUD runs first so it can take the pointer from the camera.
         uiBegin(width, height);
         if (app.screen == SCREEN_GAME) appHud();
-        else if (app.screen == SCREEN_MENU) appMenu();
-        else appSettings();
+        else appMenu();
 
         bool playing = app.screen == SCREEN_GAME;
         // Keyboard: WASD walk, arrows turn/tilt. Stick: single-touch walks up/down
@@ -873,11 +894,22 @@ static void appFrame(float dt, int width, int height) {
         float yaw = ((app.keys[KEY_LEFT] ? 1.0f : 0.0f) - (app.keys[KEY_RIGHT] ? 1.0f : 0.0f) - stickTurn) * 120.0f * dt
                     + app.dragYaw;
         float pitch = ((app.keys[KEY_UP] ? 1.0f : 0.0f) - (app.keys[KEY_DOWN] ? 1.0f : 0.0f)) * 90.0f * dt + app.dragPitch;
-        float zoom = ((app.keys[KEY_ZOOM_OUT] ? 1.0f : 0.0f) - (app.keys[KEY_ZOOM_IN] ? 1.0f : 0.0f)) * 30.0f * dt;
+        float zoom = ((app.keys[KEY_ZOOM_OUT] ? 1.0f : 0.0f) - (app.keys[KEY_ZOOM_IN] ? 1.0f : 0.0f) + app.zoomTouch) * 30.0f * dt
+                     + app.zoomPending;
+        app.zoomPending = 0;
         bool jump = app.keys[KEY_JUMP] || app.jumpTouch || app.stickJump;
         app.dragYaw = app.dragPitch = 0;
         if (!playing) { moveX = moveZ = yaw = pitch = zoom = 0; jump = false; }
         if (app.online && !syncApply()) netFail("The server sent a world this game can't read");
+        for (size_t i = 0; i < net.sounds.size(); i++) {
+            const NetSound &n = net.sounds[i];
+            if (n.flags & NET_SOUND_PLAY) audioPlay(n.id, n.volume / 100.0f, (n.flags & NET_SOUND_LOOP) != 0, n.key);
+            else audioStop(n.key);
+        }
+        net.sounds.clear();
+        for (size_t i = 0; i < net.explosions.size(); i++)
+            appExploded(v3(net.explosions[i].x, net.explosions[i].y, net.explosions[i].z), net.explosions[i].radius);
+        net.explosions.clear();
         // Online the world never pauses: others are playing in it
         if (app.screen == SCREEN_GAME || app.screen == SCREEN_MENU || app.online)
             gameUpdate(app.dataModel, moveX, moveZ, jump, yaw, pitch, zoom, playing || app.online ? dt : 0);
@@ -887,10 +919,27 @@ static void appFrame(float dt, int width, int height) {
             dead = gameHumanoid && gameHumanoid->health <= 0;
 #endif
             onlineUpdate(app.characterModel, dead);
+            for (size_t i = 0; i < net.chats.size(); i++) {
+                const NetPlayer *from = netFindPlayer(net.chats[i].first);
+                if (from || net.chats[i].first == net.id) chatAdd(from ? from->name : net.name, net.chats[i].second);
+            }
+            net.chats.clear();
             if (app.screen == SCREEN_GAME) onlineDrawNames(APP_FOV);
+        }
+        {
+            bool dead = false;
+#ifdef OB_SCRIPTS
+            dead = gameHumanoid && gameHumanoid->health <= 0;
+#endif
+            if (dead && !gameHideCharacter) effectsBreak(player.parts, player.pos, player.yaw, v3mul(player.vel, 0.5f));
+            gameHideCharacter = dead;
+            effectsUpdate(playing || app.online ? dt : 0);
+            bool moving = fabsf(player.vel.x) + fabsf(player.vel.z) > 1 && (playing || app.online);
+            soundsCharacter(playing || app.online ? dt : 0, dead, moving);
         }
 #ifdef OB_SCRIPTS
         if (app.tapPending && playing && app.tool) {
+            soundsTool(app.tool);
             // The ray from the camera through the tapped pixel
             V3 fwd = v3norm(v3sub(player.camTarget, player.camEye));
             V3 right = v3norm(v3cross(fwd, v3(0, 1, 0))), up = v3cross(right, fwd);

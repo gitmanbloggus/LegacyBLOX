@@ -38,7 +38,7 @@ Build order:
 | 2 | World events and physics sync, with the server as source | built (`SERVER.md`) |
 | 3 | Client sources and speed-based switching | |
 | 4 | PHP accounts, friends, avatars, places, tickets | places and instances: a C++ lobby for now (`SERVER.md`) |
-| 5 | UI: 2016-style top bar and player list, health, sounds, chat, pause menu, particles, GUI objects, touch zoom (in-game chat needs step 1 only) | |
+| 5 | UI: 2016-style top bar and player list, health, sounds, chat, pause menu, particles, GUI objects, touch zoom (in-game chat needs step 1 only) | built, except GUI objects (put off with Natural Disasters) |
 
 ## 1. What it has to do
 
@@ -242,7 +242,7 @@ The matchmaker lives in the API service and keeps the `instances` table up to da
    games than spreading players thin). Reserve a slot for 60 s (the ticket's life) and return the
    ticket.
 2. **No room:** start a new instance. Choose the host with the most free capacity (CPU and
-   memory from heartbeats), spawn `openblox-server --place <hash> --instance <id> --port <p>`
+   memory from heartbeats), spawn `legacyblox-server --place <hash> --instance <id> --port <p>`
    (the place file comes from the asset store), mark it `starting`, and tell the client to retry
    in 2 s. Booting takes about a second for the test places on a PC. With several joins at once,
    only one start happens per place at a time (row lock on the place).
@@ -385,7 +385,7 @@ Under the hood:
 ## 12. Deployment
 
 - **Production:** one Linux host (a 2-core VPS with 2-4 GB RAM is plenty to start). Docker
-  Compose or plain systemd units: `openblox-api`, `postgres`, and game servers spawned by the API
+  Compose or plain systemd units: `legacyblox-api`, `postgres`, and game servers spawned by the API
   service.
 - **Ports:** 443/tcp (API) and a UDP range for instances (for example 30000-30200). Behind a home
   router that means port forwarding for the UDP range.

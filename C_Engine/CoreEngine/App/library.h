@@ -1,7 +1,7 @@
 /*
     OpenBLOX place library: play counts, last-played times and thumbnails.
 
-    Kept in $HOME/.openblox/:
+    Kept in $HOME/.legacyblox/:
       places.txt        one line per place: <plays> <last played, unix time> <name>
       thumbs/<name>.obt a snapshot of the place, taken a couple of seconds after
                         it is first entered: "OBT1", width, height (uint16 LE),
@@ -32,7 +32,7 @@ static std::map<std::string, PlaceStats> placeStats;
 
 static std::string libraryDir() {
     const char *home = getenv("HOME");
-    return std::string(home ? home : ".") + "/.openblox";
+    return std::string(home ? home : ".") + "/.legacyblox";
 }
 
 static void libraryLoad() {

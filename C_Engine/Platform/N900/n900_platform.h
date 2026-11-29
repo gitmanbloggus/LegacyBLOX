@@ -50,6 +50,7 @@ struct Platform {
 static void platformOnKey(KeySym key, bool down, unsigned int modifiers);
 static void platformOnText(char c);     // a typed character
 static void platformOnFocusLost();      // forget held keys
+static void platformOnWheel(int steps);  // mouse wheel: positive is away
 enum { POINTER_DOWN, POINTER_MOVE, POINTER_UP };
 static void platformOnPointer(int what, float x, float y);
 
@@ -129,7 +130,7 @@ static bool platformInit() {
     plat.win = XCreateWindow(plat.dpy, RootWindow(plat.dpy, screen), 0, 0, plat.width, plat.height, 0,
                              depth, InputOutput, visual, CWColormap | CWBorderPixel | CWEventMask, &swa);
     if (vi) XFree(vi);
-    XStoreName(plat.dpy, plat.win, "OpenBLOX");
+    XStoreName(plat.dpy, plat.win, "LegacyBLOX");
     // Hildon's window manager only gives keyboard focus to windows that say
     // they take input; without this the N900's keyboard never reaches us.
     XWMHints hints;
@@ -229,6 +230,8 @@ static void platformPollEvents() {
                 break;
             }
             case ButtonPress:
+                if (e.xbutton.button == Button4 || e.xbutton.button == Button5)
+                    platformOnWheel(e.xbutton.button == Button5 ? 1 : -1);
                 // Button1: touchscreen / left mouse; Button3: right mouse (camera on a PC)
                 if (e.xbutton.button == Button1 || e.xbutton.button == Button3) {
                     plat.pointerDown = true;

@@ -104,13 +104,17 @@ the character in range. Handhelds simulate at most 40 loose assemblies at once.
 The loader now also keeps: Script/LocalScript (`Source` at full length, `Disabled`),
 Message/Hint (`Text`), the Value classes (`Value`) and Humanoid (`Health`, `MaxHealth`, `WalkSpeed`).
 
+Also: `Sound` objects (`SoundId`, `Volume`, `Looped`, `Play`, `Stop`) with sounds from the
+client content (`rbxasset://`), `Player.Chatted`, and the 2007 health regeneration. Online,
+Scripts run on the server and what they play and explode reaches every player.
+
 ## 4. Results on the test places
 
 - **2006 boat place:** 2 scripts start, no errors.
 - **Autumn:** 53 of 56 scripts start. The rest:
   - 3 are real bugs in the place's own code (`h.Health = h.Health =100` in HealScript; a missing
     `end` in RemoveSnaps and Message Brick), so 2007 Roblox reported the same errors.
-  - `Chatted` exists but never fires (no chat yet).
+  - `Chatted` fires from the in-game chat, so chat commands work.
   - One script expects a part called `Altar` that isn't in Workspace.
 - **2011 Natural Disasters:** 10 scripts start, and the round script runs whole rounds:
   - The intermission counts down.

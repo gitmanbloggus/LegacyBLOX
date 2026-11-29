@@ -1,10 +1,10 @@
 /*
     OpenBLOX for the Nokia N900 (Maemo 5): OpenGL ES 1.1 through EGL on X11.
 
-    Usage: openblox [place.rbxl | folder ...]
+    Usage: legacyblox [place.rbxl | folder ...]
     With a place file it starts straight in that place; otherwise it shows the
     place picker for the given folders, $OB_PLACES, the current folder,
-    ~/MyDocs/openblox and ~/MyDocs.
+    ~/MyDocs/legacyblox and ~/MyDocs.
     The client content folder (textures, sky, fonts) is found through
     $OB_CONTENT, then ./content.
 */
@@ -28,6 +28,7 @@ float maxPartDist = 256;
 #include "CoreEngine/Debug/dumpTree.h"
 #include "CoreEngine/Debug/charSim.h"
 #include "CoreEngine/App/app.h"
+#include "Platform/N900/audio_pulse.h"
 
 // The legacy immediate-mode renderer and level menu are not used on the N900.
 void render_cf(CFrame, vec3, int, float, int) {}
@@ -63,11 +64,13 @@ static void platformOnKey(KeySym k, bool down, unsigned int modifiers) {
         case XK_o: case XK_O: key = KEY_ZOOM_OUT; break;
         case XK_Return: case XK_KP_Enter: key = KEY_ENTER; break;
         case XK_BackSpace: case XK_Escape: key = KEY_BACK; break;
+        case XK_Tab:          key = KEY_LIST; break;
     }
     appKey(key, down);
 }
 
 static void platformOnText(char c) { appChar(c); }
+static void platformOnWheel(int steps) { appZoom(steps * 3.0f); }
 static void platformOnFocusLost() { appFocusLost(); }
 
 static void platformOnPointer(int what, float x, float y) {
@@ -118,7 +121,7 @@ int main(int argc, char **argv) {
     if (getenv("OB_PLACES")) dirs.push_back(getenv("OB_PLACES"));
     dirs.push_back(".");
     if (const char *home = getenv("HOME")) {
-        dirs.push_back(std::string(home) + "/MyDocs/openblox");
+        dirs.push_back(std::string(home) + "/MyDocs/legacyblox");
         dirs.push_back(std::string(home) + "/MyDocs");
     }
 
@@ -131,6 +134,7 @@ int main(int argc, char **argv) {
         characterModel = loadPlace(path, false);
     }
     appInit(dirs, characterModel);
+    audioStart();
 
     if (!startPlace.empty()) {
         PlaceEntry p;
@@ -185,6 +189,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    audioShutdown();
     if (app.dataModel) gameUnload(app.dataModel);
     platformShutdown();
     return 0;

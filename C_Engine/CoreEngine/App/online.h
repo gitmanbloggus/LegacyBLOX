@@ -9,12 +9,28 @@
 #include "../Net/client.h"
 #include "worldsync.h"
 
+static void soundsJoined();      // sounds.h
+
 struct OnlineLook {
     int id;
     std::string name;
     Node *model;                    // a dressed copy of the character
     std::vector<CharPart> parts;
+    bool dead;
 };
+
+static void effectsBreak(const std::vector<CharPart> &parts, V3 pos, float yaw, V3 push);     // effects.h
+
+#define CHAT_MAX 120
+
+struct ChatLine { std::string name, text; double time; };
+static std::vector<ChatLine> chatLines;     // oldest first
+
+static void chatAdd(const std::string &name, const std::string &text) {
+    ChatLine c = {name, text, platformTime()};
+    chatLines.push_back(c);
+    if (chatLines.size() > 40) chatLines.erase(chatLines.begin());
+}
 
 static std::vector<OnlineLook> onlineLooks;
 static std::string onlineNotice;
@@ -43,6 +59,7 @@ static void onlineSyncLooks(Node *characterModel) {
         OnlineLook l;
         l.id = p.id;
         l.name = p.name;
+        l.dead = false;
         l.model = cloneTree(characterModel);
         std::string face = p.face;
         if (face != "classic" && face != "none") {      // a face this device doesn't have
@@ -77,6 +94,18 @@ static void onlineUpdate(Node *characterModel, bool dead) {
     s.flags = (player.forcefield > 0 ? NET_FLAG_FORCEFIELD : 0) | (dead ? NET_FLAG_DEAD : 0);
     netSendState(s, now);
     onlineSyncLooks(characterModel);
+    // Others who died fall to pieces
+    for (size_t i = 0; i < onlineLooks.size(); i++) {
+        NetPlayer *p = netFindPlayer(onlineLooks[i].id);
+        NetCharState st;
+        if (!p || !netPlayerState(*p, now, st)) continue;
+        bool gone = (st.flags & NET_FLAG_DEAD) != 0;
+        if (gone && !onlineLooks[i].dead)
+            effectsBreak(onlineLooks[i].parts, v3(st.x, st.y, st.z), st.yaw, v3(0, 0, 0));
+        onlineLooks[i].dead = gone;
+    }
+    for (size_t i = 0; i < net.notices.size(); i++) chatAdd("", net.notices[i]);
+    if (!net.notices.empty()) soundsJoined();
     if (!net.notices.empty()) {
         onlineNotice = net.notices.back();
         onlineNoticeUntil = now + 4;
@@ -100,23 +129,16 @@ static void onlineDrawNames(float fov) {
         float size = 18 * s;
         uiText(x + s, y - size + s, size, net.players[i].name.c_str(), uiRGBA(0, 0, 0, 200), UI_CENTER);
         uiText(x, y - size, size, net.players[i].name.c_str(), UI_TEXT, UI_CENTER);
+        // What they just said, in a bubble over the name
+        for (size_t k = chatLines.size(); k > 0 && now - chatLines[k - 1].time < 6; k--) {
+            if (chatLines[k - 1].name != net.players[i].name) continue;
+            const char *said = chatLines[k - 1].text.c_str();
+            float tw = fminf(fontTextWidth(ui.font, said, size), 260 * s);
+            uiRect(x - tw * 0.5f - 8 * s, y - 2 * size - 8 * s, tw + 16 * s, size + 6 * s, uiRGBA(255, 255, 255, 225));
+            uiTextFit(x, y - 2 * size - 5 * s, size, said, 262 * s, uiRGBA(20, 20, 20), UI_CENTER);
+            break;
+        }
     }
-}
-
-// The player list (top right), the ping and "X joined" notices.
-static void onlineHud(float top) {
-    float s = uiScale(), w = (float)ui.width, lw = 170 * s, row = 22 * s, x = w - lw - 8 * s;
-    int shown = (int)net.players.size() < 8 ? (int)net.players.size() : 8;
-    uiRect(x, top, lw, (shown + 2) * row + 6 * s, uiRGBA(0, 0, 0, 110));
-    uiTextFit(x + 8 * s, top + 4 * s, 18 * s, net.name.c_str(), lw - 16 * s, UI_FOCUS);
-    for (int i = 0; i < shown; i++)
-        uiTextFit(x + 8 * s, top + 4 * s + (i + 1) * row, 18 * s, net.players[i].name.c_str(), lw - 16 * s, UI_TEXT);
-    char text[64];
-    if ((int)net.players.size() > shown) snprintf(text, sizeof(text), "+%d more   %d ms", (int)net.players.size() - shown, net.ping);
-    else snprintf(text, sizeof(text), "%d ms", net.ping);
-    uiText(w - 16 * s, top + 8 * s + (shown + 1) * row, 15 * s, text, UI_TEXT_DIM, UI_RIGHT);
-    if (!onlineNotice.empty() && platformTime() < onlineNoticeUntil)
-        uiText(w * 0.5f, 58 * s, 20 * s, onlineNotice.c_str(), UI_TEXT, UI_CENTER);
 }
 
 // ---- the server's place on this device ------------------------------------------

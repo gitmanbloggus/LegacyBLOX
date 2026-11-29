@@ -86,6 +86,7 @@ static void (*scriptOnPartsChanged)(Node *n) = nullptr;
 enum StructChange { STRUCT_ADDED, STRUCT_REMOVED, STRUCT_CHANGED, STRUCT_MAKE_JOINTS, STRUCT_BREAK_JOINTS };
 static void (*scriptOnStructure)(Node *n, int change) = nullptr;
 static void (*scriptOnExplosion)(ExplosionNode *e) = nullptr;
+static void (*scriptOnSound)(SoundNode *s, bool play) = nullptr;
 static Node *scriptCharacter = nullptr;      // the local character model (set by the game)
 static void (*scriptTeleportCharacter)(double x, double y, double z) = nullptr;
 
@@ -477,13 +478,14 @@ static Node *toInstance(lua_State *L, int i) {
     return *(Node **)p;
 }
 
-enum NodeKind { K_NODE, K_PART, K_SCRIPT, K_TEXT, K_VALUE, K_HUMANOID, K_PLAYER };
+enum NodeKind { K_NODE, K_PART, K_SCRIPT, K_TEXT, K_VALUE, K_HUMANOID, K_PLAYER, K_SOUND };
 // The class, worked out once per object (dynamic_cast is slow on the N900's ARM)
 static inline int nodeKind(Node *n) {
     if (n->scriptKind < 0) {
         n->scriptKind = dynamic_cast<Part*>(n) ? K_PART : dynamic_cast<ScriptNode*>(n) ? K_SCRIPT :
                         dynamic_cast<TextNode*>(n) ? K_TEXT : dynamic_cast<ValueNode*>(n) ? K_VALUE :
-                        dynamic_cast<HumanoidNode*>(n) ? K_HUMANOID : dynamic_cast<PlayerNode*>(n) ? K_PLAYER : K_NODE;
+                        dynamic_cast<HumanoidNode*>(n) ? K_HUMANOID : dynamic_cast<PlayerNode*>(n) ? K_PLAYER :
+                        dynamic_cast<SoundNode*>(n) ? K_SOUND : K_NODE;
     }
     return n->scriptKind;
 }
@@ -679,7 +681,17 @@ static int mMoveTo(lua_State *L) {
 static int mDebrisAddItem(lua_State *L);
 static void queueThread(lua_State *L, lua_State *thread, double delay);
 
+static int soundCall(lua_State *L, bool play) {
+    SoundNode *s = dynamic_cast<SoundNode*>(toInstance(L, 1));
+    if (!s) return luaL_error(L, "not a Sound");
+    if (scriptOnSound) scriptOnSound(s, play);
+    return 0;
+}
+static int mPlay(lua_State *L) { return soundCall(L, true); }
+static int mStop(lua_State *L) { return soundCall(L, false); }
+
 static const struct { const char *name; lua_CFunction fn; } instanceMethods[] = {
+    {"Play", mPlay}, {"play", mPlay}, {"Stop", mStop}, {"stop", mStop}, {"Pause", mStop}, {"pause", mStop},
     {"GetChildren", mGetChildren}, {"FindFirstChild", mFindFirstChild}, {"Remove", mRemove}, {"Destroy", mRemove},
     {"Clone", mClone}, {"IsA", mIsA}, {"GetFullName", mGetFullName}, {"MakeJoints", mMakeJoints}, {"BreakJoints", mBreakJoints},
     {"TakeDamage", mTakeDamage}, {"IsDescendantOf", mIsDescendantOf}, {"Children", mGetChildren},
@@ -788,7 +800,8 @@ enum PropId {
     P_NONE, P_NAME, P_CLASSNAME, P_PARENT, P_ARCHIVABLE, P_POSITION, P_SIZE, P_CFRAME, P_BRICKCOLOR,
     P_TRANSPARENCY, P_REFLECTANCE, P_ANCHORED, P_CANCOLLIDE, P_LOCKED, P_VELOCITY, P_ROTVELOCITY,
     P_SURFACE, P_DISABLED, P_TEXT, P_VALUE, P_HEALTH, P_MAXHEALTH, P_WALKSPEED, P_CHARACTER,
-    P_DATAREADY, P_USERID, P_LOCALPLAYER, P_WORKSPACE, P_BLASTRADIUS, P_BLASTPRESSURE
+    P_DATAREADY, P_USERID, P_LOCALPLAYER, P_WORKSPACE, P_BLASTRADIUS, P_BLASTPRESSURE,
+    P_SOUNDID, P_VOLUME, P_LOOPED
 };
 enum MemberType { M_PROP, M_METHOD, M_EVENT };
 struct Member { int type, id; };
@@ -807,7 +820,8 @@ static const std::unordered_map<std::string, Member> &memberTable() {
         {"Value", P_VALUE}, {"Health", P_HEALTH}, {"MaxHealth", P_MAXHEALTH}, {"WalkSpeed", P_WALKSPEED},
         {"Character", P_CHARACTER}, {"DataReady", P_DATAREADY}, {"userId", P_USERID}, {"UserId", P_USERID},
         {"LocalPlayer", P_LOCALPLAYER}, {"Workspace", P_WORKSPACE}, {"BlastRadius", P_BLASTRADIUS},
-        {"BlastPressure", P_BLASTPRESSURE}, {nullptr, 0}};
+        {"BlastPressure", P_BLASTPRESSURE}, {"SoundId", P_SOUNDID}, {"Volume", P_VOLUME}, {"Looped", P_LOOPED},
+        {nullptr, 0}};
     for (int i = 0; props[i].name; i++) t[props[i].name] = Member{M_PROP, props[i].id};
     for (int i = 0; instanceMethods[i].name; i++) t[instanceMethods[i].name] = Member{M_METHOD, i};
     for (int e = 0; e < EV_COUNT; e++) t[scriptEventNames[e]] = Member{M_EVENT, e};
@@ -861,6 +875,13 @@ static bool getProperty(lua_State *L, Node *n, int id) {
     switch (kind) {
         case K_SCRIPT: if (id == P_DISABLED) { lua_pushboolean(L, static_cast<ScriptNode*>(n)->disabled); return true; } break;
         case K_TEXT: if (id == P_TEXT) { lua_pushstring(L, static_cast<TextNode*>(n)->text.c_str()); return true; } break;
+        case K_SOUND: {
+            SoundNode *s = static_cast<SoundNode*>(n);
+            if (id == P_SOUNDID) { lua_pushstring(L, s->soundId.c_str()); return true; }
+            if (id == P_VOLUME) { lua_pushnumber(L, s->volume); return true; }
+            if (id == P_LOOPED) { lua_pushboolean(L, s->looped); return true; }
+            break;
+        }
         case K_VALUE:
             if (id == P_VALUE) {
                 ValueNode *v = static_cast<ValueNode*>(n);
@@ -942,6 +963,13 @@ static bool setProperty(lua_State *L, Node *n, int id, const char *k) {
     switch (kind) {
         case K_SCRIPT: if (id == P_DISABLED) { static_cast<ScriptNode*>(n)->disabled = lua_toboolean(L, 3) != 0; return true; } break;
         case K_TEXT: if (id == P_TEXT) { static_cast<TextNode*>(n)->text = luaL_checkstring(L, 3); return true; } break;
+        case K_SOUND: {
+            SoundNode *s = static_cast<SoundNode*>(n);
+            if (id == P_SOUNDID) { s->soundId = luaL_checkstring(L, 3); return true; }
+            if (id == P_VOLUME) { s->volume = (float)luaL_checknumber(L, 3); return true; }
+            if (id == P_LOOPED) { s->looped = lua_toboolean(L, 3) != 0; return true; }
+            break;
+        }
         case K_VALUE:
             if (id == P_VALUE) {
                 ValueNode *v = static_cast<ValueNode*>(n);
@@ -1032,6 +1060,7 @@ static int instanceNew(lua_State *L) {
     else if (!strcmp(c, "Message") || !strcmp(c, "Hint")) n = new TextNode;
     else if (!strcmp(c, "Script") || !strcmp(c, "LocalScript")) n = new ScriptNode;
     else if (!strcmp(c, "Humanoid")) n = new HumanoidNode;
+    else if (!strcmp(c, "Sound")) n = new SoundNode;
     else if (strstr(c, "Value")) {
         ValueNode *v = new ValueNode;
         if (!strcmp(c, "StringValue")) v->kind = VALUE_STRING;

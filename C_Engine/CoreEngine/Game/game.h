@@ -110,8 +110,10 @@ static void gameReloadGL() {
 }
 #endif
 
+static bool gameHideCharacter = false;          // it is dead: in pieces
 static char gamePlayerName[24] = "Player";      // set by the avatar editor
 static void (*gameDrawOthers)() = nullptr;      // other players, in an online game
+static void (*gameDrawEffects)() = nullptr;     // particles, after everything else
 // Online the server runs the scripts and decides what happens to the world.
 static bool gameRemote = false;
 // Character models in the world: never part of the physics, collision or replication.
@@ -188,7 +190,8 @@ static void gameFreeBuffers() {
 static Node *gameCharacterModel = nullptr;     // the character as an instance in Workspace (for scripts)
 static HumanoidNode *gameHumanoid = nullptr;
 static std::vector<Part*> gameTouchingBefore;
-static float gameRespawnTimer = 0;
+static float gameRespawnTimer = 0, gameRegenTimer = 0;
+static PlayerNode *gameLocalPlayer = nullptr;
 
 // Parts scripts are changing: drawn and collided live every frame instead of
 // baked, so a moving or flickering part costs nothing extra. Parts that scripts
@@ -404,7 +407,18 @@ static void gameApplyStructure() {
                       (int)added.size(), (int)physics.bodies.size());
 }
 
+// The 2007 character's Health script: one percent of the maximum back each second.
+static void gameRegenerate(HumanoidNode *h, float &timer, float dt) {
+    if ((timer += dt) < 1) return;
+    float s = timer;
+    timer = 0;
+    if (!h || h->health <= 0 || h->health >= h->maxHealth) return;
+    float health = h->health + 0.01f * s * h->maxHealth;
+    h->health = health * 1.05f < h->maxHealth ? health : h->maxHealth;
+}
+
 static void (*gameExplodeOthers)(V3 at, float radius) = nullptr;      // the server's players
+static void (*gameExploded)(V3 at, float radius) = nullptr;           // to show or tell of it
 
 // An Explosion: breaks joints and throws loose parts, and kills characters in range.
 static void gameExplode(ExplosionNode *e) {
@@ -436,6 +450,7 @@ static void gameExplode(ExplosionNode *e) {
         fireEvent(gameHumanoid, EV_DIED, nullptr);
     }
     if (gameExplodeOthers) gameExplodeOthers(at, r);
+    if (gameExploded) gameExploded(at, r);
 }
 
 // Players service, the local player and its character model, then the scripts.
@@ -504,6 +519,7 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
     model->parent = nullptr;
     model->SetParent(gameWorld);
     pl->character = model;
+    gameLocalPlayer = pl;
     gameCharacterModel = model;
     gameCharacters.push_back(model);
     scriptCharacter = model;
@@ -545,6 +561,7 @@ static void gameScriptUpdate(float dt) {
         if (ms > 8) print_message("Scripts: slow step %.1f ms\n", ms);
     }
 
+    if (!gameRemote) gameRegenerate(gameHumanoid, gameRegenTimer, dt);
     if (!gameRemote && gameHumanoid && gameHumanoid->health <= 0) {
         if ((gameRespawnTimer += dt) >= 5.0f) {         // 2007: respawn about five seconds after dying
             gameRespawnTimer = 0;
@@ -554,6 +571,15 @@ static void gameScriptUpdate(float dt) {
     }
 
     gameUpdateScriptedParts();
+}
+#endif
+
+#ifndef OB_SERVER
+// Reset: the character dies and comes back, as in Roblox.
+static void gameKillCharacter() {
+    if (!gameHumanoid || gameHumanoid->health <= 0) { if (!gameHumanoid) characterSpawn(gameWorld); return; }
+    gameHumanoid->health = 0;
+    fireEvent(gameHumanoid, EV_DIED, nullptr);
 }
 #endif
 
@@ -640,6 +666,7 @@ static void gameUnload(Node *dataModel) {
     gameRemoved.clear(); gameSeeds.clear(); gameFresh.clear();
     gameCharacterModel = nullptr;
     gameHumanoid = nullptr;
+    gameLocalPlayer = nullptr;
 #endif
     gameCharacters.clear();
     gameRemote = false;
@@ -683,9 +710,10 @@ static void gameRender() {
     drawPartsBatched(gameScriptedParts);
 #endif
     if (renderSky) skyDraw(eye);    // only where nothing opaque was drawn
-    characterRender();
+    if (!gameHideCharacter) characterRender();
     if (gameDrawOthers) gameDrawOthers();
     batchDrawTransparent();
+    if (gameDrawEffects) gameDrawEffects();
 }
 
 #endif

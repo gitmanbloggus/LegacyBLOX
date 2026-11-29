@@ -263,7 +263,7 @@ static void browsePlay(int place, int instance) {
 // The left half: the chosen place (local) or the most popular one (online).
 static void browseFeatured(float x, float y, float w) {
     float s = uiScale(), h = (float)ui.height, th = w * 9 / 16;
-    float playH = 62 * s, playY = h - playH - 14 * s;
+    float playH = 62 * s, playY = h - playH - (contentDir[0] ? 14 : 34) * s;
     if (browse.online) {
         if (net.stage != NET_LOBBY || net.places.empty()) return;
         int best = 0;
@@ -421,11 +421,22 @@ static void browseHome() {
         } else if (shown.empty()) {
             uiTextFit(mx, my, 20 * s, net.places.empty() ? "This server has no places." : "Nobody is playing yet.", mw, UI_TEXT_DIM);
         }
+    } else if (!contentDir[0] && app.places.empty()) {
+        uiTextFit(mx, my, 18 * s, "No client content or places found.", mw, UI_TEXT);
+        uiTextFit(mx, my + 26 * s, 16 * s, "Copy a content folder and .rbxl files to", mw, UI_TEXT_DIM);
+        for (size_t i = 0; i < app.placeDirs.size() && i < 4; i++)
+            uiTextFit(mx, my + (50 + 22 * i) * s, 16 * s, app.placeDirs[i].c_str(), mw, UI_TEXT_DIM);
     } else if (shown.empty()) {
         uiTextFit(mx, my, 18 * s, app.places.empty() ? "No places yet: copy .rbxl files to" : "Nothing played yet", mw, UI_TEXT_DIM);
         if (app.places.empty())
             for (size_t i = 0; i < app.placeDirs.size() && i < 4; i++)
                 uiTextFit(mx, my + (26 + 24 * i) * s, 16 * s, app.placeDirs[i].c_str(), mw, UI_TEXT_DIM);
+    }
+    // Without the client's content everything is plain: say why
+    if (!contentDir[0] && app.message.empty()) {
+        uiRect(0, h - 26 * s, w, 26 * s, uiRGBA(0, 0, 0, 200));
+        uiTextFit(w * 0.5f, h - 22 * s, 16 * s, "No client content folder found: plain colours, no sounds (see the README)",
+                  w - 20 * s, uiRGBA(255, 210, 90), UI_CENTER);
     }
     if (!app.message.empty()) {
         uiRect(0, h - 30 * s, w, 30 * s, uiRGBA(0, 0, 0, 200));

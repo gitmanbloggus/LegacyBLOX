@@ -31,19 +31,13 @@ struct UiFont {
     bool ok = false;
 };
 
-static bool fontLoad(UiFont &f, const char *path) {
+// A font file already in memory.
+static bool fontRead(UiFont &f, const unsigned char *file, size_t size) {
     f.ok = false;
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return false;
-    std::vector<unsigned char> file;
-    unsigned char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) file.insert(file.end(), buf, buf + n);
-    fclose(fp);
-    if (file.size() < 8) return false;
+    if (size < 8) return false;
 
     int outLen = 0;
-    char *data = stbi_zlib_decode_malloc_guesssize_headerflag((const char *)file.data() + 4, (int)file.size() - 4,
+    char *data = stbi_zlib_decode_malloc_guesssize_headerflag((const char *)file + 4, (int)size - 4,
                                                              1 << 20, &outLen, 1);
     if (!data) return false;
     const unsigned char *d = (const unsigned char *)data;
@@ -71,6 +65,27 @@ static bool fontLoad(UiFont &f, const char *path) {
     free(data);
     f.ok = true;
     return true;
+}
+
+static bool fontLoad(UiFont &f, const char *path) {
+    f.ok = false;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    std::vector<unsigned char> file;
+    unsigned char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) file.insert(file.end(), buf, buf + n);
+    fclose(fp);
+    return fontRead(f, file.data(), file.size());
+}
+
+#include "font_builtin.h"
+
+// The client's font, or ours if there is none.
+static void fontLoadDefault(UiFont &f, const char *content) {
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/fonts/arial.fnt", content);
+    if (!content[0] || !fontLoad(f, path)) fontRead(f, fontBuiltIn, sizeof(fontBuiltIn));
 }
 
 // Width of a string at a given pixel height.
