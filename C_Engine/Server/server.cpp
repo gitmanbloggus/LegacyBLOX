@@ -580,7 +580,8 @@ static std::string besideProgram(const char *relative) {
 
 static int usage() {
     fprintf(stderr, "Usage: legacyblox-server [--name TEXT] [--port N] [--max-players N] [--max-instances N] [--empty-close SECONDS]\n"
-                    "                       [--bind ADDRESS] [--web-port N] [--web-bind ADDRESS] [--sync-rate N] [--sim-rate N] place.rbxl | folder ...\n");
+                    "                       [--bind ADDRESS] [--web-port N] [--web-bind ADDRESS] [--sync-rate N] [--sim-rate N] place.rbxl | folder ...\n"
+                    "Published places go into the first folder given.\n");
     return 2;
 }
 
@@ -648,8 +649,13 @@ int main(int argc, char **argv) {
     if (lobby) {
         close(udp);
         static Lobby l;
-        for (size_t i = 0; i < paths.size(); i++) lobbyAddPlaces(l, paths[i]);
-        if (l.places.empty()) { fprintf(stderr, "No XML place files found\n"); return 1; }
+        for (size_t i = 0; i < paths.size(); i++) {
+            lobbyAddPlaces(l, paths[i]);
+            if (!l.placesDir.empty()) continue;
+            if (DIR *dir = opendir(paths[i])) { l.placesDir = paths[i]; closedir(dir); }
+        }
+        // (an empty folder is fine: places can be published into it)
+        if (l.places.empty() && l.placesDir.empty()) { fprintf(stderr, "No XML place files found\n"); return 1; }
         l.port = port; l.maxPlayers = maxPlayers; l.maxInstances = maxInstances; l.emptyClose = emptyClose;
         l.syncRate = syncRate; l.simRate = simRate; l.bind = bindTo; l.self = "/proc/self/exe";
         if (serverName) l.name = netCleanText(serverName, 40);

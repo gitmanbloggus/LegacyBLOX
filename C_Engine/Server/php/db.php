@@ -37,6 +37,14 @@ function db(): PDO
             CREATE INDEX IF NOT EXISTS attempts_what ON attempts (what, at);
         ');
     }
+    // 0: player, 1: may publish places, 2: admin (since accounts began without it)
+    if (!in_array('role', array_column($db->query('PRAGMA table_info(users)')->fetchAll(), 'name'))) {
+        try {
+            $db->exec('ALTER TABLE users ADD COLUMN role INTEGER NOT NULL DEFAULT 0');
+        } catch (PDOException $e) {
+            // another request added it first
+        }
+    }
     return $db;
 }
 

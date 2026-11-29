@@ -16,7 +16,7 @@
 #include "classes.h"
 
 enum EditorTool { EDIT_SELECT, EDIT_MOVE, EDIT_SIZE, EDIT_ROTATE };
-enum EditorPopup { POPUP_NONE, POPUP_COLOUR, POPUP_SURFACE, POPUP_INSERT, POPUP_LEAVE, POPUP_BLOCKS };
+enum EditorPopup { POPUP_NONE, POPUP_COLOUR, POPUP_SURFACE, POPUP_INSERT, POPUP_LEAVE, POPUP_BLOCKS, POPUP_PUBLISH };
 
 #define EDIT_TOOLBAR 52.0f      // at 600 lines
 #define EDIT_PANEL   270.0f
@@ -67,6 +67,7 @@ static bool editorTouchesView(float px, float py) {
     editorView(&x, &y, &w, &h);
     if (editor.popup != POPUP_NONE) return false;
     if (editor.tool != EDIT_SELECT && px < 330 * s && py > ui.height - 120 * s) return false;      // the nudge pad
+    if (px > x + w - 132 * s && py < y + 58 * s) return false;                  // Publish
     return uiInside(x, y, w, h, px, py);
 }
 
@@ -659,6 +660,7 @@ static bool editorButton(float &x, float w, const char *label, bool on = false) 
 }
 
 #include "blockui.h"
+#include "publish.h"
 
 static void editorExplorer(float x, float y, float w, float h) {
     float s = editorScale(), row = 30 * s;
@@ -870,6 +872,14 @@ static void editorPopups() {
 // The whole editor interface. Returns 1 to leave, 2 to play-test.
 static int editorUi() {
     float s = editorScale(), w = (float)ui.width, h = (float)ui.height;
+    if (editor.popup == POPUP_PUBLISH) {
+        if (!publishScreen()) {
+            appStopTyping();
+            netClose();
+            editor.popup = POPUP_NONE;
+        }
+        return 0;
+    }
     if (editor.popup == POPUP_BLOCKS) {
         if (!blocksScreen()) {
             appStopTyping();
@@ -916,6 +926,8 @@ static int editorUi() {
     }
     uiTextFit(vx + 8 * s, vy + 6 * s, 17 * s, (editor.name + (editor.dirty ? " *" : "")).c_str(), vw * 0.6f, UI_TEXT);
     if (!editor.status.empty()) uiText(vx + 8 * s, vy + 28 * s, 17 * s, editor.status.c_str(), uiRGBA(255, 215, 90));
+
+    if (!busy && uiButton(vx + vw - 126 * s, vy + 8 * s, 118 * s, 44 * s, "Publish", false, true)) publishOpen();
 
     // ---- the toolbar ----
     uiRect(0, 0, w, vy, uiRGBA(16, 24, 40, 255));

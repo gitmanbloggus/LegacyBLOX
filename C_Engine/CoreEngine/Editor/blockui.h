@@ -2,7 +2,8 @@
     The block script screen: categories and their blocks on the left, the
     script on the right. Drag a block across (or tap it) to add it, drag blocks
     to reorder them, drag one back to the left to throw it away, and tap a white
-    value to change it. Included by editor.h.
+    value to change it. Blocks that give a value are dragged onto a white box,
+    or picked from the list that tapping the box shows. Included by editor.h.
 */
 
 #ifndef _EDITOR_BLOCKUI_H_
@@ -16,7 +17,8 @@ struct BlockRow {
     bool end;                   // the closing bar of a block that holds others
     float x, y, h, w;           // (w: known once drawn)
 };
-struct BlockChip { int id, value; float x, y, w, h; };
+// A white box: which block's, which value, and the statement it is part of
+struct BlockChip { int id, value, owner; float x, y, w, h; };
 
 static struct {
     Node *node = nullptr;       // the script
@@ -32,6 +34,7 @@ static struct {
     // A value being changed
     int editId = 0, editValue = 0;
     UiField field;
+    const char *hint = nullptr;     // shown along the bottom until the next touch
 } blocks;
 
 static void blocksOpen(Node *script) {
@@ -46,6 +49,7 @@ static void blocksOpen(Node *script) {
     blocks.pressKind = -1;
     blocks.dragging = false;
     blocks.scroll = blocks.codeScroll = 0;
+    blocks.hint = nullptr;
 }
 
 // The list a block is in, and where in it
@@ -56,10 +60,26 @@ static std::vector<Block> *blocksFind(std::vector<Block> &list, int id, size_t *
     }
     return nullptr;
 }
-static Block *blocksGet(int id) {
-    size_t at;
-    std::vector<Block> *in = id ? blocksFind(blocks.list, id, &at) : nullptr;
-    return in ? &(*in)[at] : nullptr;
+// Any block, in the script or in another's box
+static Block *blocksLook(std::vector<Block> &list, int id) {
+    for (size_t i = 0; i < list.size(); i++) {
+        if (list[i].id == id) return &list[i];
+        if (Block *b = blocksLook(list[i].body, id)) return b;
+        for (int v = 0; v < BLOCK_VALUES; v++)
+            if (Block *b = blocksLook(list[i].inner[v], id)) return b;
+    }
+    return nullptr;
+}
+static Block *blocksGet(int id) { return id ? blocksLook(blocks.list, id) : nullptr; }
+
+// The block a statement is inside (0: none)
+static int blocksHolder(const std::vector<Block> &list, int id, int holder) {
+    for (size_t i = 0; i < list.size(); i++) {
+        if (list[i].id == id) return holder;
+        int found = blocksHolder(list[i].body, id, list[i].id);
+        if (found >= 0) return found;
+    }
+    return -1;
 }
 
 static void blocksChanged() {
@@ -122,8 +142,25 @@ static void blocksDelete(int id) {
 // A block tapped in the palette goes after the selected block, or inside it if
 // it holds blocks, or at the end of the script.
 static void blocksAdd(int kind) {
+    if (blockKinds[kind].reports) { blocks.hint = "Drag it onto a white box"; return; }
     Block b = blockMake(kind);
     int parent = 0, before = 0;
+    std::string id = blockKinds[kind].id;
+    // "Otherwise" goes after the "If" that is selected, or that the selection is in
+    if (id == "else" || id == "elseif") {
+        for (int at = blocks.selected; at > 0; at = blocksHolder(blocks.list, at, 0)) {
+            Block *sel = blocksGet(at);
+            std::string what = sel ? blockKinds[sel->kind].id : "";
+            if (!blockIsIf(what) && what != "elseif") continue;
+            size_t where;
+            std::vector<Block> *in = blocksFind(blocks.list, at, &where);
+            parent = blocksHolder(blocks.list, at, 0);
+            before = in && where + 1 < in->size() ? (*in)[where + 1].id : 0;
+            blocksInsert(b, parent, before);
+            blocksChanged();
+            return;
+        }
+    }
     size_t at;
     std::vector<Block> *in = blocks.selected ? blocksFind(blocks.list, blocks.selected, &at) : nullptr;
     if (in && !blockKinds[kind].event) {
@@ -166,7 +203,8 @@ static void blocksRows(std::vector<Block> &list, int parent, float x, float &y, 
 
 static UiColor blockColour(int kind, int alpha = 255) {
     static const unsigned char c[BG_COUNT][3] = {{196, 140, 20}, {200, 100, 30}, {120, 80, 190}, {50, 110, 200}, {40, 150, 90},
-                                                 {170, 60, 100}, {30, 140, 150}, {190, 60, 50}};
+                                                 {170, 60, 100}, {30, 140, 150}, {190, 60, 50}, {215, 115, 0},
+                                                 {80, 90, 175}, {95, 135, 40}, {120, 105, 90}};
     const unsigned char *k = c[blockKinds[kind].group];
     return uiRGBA(k[0], k[1], k[2], alpha);
 }
@@ -179,62 +217,119 @@ static std::string blockShown(const Block &b, int v) {
         if (value == "hit") return "what was hit";
         return value.substr(value.find_last_of('/') + 1);
     }
-    if (blockKinds[b.kind].types[v] == BV_TEXT && value.empty()) return " ";
+    if (blockKinds[b.kind].types[v] == BV_BOOL) return "?";
+    if (value.empty()) return " ";
     return value;
 }
 
-// One block's shape, words and values. Returns its width.
-static float blockDraw(const Block &b, float x, float y, float most, bool lit, std::vector<BlockChip> *chips) {
-    float s = editorScale(), size = 17 * s, h = 44 * s;
+// The width a block takes with letters of this size
+static float blockMeasure(const Block &b, float size) {
+    float k = size / 17.0f;
     const char *words = blockKinds[b.kind].words;
-    // Measure, then shrink the writing if the block would not fit
-    float width = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        width = 20 * s;
-        int v = 0;
-        for (const char *p = words; *p;) {
-            const char *hole = strstr(p, "{}");
-            std::string piece = hole ? std::string(p, hole - p) : std::string(p);
-            width += fontTextWidth(ui.font, piece.c_str(), size);
-            if (!hole) break;
-            if (blockKinds[b.kind].types[v] == BV_COLOUR) width += 44 * s;
-            else width += fminf(fontTextWidth(ui.font, blockShown(b, v).c_str(), size), 180 * s) + 20 * s;
-            v++;
-            p = hole + 2;
-        }
-        if (width <= most || pass) break;
-        size *= fmaxf(0.6f, most / width);
-    }
-    if (lit) uiRect(x - 3 * s, y - 3 * s, width + 6 * s, h + 6 * s, uiRGBA(255, 255, 255));
-    uiRect(x, y, width, h, blockColour(b.kind));
-    float at = x + 10 * s;
+    float width = 20 * k;
     int v = 0;
     for (const char *p = words; *p;) {
+        const char *hole = strstr(p, "{}");
+        std::string piece = hole ? std::string(p, hole - p) : std::string(p);
+        width += fontTextWidth(ui.font, piece.c_str(), size);
+        if (!hole) break;
+        if (!b.inner[v].empty()) width += blockMeasure(b.inner[v][0], size) + 4 * k;
+        else if (blockKinds[b.kind].types[v] == BV_COLOUR) width += 44 * k;
+        else width += fminf(fontTextWidth(ui.font, blockShown(b, v).c_str(), size), 180 * k) + 20 * k;
+        v++;
+        p = hole + 2;
+    }
+    return width;
+}
+
+static void blockPaint(const Block &b, float x, float y, float h, float size, int owner, std::vector<BlockChip> *chips) {
+    float s = editorScale(), k = size / 17.0f;
+    uiRect(x, y, blockMeasure(b, size), h, blockColour(b.kind));
+    float at = x + 10 * k;
+    int v = 0;
+    for (const char *p = blockKinds[b.kind].words; *p;) {
         const char *hole = strstr(p, "{}");
         std::string piece = hole ? std::string(p, hole - p) : std::string(p);
         uiText(at, y + (h - size) * 0.5f, size, piece.c_str(), UI_TEXT);
         at += fontTextWidth(ui.font, piece.c_str(), size);
         if (!hole) break;
-        float cw;
-        if (blockKinds[b.kind].types[v] == BV_COLOUR) {
-            cw = 44 * s;
-            unsigned char c[4];
-            brickColorRGBA(atoi(b.values[v].c_str()), 0, c);
-            uiRect(at + 2 * s, y + 7 * s, cw - 4 * s, h - 14 * s, uiRGBA(255, 255, 255));
-            uiRect(at + 5 * s, y + 10 * s, cw - 10 * s, h - 20 * s, uiRGBA(c[0], c[1], c[2]));
+        float cw, inset = fminf(3 * s, h * 0.1f);
+        if (!b.inner[v].empty()) {
+            cw = blockMeasure(b.inner[v][0], size) + 4 * k;
+            // (the box before what is in it: a tap takes the innermost)
+            if (chips) { BlockChip c = {b.id, v, owner, at, y, cw, h}; chips->push_back(c); }
+            uiRect(at + 2 * k - 1.5f * s, y + inset - 1.5f * s, cw - 4 * k + 3 * s, h - 2 * inset + 3 * s, uiRGBA(255, 255, 255, 200));
+            blockPaint(b.inner[v][0], at + 2 * k, y + inset, h - 2 * inset, size, owner, chips);
         } else {
-            std::string shown = blockShown(b, v);
-            float tw = fminf(fontTextWidth(ui.font, shown.c_str(), size), 180 * s);
-            cw = tw + 20 * s;
-            uiRect(at + 2 * s, y + 7 * s, cw - 4 * s, h - 14 * s, uiRGBA(245, 248, 255));
-            uiTextFit(at + cw * 0.5f, y + (h - size) * 0.5f, size, shown.c_str(), tw + 2 * s, uiRGBA(20, 25, 35), UI_CENTER);
+            float pad = fminf(7 * s, h * 0.16f);
+            if (blockKinds[b.kind].types[v] == BV_COLOUR) {
+                cw = 44 * k;
+                unsigned char c[4];
+                brickColorRGBA(atoi(b.values[v].c_str()), 0, c);
+                uiRect(at + 2 * k, y + pad, cw - 4 * k, h - 2 * pad, uiRGBA(255, 255, 255));
+                uiRect(at + 5 * k, y + pad + 3 * k, cw - 10 * k, h - 2 * pad - 6 * k, uiRGBA(c[0], c[1], c[2]));
+            } else {
+                std::string shown = blockShown(b, v);
+                float tw = fminf(fontTextWidth(ui.font, shown.c_str(), size), 180 * k);
+                cw = tw + 20 * k;
+                bool condition = blockKinds[b.kind].types[v] == BV_BOOL;
+                uiRect(at + 2 * k, y + pad, cw - 4 * k, h - 2 * pad, condition ? uiRGBA(30, 35, 60) : uiRGBA(245, 248, 255));
+                uiTextFit(at + cw * 0.5f, y + (h - size) * 0.5f, size, shown.c_str(), tw + 2 * k,
+                          condition ? UI_TEXT : uiRGBA(20, 25, 35), UI_CENTER);
+            }
+            if (chips) { BlockChip c = {b.id, v, owner, at, y, cw, h}; chips->push_back(c); }
         }
-        if (chips) { BlockChip c = {b.id, v, at, y, cw, h}; chips->push_back(c); }
         at += cw;
         v++;
         p = hole + 2;
     }
+}
+
+// One block's shape, words and values. Returns its width.
+static float blockDraw(const Block &b, float x, float y, float most, bool lit, std::vector<BlockChip> *chips) {
+    float s = editorScale(), size = 17 * s, h = 44 * s;
+    // Shrink the writing if the block would not fit
+    float width = blockMeasure(b, size);
+    if (width > most) {
+        size *= fmaxf(0.5f, most / width);
+        width = blockMeasure(b, size);
+    }
+    if (lit) uiRect(x - 3 * s, y - 3 * s, width + 6 * s, h + 6 * s, uiRGBA(255, 255, 255));
+    blockPaint(b, x, y, h, size, b.id, chips);
     return width;
+}
+
+// The last box drawn there that the block would go in (-1: none)
+static int blockChipAt(const std::vector<BlockChip> &chips, float px, float py, int reporter) {
+    for (int i = (int)chips.size() - 1; i >= 0; i--) {
+        const BlockChip &c = chips[i];
+        if (!uiInside(c.x, c.y, c.w, c.h, px, py)) continue;
+        if (reporter < 0) return i;
+        Block *b = blocksGet(c.id);
+        if (b && blockFits(b->kind, c.value, reporter)) return i;
+    }
+    return -1;
+}
+
+static void blocksPut(int id, int value, int reporter) {
+    Block *b = blocksGet(id);
+    if (!b || !blockFits(b->kind, value, reporter)) return;
+    b->inner[value].assign(1, blockMake(reporter));
+    b->values[value].clear();
+    blocksChanged();
+}
+
+// The variables the script mentions
+static void blocksNames(const std::vector<Block> &list, std::vector<std::string> &out) {
+    for (size_t i = 0; i < list.size(); i++) {
+        const Block &b = list[i];
+        for (int v = 0; v < blockValueCount(b.kind); v++) {
+            if (blockKinds[b.kind].types[v] == BV_NAME && !b.values[v].empty() &&
+                std::find(out.begin(), out.end(), b.values[v]) == out.end()) out.push_back(b.values[v]);
+            blocksNames(b.inner[v], out);
+        }
+        blocksNames(b.body, out);
+    }
 }
 
 // ---- changing a value -------------------------------------------------------------
@@ -269,19 +364,108 @@ static void blocksEditValue() {
     uiRect(0, 0, w, h, uiRGBA(0, 0, 0, 170));
     float pw = 520 * s, x = (w - pw) * 0.5f, y = 40 * s;
     bool back = ui.keyPressed[UIKEY_BACK] && uiTyping == nullptr;
-    if (type == BV_NUMBER || type == BV_TEXT) {
-        uiRect(x, y, pw, 190 * s, uiRGBA(20, 28, 44, 255));
-        uiText(x + 14 * s, y + 12 * s, 22 * s, type == BV_NUMBER ? "Number" : "Text", UI_TEXT);
+    // The blocks that could go in this box
+    std::vector<int> fit;
+    for (int k = 0; k < BLOCK_KINDS; k++) if (blockFits(b->kind, v, k)) fit.push_back(k);
+    // (where text or a number goes, conditions are the unlikely choice: last)
+    if (type == BV_ANY) std::stable_partition(fit.begin(), fit.end(), [](int k) { return blockKinds[k].reports != BR_BOOL; });
+    // A list of them to tap; true once one was put in
+    auto reporters = [&](float lx, float top, float lw, float lh) {
+        float row = 50 * s;
+        browseScroll(lx, top, lw, lh, fit.size() * row, blocks.listScroll);
+        for (size_t i = (size_t)(blocks.listScroll / row); i < fit.size(); i++) {
+            float ry = top + i * row - blocks.listScroll;
+            if (ry < top - 1) continue;
+            if (ry + row > top + lh + 1) break;
+            float bw = blockDraw(blockMake(fit[i]), lx + 4 * s, ry + 3 * s, lw - 30 * s, false, nullptr);
+            if (ui.releasedThisFrame && !ui.dragged && uiInside(lx, ry, bw + 8 * s, row, ui.pressX, ui.pressY)) {
+                blocksPut(blocks.editId, v, fit[i]);
+                return true;
+            }
+        }
+        return false;
+    };
+    auto take = [&]() {         // the block in the box, taken out again
+        b->inner[v].clear();
+        b->values[v] = type == BV_NUMBER ? "0" : "";
+        blocksChanged();
+        blocks.editId = 0;
+    };
+    if (type == BV_NUMBER || type == BV_TEXT || type == BV_ANY || type == BV_NAME) {
+        std::vector<std::string> names;
+        if (type == BV_NAME) blocksNames(blocks.list, names);
+        bool held = !b->inner[v].empty(), more = !fit.empty() || !names.empty();
+        float ph = more ? h - y - 16 * s : 190 * s;
+        pw = 620 * s; x = (w - pw) * 0.5f;
+        uiRect(x, y, pw, ph, uiRGBA(20, 28, 44, 255));
+        uiText(x + 14 * s, y + 12 * s, 22 * s, type == BV_NUMBER ? "Number" : type == BV_NAME ? "Variable name" :
+               type == BV_ANY ? "Number or text" : "Text", UI_TEXT);
         // A number is typed afresh, showing the old one until then; text is edited
-        uiField(x + 14 * s, y + 52 * s, pw - 28 * s, 54 * s, blocks.field, type == BV_NUMBER ? b->values[v].c_str() : "text");
-        bool ok = uiButton(x + 14 * s, y + 122 * s, pw * 0.5f - 20 * s, 52 * s, "OK", false, true) || blocks.field.entered;
-        bool cancel = uiButton(x + pw * 0.5f + 6 * s, y + 122 * s, pw * 0.5f - 20 * s, 52 * s, "Cancel", false, true) || back;
+        uiField(x + 14 * s, y + 46 * s, pw - 250 * s, 54 * s, blocks.field,
+                held ? "type to replace the block" : type == BV_NUMBER ? b->values[v].c_str() : "type here");
+        bool ok = uiButton(x + pw - 226 * s, y + 46 * s, 100 * s, 54 * s, "OK", false, true) || blocks.field.entered;
+        bool cancel = uiButton(x + pw - 118 * s, y + 46 * s, 104 * s, 54 * s, "Cancel", false, true) || back;
         blocks.field.entered = false;
-        if (ok && !(type == BV_NUMBER && blocks.field.text.empty())) {
+        if (ok && !((type == BV_NUMBER || type == BV_NAME || held) && blocks.field.text.empty())) {
+            b->inner[v].clear();
             b->values[v] = type == BV_NUMBER ? blockNumber(blocks.field.text) : blocks.field.text;
             blocksChanged();
         }
-        if (ok || cancel) { appStopTyping(); blocks.editId = 0; }
+        if (ok || cancel) { appStopTyping(); blocks.editId = 0; return; }
+        float top = y + 112 * s;
+        if (held) {
+            if (uiButton(x + 14 * s, top, 260 * s, 44 * s, "Take the block out", false, true)) { appStopTyping(); take(); return; }
+            top += 54 * s;
+        }
+        if (!names.empty()) {
+            uiText(x + 14 * s, top, 17 * s, "This script's variables", UI_TEXT_DIM);
+            top += 26 * s;
+            for (size_t i = 0; i < names.size() && i < 12; i++) {
+                float bx = x + 14 * s + (i % 3) * (pw - 22 * s) / 3, by = top + (i / 3) * 50 * s;
+                if (uiButton(bx, by, (pw - 22 * s) / 3 - 8 * s, 44 * s, names[i].c_str(), b->values[v] == names[i], true)) {
+                    b->values[v] = names[i];
+                    blocksChanged();
+                    appStopTyping();
+                    blocks.editId = 0;
+                    return;
+                }
+            }
+        }
+        if (!fit.empty()) {
+            uiText(x + 14 * s, top, 17 * s, "Or use a block", UI_TEXT_DIM);
+            top += 26 * s;
+            if (reporters(x + 10 * s, top, pw - 20 * s, y + ph - top - 8 * s)) { appStopTyping(); blocks.editId = 0; }
+        }
+        return;
+    }
+    if (type == BV_BOOL) {
+        pw = 620 * s; x = (w - pw) * 0.5f;
+        uiRect(x, y, pw, h - y - 16 * s, uiRGBA(20, 28, 44, 255));
+        uiText(x + 14 * s, y + 12 * s, 22 * s, "Which condition?", UI_TEXT);
+        if (uiButton(x + pw - 124 * s, y + 8 * s, 110 * s, 42 * s, "Cancel", false, true) || back) { blocks.editId = 0; return; }
+        float top = y + 60 * s;
+        if (!b->inner[v].empty()) {
+            if (uiButton(x + 14 * s, top, 260 * s, 44 * s, "Take the block out", false, true)) { take(); return; }
+            top += 54 * s;
+        }
+        if (reporters(x + 10 * s, top, pw - 20 * s, h - top - 24 * s)) blocks.editId = 0;
+        return;
+    }
+    if (type == BV_CHOICE) {
+        std::vector<std::string> all = blockChoices(b->kind, v);
+        int rows = ((int)all.size() + 1) / 2;
+        uiRect(x, y, pw, (110 + rows * 52) * s, uiRGBA(20, 28, 44, 255));
+        uiText(x + 14 * s, y + 12 * s, 22 * s, "Which?", UI_TEXT);
+        for (size_t i = 0; i < all.size(); i++) {
+            float bx = x + 14 * s + (i % 2) * (pw - 22 * s) * 0.5f, by = y + 48 * s + (i / 2) * 52 * s;
+            if (uiButton(bx, by, (pw - 34 * s) * 0.5f, 46 * s, all[i].c_str(), b->values[v] == all[i], true)) {
+                b->values[v] = all[i];
+                blocksChanged();
+                blocks.editId = 0;
+                return;
+            }
+        }
+        if (uiButton(x + pw - 124 * s, y + (56 + rows * 52) * s, 110 * s, 42 * s, "Cancel", false, true) || back) blocks.editId = 0;
         return;
     }
     if (type == BV_COLOUR) {
@@ -314,24 +498,30 @@ static void blocksEditValue() {
         blocksTargets(n, places[i], 0, want, targets);
     }
     Node *parent = blocks.node->parent;
-    uiRect(x, y, pw, h - y - 20 * s, uiRGBA(20, 28, 44, 255));
+    float side = fit.empty() ? 0 : 330 * s;
+    x = (w - pw - side) * 0.5f;
+    uiRect(x, y, pw + side, h - y - 20 * s, uiRGBA(20, 28, 44, 255));
     uiText(x + 14 * s, y + 12 * s, 22 * s, "Which object?", UI_TEXT);
+    if (side > 0) {
+        uiText(x + pw + 4 * s, y + 12 * s, 17 * s, "Or use a block", UI_TEXT_DIM);
+        if (reporters(x + pw, y + 48 * s, side - 8 * s, h - y - 140 * s)) { blocks.editId = 0; return; }
+    }
     std::string self = std::string("This object: ") + (parent ? parent->name : "(none)") + " (what the script is in)";
-    if (uiButton(x + 14 * s, y + 48 * s, pw - 28 * s, 46 * s, self.c_str(), b->values[v] == "this", true)) {
-        b->values[v] = "this";
+    auto choose = [&](const std::string &path) {
+        b->inner[v].clear();
+        b->values[v] = path;
         blocksChanged();
         blocks.editId = 0;
-    }
+    };
+    if (uiButton(x + 14 * s, y + 48 * s, pw - 28 * s, 46 * s, self.c_str(), b->inner[v].empty() && b->values[v] == "this", true))
+        choose("this");
     float top = y + 104 * s;
     if (!want) {
         static const char *const others[2] = {"player", "hit"};
         static const char *const called[2] = {"The player", "What a ray hit"};
         for (int i = 0; i < 2; i++)
-            if (uiButton(x + 14 * s + i * (pw - 22 * s) * 0.5f, top, (pw - 34 * s) * 0.5f, 42 * s, called[i], b->values[v] == others[i], true)) {
-                b->values[v] = others[i];
-                blocksChanged();
-                blocks.editId = 0;
-            }
+            if (uiButton(x + 14 * s + i * (pw - 22 * s) * 0.5f, top, (pw - 34 * s) * 0.5f, 42 * s, called[i], b->values[v] == others[i], true))
+                choose(others[i]);
         top += 50 * s;
     }
     float lh = h - top - 82 * s, row = 36 * s;
@@ -345,11 +535,7 @@ static void blocksEditValue() {
         bool can = !t.path.empty(), here = can && uiInside(tx, ry, tw, row, ui.pressX, ui.pressY);
         if (can && b->values[v] == t.path) uiRect(tx, ry, tw, row, uiRGBA(40, 110, 200, 200));
         uiTextFit(tx + 6 * s, ry + 8 * s, 18 * s, t.shown.c_str(), tw - 12 * s, can ? UI_TEXT : UI_TEXT_DIM);
-        if (here && ui.releasedThisFrame && !ui.dragged) {
-            b->values[v] = t.path;
-            blocksChanged();
-            blocks.editId = 0;
-        }
+        if (here && ui.releasedThisFrame && !ui.dragged) choose(t.path);
     }
     if (uiButton(x + pw - 124 * s, h - 72 * s, 110 * s, 42 * s, "Cancel", false, true) || back) blocks.editId = 0;
 }
@@ -374,6 +560,8 @@ static bool blocksScreen() {
         // Where a drag would put things
         int dropParent = 0, dropBefore = 0;
         float dropY = rows.empty() ? bar + 12 * s : rows.back().y + rows.back().h + 2 * s, dropX = cx + 16 * s;
+        // A block that gives a value is dropped on a white box
+        bool valueDrag = blocks.dragging && blocks.pressKind >= 0 && blockKinds[blocks.pressKind].reports;
         bool eventDrag = blocks.dragging && ((blocks.pressKind >= 0 && blockKinds[blocks.pressKind].event) ||
                          (blocksGet(blocks.pressId) && blockKinds[blocksGet(blocks.pressId)->kind].event));
         for (size_t i = 0; i < rows.size(); i++) {
@@ -436,8 +624,11 @@ static bool blocksScreen() {
         }
         float tree = py - top + 60 * s;
 
+        if (blocks.hint) uiTextFit(cx + cw * 0.5f, h - 34 * s, 20 * s, blocks.hint, cw - 20 * s, uiRGBA(255, 215, 90), UI_CENTER);
+
         // ---- fingers ----
         if (pressed) {
+            blocks.hint = nullptr;
             blocks.pressKind = overBlock;
             blocks.pressId = 0;
             blocks.dragging = false;
@@ -462,7 +653,11 @@ static bool blocksScreen() {
             if (ui.px >= cx && ui.py < bar + 40 * s) blocks.scroll -= 9 * s;
             blocks.scroll = fmaxf(0, fminf(blocks.scroll, fmaxf(0, content - (h - bar))));
             Block ghost = blocks.pressKind >= 0 ? blockMake(blocks.pressKind) : *blocksGet(blocks.pressId);
-            if (ui.px >= cx) uiRect(dropX, dropY - 2 * s, 240 * s, 5 * s, uiRGBA(255, 255, 255));
+            if (valueDrag) {
+                int at = ui.px >= cx ? blockChipAt(chips, ui.px, ui.py, blocks.pressKind) : -1;
+                if (at >= 0) uiFrame(chips[at].x, chips[at].y, chips[at].w, chips[at].h, 4 * s, uiRGBA(255, 240, 80));
+            }
+            else if (ui.px >= cx) uiRect(dropX, dropY - 2 * s, 240 * s, 5 * s, uiRGBA(255, 255, 255));
             else if (blocks.pressId) {
                 uiRect(0, bar, cx, h - bar, uiRGBA(150, 30, 30, 170));
                 uiText(cx * 0.5f, h - 50 * s, 24 * s, "Drop here to delete", UI_TEXT, UI_CENTER);
@@ -472,7 +667,10 @@ static bool blocksScreen() {
         if (released) {
             if (blocks.dragging) {
                 bool onScript = ui.px >= cx && ui.py >= bar;
-                if (blocks.pressKind >= 0 && onScript) {
+                if (valueDrag) {
+                    int at = onScript ? blockChipAt(chips, ui.px, ui.py, blocks.pressKind) : -1;
+                    if (at >= 0) blocksPut(chips[at].id, chips[at].value, blocks.pressKind);
+                } else if (blocks.pressKind >= 0 && onScript) {
                     blocksInsert(blockMake(blocks.pressKind), dropParent, dropBefore);
                     blocksChanged();
                 } else if (blocks.pressId && onScript) blocksMove(blocks.pressId, dropParent, dropBefore);
@@ -480,16 +678,17 @@ static bool blocksScreen() {
             } else if (!ui.dragged && blocks.pressKind >= 0) {
                 blocksAdd(blocks.pressKind);
             } else if (!ui.dragged && ui.pressX >= cx && ui.pressY >= bar) {
-                bool onChip = false;
-                for (size_t i = 0; i < chips.size() && !onChip; i++) {
-                    const BlockChip &c = chips[i];
-                    if (!uiInside(c.x, c.y, c.w, c.h, ui.pressX, ui.pressY)) continue;
-                    onChip = true;
+                int hit = blockChipAt(chips, ui.pressX, ui.pressY, -1);
+                bool onChip = hit >= 0;
+                if (onChip) {
+                    const BlockChip &c = chips[hit];
                     Block *b = blocksGet(c.id);
-                    blocks.selected = c.id;
-                    if (blockKinds[b->kind].types[c.value] == BV_CHOICE) {
-                        // Tapping steps through the choices
-                        std::vector<std::string> all = blockChoices(b->kind, c.value);
+                    blocks.selected = c.owner;
+                    int type = blockKinds[b->kind].types[c.value];
+                    std::vector<std::string> all;
+                    if (type == BV_CHOICE) all = blockChoices(b->kind, c.value);
+                    if (type == BV_CHOICE && all.size() <= 4) {
+                        // Tapping steps through a few choices
                         size_t now = std::find(all.begin(), all.end(), b->values[c.value]) - all.begin();
                         b->values[c.value] = all[(now + 1) % all.size()];
                         blocksChanged();
@@ -497,10 +696,14 @@ static bool blocksScreen() {
                         blocks.editId = c.id;
                         blocks.editValue = c.value;
                         blocks.listScroll = 0;
-                        if (blockKinds[b->kind].types[c.value] == BV_NUMBER || blockKinds[b->kind].types[c.value] == BV_TEXT) {
-                            blocks.field.text = blockKinds[b->kind].types[c.value] == BV_TEXT ? b->values[c.value] : std::string();
+                        if (type == BV_NUMBER || type == BV_TEXT || type == BV_ANY || type == BV_NAME) {
+                            blocks.field.text = type == BV_NUMBER ? std::string() : b->values[c.value];
                             blocks.field.most = 80;
-                            appType(&blocks.field);
+                            // (where blocks can go here, the keyboard waits for a tap
+                            // on the field, so as not to cover their list)
+                            std::vector<int> fit;
+                            for (int k = 0; k < BLOCK_KINDS; k++) if (blockFits(b->kind, c.value, k)) fit.push_back(k);
+                            if (fit.empty()) appType(&blocks.field);
                         }
                     }
                 }

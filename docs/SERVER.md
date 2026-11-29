@@ -130,6 +130,27 @@ LB_DATA=legacyblox-data php C_Engine/Server/php/admin.php ban NAME     # also un
 Back up the data folder. If you open a server to the public, the law may require more of you
 (for example about children): check before you do.
 
+## Publishing places
+
+Accounts you allow can send places from the editor straight to the server. There are two roles:
+
+- **Admin:** publishes, replaces any place, and chooses in the editor who else may publish. Only
+  someone with access to the server's machine makes or removes admins.
+- **Publisher:** publishes new places and replaces their own.
+
+Nobody has a role to begin with. Register your account in the game, then on the server:
+
+```sh
+LB_DATA=legacyblox-data php C_Engine/Server/php/admin.php admin NAME      # also publisher, player
+```
+
+Published places go into the first folder the server was started with (one given only single files
+takes none), as `Name.rbxl` with its `Name.owner`, `Name.png` and `Name.txt`. They are listed at
+once, without a restart. A replaced place's old file is kept as `Name.rbxl.prev`; servers still
+running it take no new players and close once empty. A place is at most 32 MB, and there are at most
+64 places. Place scripts run on your machine (in a Lua sandbox without files or programs), so allow
+people you trust.
+
 ## What is shared
 
 The server runs the place: its physics and its Scripts. Each game loads the same place file and:

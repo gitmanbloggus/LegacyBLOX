@@ -35,6 +35,11 @@
     the lobby's web port, which a proxy such as a Cloudflare tunnel reaches:
     path "/" is the lobby, "/instance/PORT" is passed on to that instance. UP
     and DOWN frames carry what would have gone by UDP.
+
+    Publishing a place (the editor): PUBLISH says what is coming and who from;
+    the lobby asks the accounts whether they may, and answers PUBLISHED "send";
+    the place file and then its picture follow in PUBLISH_DATA frames, and a
+    last PUBLISHED says whether it is up.
 */
 
 #ifndef _NET_PROTOCOL_H_
@@ -67,6 +72,9 @@
 #define NET_ANY_INSTANCE 0              // PICK: the fullest with room
 #define NET_NEW_INSTANCE 0xFFFF         // PICK: start another
 #define NET_SEND_RATE    15             // character updates and snapshots per second
+#define NET_PLACE_NAME_MAX 48           // of a published place
+
+enum NetPublish { NET_PUBLISH_SEND, NET_PUBLISH_DONE, NET_PUBLISH_REFUSED };
 
 enum NetMessage {
     // client to server
@@ -80,6 +88,8 @@ enum NetMessage {
     NET_API,        // u16 request, then its tab-separated line (accounts, lobby)
     NET_CLICK,      // u16 which GUI list, u8 element: I tapped that button
     NET_UP,         // what a direct connection sends by UDP (a web connection has none)
+    NET_PUBLISH,    // sign-in token, place name, u16-length description, u32 place size, u32 picture size (lobby)
+    NET_PUBLISH_DATA, // the next bytes of the place, then of the picture (PNG) (lobby)
     // server to client
     NET_WELCOME = 32, NET_REJECT, NET_PLACE, NET_JOIN, NET_LEAVE, NET_PING,
     NET_WORLD,      // changes to the world (replicate.h)
@@ -98,6 +108,7 @@ enum NetMessage {
     NET_API_REPLY,  // u16 request, u8 more to come, text (accounts, lobby)
     NET_GUI,        // u16 which list, then your GUI (guiwire.h)
     NET_DOWN,       // what a direct connection receives by UDP
+    NET_PUBLISHED,  // u8 NetPublish, then why or what (lobby)
     // UDP
     NET_STATE = 64, NET_SNAPSHOT, NET_BODIES,
 };
@@ -184,6 +195,18 @@ static std::string netCleanChat(const std::string &s) {
     std::string r;
     for (size_t i = 0; i < s.size() && r.size() < NET_CHAT_MAX; i++)
         if (s[i] >= 32 && s[i] < 127) r += s[i];
+    return r;
+}
+
+// A published place's name: it becomes a file name.
+static std::string netCleanPlaceName(const std::string &s) {
+    std::string r;
+    for (size_t i = 0; i < s.size() && r.size() < NET_PLACE_NAME_MAX; i++) {
+        char c = s[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+            c == '(' || c == ')' || (c == ' ' && !r.empty() && r[r.size() - 1] != ' ')) r += c;
+    }
+    while (!r.empty() && r[r.size() - 1] == ' ') r.erase(r.size() - 1);
     return r;
 }
 

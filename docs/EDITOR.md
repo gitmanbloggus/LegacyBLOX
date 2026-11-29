@@ -66,15 +66,38 @@ Insert a **Script** (it goes inside what is selected) and the block screen opens
 Properties opens it again. The blocks are on the left, in categories that fold and unfold when tapped; the script is on the
 right.
 
+- Blocks that give a value (variables, conditions, sums, joined text, a thing's parent...) go
+  inside another block's white box: drag one onto the box, or tap the box and pick from the list.
+  They nest.
 - Drag a block across, or tap it to add it after the selected block. Drag blocks to reorder them;
   drag one back to the left to delete it. Drag empty space to scroll.
 - Tap a white value to change it: a number or text, a colour, an object, or the next choice.
 - A script starts with **events**: when the game starts, when a player touches a part, when a
-  screen button is clicked, or every few seconds.
+  screen button is clicked, every few seconds, when a player joins, or says something (online).
 - Other blocks cover waiting, repeating, chance, value and leaderboard tests; leaderboard points,
   falling copies, effects, putting an object back as it was, the time of day; colour, transparency, copying and
   removing; moving, gliding, turning, anchoring, pushing and breaking; the player's health, speed
   and place; messages, sounds, explosions, values and printing.
+- **Control:** If, Otherwise if and Otherwise; While, Repeat until and Wait until; leaving a loop
+  and stopping.
+- **Variables** belong to the script; **shared** ones to every script in the place. Text is
+  compared as written, so the codes `0012` and `12` differ; numbers that blocks work out are
+  compared as numbers.
+- **Conditions, numbers and text:** compare, and, or, not, contains, is there, is alive, a player is
+  near; join, arithmetic, random, rounding, length and letters.
+- **Objects and data:** a thing's name, class, position, size, value, text, health and number of
+  children; its parent, a child by name or number, the nearest player, the newest copy, distances,
+  the player's name and points.
+- **Precision movement:** move or glide so many studs forward, back, left, right (the way the
+  thing faces), up or down; to a position or to another thing; turn round any axis, set the
+  rotation or size, face another thing. Models move whole.
+- **Copies** stay until a block removes them ("Remove after" does it later), and can be made at a
+  position or where another thing is.
+
+A code door: in a script inside the door, under "When a player says" with an empty box, set `code`
+to join `code` and what was said; If `code` = `1234`, glide the door up, wait, and glide it down.
+Touch pads work the same way with "When a player touches", one for each digit.
+
 - **Code** shows the Lua the blocks become. Scripts written by hand can be read, or replaced with
   blocks.
 
@@ -89,14 +112,22 @@ right.
 A block script's `Source` holds the blocks in a comment followed by the Lua made from them
 (`CoreEngine/Editor/blocks.h`), so it saves, copies and runs like any other script.
 
+## Publishing
+
+**Publish**, at the top right of the view, saves the place and sends it to a server with its
+picture, where everyone can play it. Choose the server, sign in with an account on it, name the
+place and publish. Publishing the same name again replaces it.
+
+The server decides who may publish ([SERVER.md](SERVER.md#publishing-places)). Admins also get
+**Who can publish** on that screen, to allow other accounts.
+
 ## Next
 
 1. Drag handles for rotate, and along one axis when moving (the buttons stay for precision), with a stylus in mind.
 2. Undo and redo.
 3. Multiple selection, grouping, and dragging parts in the Explorer.
-4. Publishing a place to a server under your account.
-5. More blocks, editing the code by hand, variables and moving several blocks at once.
-6. An assets download, required on first start, for the editor's icons, meshes and textures.
+4. Editing the code by hand, and moving several blocks at once.
+5. An assets download, required on first start, for the editor's icons, meshes and textures.
 
 ## Open questions
 

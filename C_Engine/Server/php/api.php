@@ -256,6 +256,35 @@ function handle(array $context, array $request): void
             row($u['name']);
         break;
     }
+    case 'role': {                  // 0: player, 1: may publish places, 2: admin
+        $me = signedIn($arg(0));
+        row($me['role']);
+        break;
+    }
+    case 'publisher': {             // asked by the lobby before it takes a place
+        $me = signedIn($arg(0));
+        if ((int)$me['role'] < 1) throw new Refused('Your account may not publish. Ask an admin of this server.');
+        limit("publish {$me['id']}", 30, 3600);
+        attempt("publish {$me['id']}");
+        row($me['role'], $me['name']);
+        break;
+    }
+    case 'roles': {                 // admins: token, search; those who may publish first
+        if ((int)signedIn($arg(0))['role'] < 2) throw new Refused('Only admins can do that');
+        $search = preg_replace('/[^A-Za-z0-9_]/', '', $arg(1));
+        foreach (run('SELECT id, name, role FROM users WHERE banned = 0 AND name LIKE ? ESCAPE "!"
+                      ORDER BY role DESC, name LIMIT 60', ['%' . str_replace('_', '!_', $search) . '%']) as $u)
+            row($u['id'], $u['name'], $u['role']);
+        break;
+    }
+    case 'setrole': {               // admins: token, id, 0 or 1 (admins are made on the server: admin.php)
+        if ((int)signedIn($arg(0))['role'] < 2) throw new Refused('Only admins can do that');
+        $u = other($arg(1));
+        if ((int)$u['role'] >= 2) throw new Refused('Admins are changed on the server itself');
+        run('UPDATE users SET role = ? WHERE id = ?', [$arg(2) === '1' ? 1 : 0, $u['id']]);
+        row($arg(2) === '1' ? 1 : 0);
+        break;
+    }
     default:
         throw new Refused('Unknown request');
     }

@@ -19,7 +19,12 @@
 
 enum AccountAsk {
     ASKED_LOGIN = 1, ASKED_LOGOUT, ASKED_WHOAMI, ASKED_BLOCKED, ASKED_USERS, ASKED_PROFILE, ASKED_RELATION,
-    ASKED_ABOUT, ASKED_AVATAR, ASKED_PASSWORD, ASKED_DELETE
+    ASKED_ABOUT, ASKED_AVATAR, ASKED_PASSWORD, ASKED_DELETE, ASKED_ROLE, ASKED_ROLES, ASKED_SETROLE
+};
+
+struct UserRole {
+    int id, role;                   // 0: player, 1: may publish, 2: admin
+    std::string name;
 };
 
 struct UserCard {
@@ -55,6 +60,9 @@ static struct {
     bool profileWanted = true, editingAbout = false;
     AppScreen profileBack = SCREEN_PICKER;
     std::set<std::string> blocked;  // names whose chat is hidden
+    // publishing (the editor)
+    int role = -1;                  // mine; -1: not known
+    std::vector<UserRole> roles;    // for an admin choosing who may publish
     Node *model = nullptr;          // the dressed character shown on a profile
     std::string modelLook;
 } account;
@@ -107,6 +115,8 @@ static void accountForget() {
     sv.user.clear();
     sv.userId = 0;
     account.blocked.clear();
+    account.role = -1;
+    account.roles.clear();
     account.profileWanted = account.usersWanted = true;
     browseSaveServers();
 }
@@ -119,6 +129,8 @@ static void accountConnected() {
     account.users.clear();
     account.profile = UserProfile();
     account.blocked.clear();
+    account.role = -1;
+    account.roles.clear();
     accountRefresh();
     if (accountSignedIn()) {
         accountSend(ASKED_WHOAMI, accountFields("whoami", browseCurrent().token));
@@ -163,6 +175,7 @@ static void accountReply(int what, const std::vector<std::vector<std::string> > 
             accountSend(ASKED_BLOCKED, accountFields("blocked", sv.token));
             accountRefresh();
             account.profileId = 0;
+            account.role = -1;
             if (app.screen == SCREEN_SIGNIN) browseGo(account.after);
             break;
         case ASKED_WHOAMI:
@@ -206,6 +219,20 @@ static void accountReply(int what, const std::vector<std::vector<std::string> > 
         case ASKED_RELATION:
             accountRefresh();
             accountSend(ASKED_BLOCKED, accountFields("blocked", sv.token));
+            break;
+        case ASKED_ROLE:
+            if (!rows.empty()) account.role = atoi(rows[0][0].c_str());
+            break;
+        case ASKED_ROLES:
+            account.roles.clear();
+            for (size_t i = 0; i < rows.size(); i++) {
+                if (rows[i].size() < 3) continue;
+                UserRole r = {atoi(rows[i][0].c_str()), atoi(rows[i][2].c_str()), netCleanName(rows[i][1])};
+                account.roles.push_back(r);
+            }
+            break;
+        case ASKED_SETROLE:
+            account.notice = "Saved.";
             break;
         case ASKED_ABOUT:
             account.editingAbout = false;

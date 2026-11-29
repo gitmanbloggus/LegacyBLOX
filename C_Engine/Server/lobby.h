@@ -10,6 +10,11 @@
 
     An instance tells the lobby that it is ready, and how many are playing,
     through a pipe.
+
+    Accounts allowed to (api.php: publishers and admins) can publish places into
+    the places folder. A publisher replaces only their own; an admin any. What
+    was there before is kept beside it as Name.rbxl.prev. Instances running the
+    old version take no one new and close once empty.
 */
 
 #ifndef _LOBBY_H_
@@ -35,6 +40,9 @@
 #define LOBBY_API_QUEUE     64
 #define LOBBY_API_TIMEOUT   20.0
 #define LOBBY_API_BURST     40      // requests from one address in ten seconds
+#define LOBBY_UPLOADS       2       // places being received at once (each held in memory)
+#define LOBBY_UPLOAD_LIMIT  600.0   // an upload that takes longer is dropped
+#define LOBBY_API_PUBLISH   -1      // ApiCall request: may this account publish?
 
 struct LobbyPlace {
     std::string path, name, description, owner;
@@ -51,9 +59,20 @@ struct Instance {
     std::string line;
     bool ready = false, closing = false;
     int players = 0;
+    bool stale = false;             // its place has been published anew since
     std::vector<double> reserved;   // expiry times
     std::set<int> users;            // accounts playing
     double started, emptySince;
+};
+
+// A place being published
+struct Upload {
+    int state = 0;                  // 0: none, 1: asking the accounts, 2: receiving
+    std::string name, description, owner;
+    bool admin = false;
+    uint32_t placeSize = 0, pictureSize = 0;
+    std::vector<unsigned char> data;
+    double started = 0;
 };
 
 struct Visitor {
@@ -78,6 +97,7 @@ struct Visitor {
     // A web connection (WebSocket, from a tunnel or proxy on this machine)
     bool web = false, upgraded = false;
     std::vector<unsigned char> webIn, wire;
+    Upload publish;
     int relay = -1;                 // the instance this one is passed on to
     std::vector<unsigned char> up;  // waiting to go to it
 };
@@ -91,6 +111,7 @@ struct Lobby {
     double emptyClose = LOBBY_EMPTY_CLOSE;
     std::string name = "LegacyBLOX server";
     std::string dataDir, phpDir, ticketKey;
+    std::string placesDir;          // where published places go (empty: none can)
     bool accounts = false;
     int serial = 0;
     const char *bind = nullptr, *self = nullptr;
@@ -179,7 +200,7 @@ static int lobbyStart(Lobby &l, int place) {
 static Instance *lobbyRoom(Lobby &l, int place) {
     Instance *best = nullptr;
     for (std::list<Instance>::iterator i = l.instances.begin(); i != l.instances.end(); ++i) {
-        if (i->place != place || i->closing || lobbyLoad(*i) >= l.maxPlayers) continue;
+        if (i->place != place || i->closing || i->stale || lobbyLoad(*i) >= l.maxPlayers) continue;
         // The fullest that is ready, else one still starting
         if (!best || (i->ready && !best->ready) || (i->ready == best->ready && lobbyLoad(*i) > lobbyLoad(*best))) best = &*i;
     }
@@ -228,14 +249,14 @@ static void lobbyReports(Lobby &l) {
     // Close instances nobody needs: empty for a while, unless it is the one
     // place left to join while others of its place are full.
     for (std::list<Instance>::iterator i = l.instances.begin(); i != l.instances.end(); ++i) {
-        if (i->closing || !i->ready || lobbyLoad(*i) > 0 || t - i->emptySince < l.emptyClose) continue;
+        if (i->closing || !i->ready || lobbyLoad(*i) > 0 || t - i->emptySince < (i->stale ? 5.0 : l.emptyClose)) continue;
         bool othersBusy = false, otherRoom = false;
         for (std::list<Instance>::iterator o = l.instances.begin(); o != l.instances.end(); ++o) {
             if (o == i || o->place != i->place || o->closing) continue;
             if (lobbyLoad(*o) > 0) othersBusy = true;
             if (lobbyLoad(*o) < l.maxPlayers) otherRoom = true;
         }
-        if (othersBusy && !otherRoom) continue;
+        if (othersBusy && !otherRoom && !i->stale) continue;
         kill(i->pid, SIGTERM);
         i->closing = true;
     }
@@ -269,7 +290,7 @@ static void lobbyDetails(Lobby &l, Visitor &v) {
     w.bytes(p.description.data(), p.description.size());
     std::vector<std::pair<int, const Instance*> > list;
     for (std::list<Instance>::iterator i = l.instances.begin(); i != l.instances.end(); ++i)
-        if (i->place == v.viewing && !i->closing) list.push_back(std::make_pair(i->number, &*i));
+        if (i->place == v.viewing && !i->closing && !i->stale) list.push_back(std::make_pair(i->number, &*i));
     std::sort(list.begin(), list.end());
     if (list.size() > NET_MAX_LISTED_INSTANCES) list.resize(NET_MAX_LISTED_INSTANCES);
     w.u8((unsigned)list.size());
@@ -375,11 +396,20 @@ static bool apiAllowed(uint32_t address) {
     return true;
 }
 
+static void publishAnswer(Visitor &v, int state, const std::string &text) {
+    NetWriter w;
+    w.u8(state);
+    w.str(text);
+    netFrame(v.out, NET_PUBLISHED, w);
+    if (state != NET_PUBLISH_SEND) v.publish = Upload();
+}
+
 static void apiQueue(Lobby &l, Visitor &v, int request, const std::string &line) {
     int mine = 0;
     for (std::list<ApiCall>::iterator c = apiCalls.begin(); c != apiCalls.end(); ++c) mine += c->visitor == v.serial;
     if (!l.accounts || apiCalls.size() >= LOBBY_API_QUEUE || mine >= 8 || !apiAllowed(v.address.s_addr)) {
-        if (request) apiReply(v, request, l.accounts ? "error\tThe server is busy. Try again.\n" : "error\tThis server has no accounts\n");
+        if (request > 0) apiReply(v, request, l.accounts ? "error\tThe server is busy. Try again.\n" : "error\tThis server has no accounts\n");
+        else if (request == LOBBY_API_PUBLISH) publishAnswer(v, NET_PUBLISH_REFUSED, l.accounts ? "The server is busy. Try again." : "This server has no accounts");
         else v.drop = "too many requests";
         return;
     }
@@ -447,6 +477,109 @@ static void apiWho(Visitor &v, const std::string &text) {
     v.checking = 2;
 }
 
+// The place of that name, whatever its capitals, or -1.
+static int publishFind(Lobby &l, const std::string &name) {
+    for (size_t p = 0; p < l.places.size(); p++)
+        if (!strcasecmp(l.places[p].name.c_str(), name.c_str())) return (int)p;
+    return -1;
+}
+
+// Why this upload can't go up (nullptr: it can).
+static const char *publishWhyNot(Lobby &l, const Upload &u) {
+    int at = publishFind(l, u.name);
+    if (at < 0) return l.places.size() >= NET_MAX_PLACES ? "The server has no room for another place" : nullptr;
+    if (!u.admin && strcasecmp(l.places[at].owner.c_str(), u.owner.c_str()))
+        return "Another player's place has that name";
+    return nullptr;
+}
+
+// The accounts' answer to "may they publish?"
+static void publishAllowed(Lobby &l, Visitor &v, const std::string &text) {
+    if (v.publish.state != 1) return;
+    size_t line = text.find('\n');
+    if (text.compare(0, 3, "ok\n") || line == std::string::npos) {
+        std::string why = "The server had a problem";
+        if (!text.compare(0, 6, "error\t")) why = netCleanText(text.substr(6, line == std::string::npos ? line : line - 6), 120);
+        publishAnswer(v, NET_PUBLISH_REFUSED, why);
+        return;
+    }
+    // role, name
+    std::string row = text.substr(line + 1, text.find('\n', line + 1) - line - 1);
+    size_t tab = row.find('\t');
+    if (tab == std::string::npos) { publishAnswer(v, NET_PUBLISH_REFUSED, "The server had a problem"); return; }
+    v.publish.admin = atoi(row.c_str()) >= 2;
+    v.publish.owner = netCleanName(row.substr(tab + 1));
+    if (const char *why = publishWhyNot(l, v.publish)) { publishAnswer(v, NET_PUBLISH_REFUSED, why); return; }
+    v.publish.state = 2;
+    v.publish.started = now();
+    v.publish.data.reserve(v.publish.placeSize + v.publish.pictureSize);
+    publishAnswer(v, NET_PUBLISH_SEND, "");
+}
+
+// Written beside the file and then moved over it, so it is never half there.
+static bool publishWrite(const std::string &path, const void *data, size_t n) {
+    std::string beside = path + ".new";
+    FILE *f = fopen(beside.c_str(), "wb");
+    bool ok = f && fwrite(data, 1, n, f) == n;
+    if (f) ok = fclose(f) == 0 && ok;
+    if (ok) ok = rename(beside.c_str(), path.c_str()) == 0;
+    if (!ok) unlink(beside.c_str());
+    return ok;
+}
+
+static void lobbyExtras(LobbyPlace &p);
+
+// All of it has arrived: put it up.
+static void publishFinish(Lobby &l, Visitor &v) {
+    Upload &u = v.publish;
+    if (const char *why = publishWhyNot(l, u)) { publishAnswer(v, NET_PUBLISH_REFUSED, why); return; }
+    const unsigned char *d = u.data.data();
+    if (u.placeSize < 16 || memcmp(d, "<roblox", 7) || d[7] == '!') {
+        publishAnswer(v, NET_PUBLISH_REFUSED, "That isn't a place the server can open");
+        return;
+    }
+    int at = publishFind(l, u.name);
+    bool fresh = at < 0;
+    LobbyPlace p;
+    p.name = fresh ? u.name : l.places[at].name;
+    p.path = fresh ? l.placesDir + "/" + u.name + ".rbxl" : l.places[at].path;
+    // (a file the lobby didn't list is left alone)
+    if (fresh && !access(p.path.c_str(), F_OK)) {
+        publishAnswer(v, NET_PUBLISH_REFUSED, "The server already has a file of that name");
+        return;
+    }
+    std::string base = p.path.substr(0, p.path.rfind('.'));
+    if (!fresh) {                   // what was there is kept
+        std::string before = p.path + ".prev";
+        unlink(before.c_str());
+        if (link(p.path.c_str(), before.c_str())) logLine("%s", "Couldn't keep the old version of a place");
+    }
+    if (!publishWrite(p.path, d, u.placeSize)) {
+        publishAnswer(v, NET_PUBLISH_REFUSED, "The server couldn't save it");
+        return;
+    }
+    if (fresh) publishWrite(base + ".owner", u.owner.data(), u.owner.size());
+    static const unsigned char png[8] = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
+    if (u.pictureSize >= 8 && !memcmp(d + u.placeSize, png, 8)) publishWrite(base + ".png", d + u.placeSize, u.pictureSize);
+    if (!u.description.empty()) publishWrite(base + ".txt", u.description.data(), u.description.size());
+    lobbyExtras(p);
+    if (fresh) {
+        l.places.push_back(p);
+    } else {
+        // (anyone part way through the old picture starts again later)
+        for (size_t i = 0; i < l.visitors.size(); i++)
+            if (l.visitors[i]->picture == at) l.visitors[i]->picture = -1;
+        l.places[at] = p;
+        for (std::list<Instance>::iterator i = l.instances.begin(); i != l.instances.end(); ++i)
+            if (i->place == at) i->stale = true;
+    }
+    char what[200];
+    snprintf(what, sizeof(what), "%s published \"%s\" (%u KB)", u.owner.c_str(), p.name.c_str(), u.placeSize / 1024);
+    logLine("%s", what);
+    publishAnswer(v, NET_PUBLISH_DONE, p.name);
+    v.nextList = 0;
+}
+
 static void apiStep(Lobby &l) {
     int running = 0;
     for (std::list<ApiCall>::iterator c = apiCalls.begin(); c != apiCalls.end(); ++c) running += c->pid != 0;
@@ -483,7 +616,8 @@ static void apiStep(Lobby &l) {
         }
         if (!done) { ++c; continue; }
         if (Visitor *v = lobbyVisitor(l, c->visitor)) {
-            if (c->request) apiReply(*v, c->request, c->output);
+            if (c->request > 0) apiReply(*v, c->request, c->output);
+            else if (c->request == LOBBY_API_PUBLISH) publishAllowed(l, *v, c->output);
             else apiWho(*v, c->output);
         }
         c = apiCalls.erase(c);
@@ -534,7 +668,7 @@ static void lobbyMatch(Lobby &l) {
         }
         if (v.wanted) {
             i = lobbyByPort(l, v.wanted);
-            if (!i || i->place != v.picked) { lobbySorry(v, "That server has closed"); continue; }
+            if (!i || i->place != v.picked || i->stale) { lobbySorry(v, "That server has closed"); continue; }
             if (lobbyLoad(*i) >= l.maxPlayers) { lobbySorry(v, "That server is full"); continue; }
         } else {
             i = lobbyRoom(l, v.picked);
@@ -557,7 +691,7 @@ static void lobbyMatch(Lobby &l) {
     }
     // The same when it filled with players who came straight to its port
     for (std::list<Instance>::iterator i = l.instances.begin(); i != l.instances.end(); ++i)
-        if (!i->closing && i->players >= l.maxPlayers && !lobbyRoom(l, i->place)) { lobbyStart(l, i->place); break; }
+        if (!i->closing && !i->stale && i->players >= l.maxPlayers && !lobbyRoom(l, i->place)) { lobbyStart(l, i->place); break; }
 }
 
 static void lobbyFrames(Lobby &l, Visitor &v) {
@@ -599,6 +733,38 @@ static void lobbyFrames(Lobby &l, Visitor &v) {
                 v.picked = (int)place;
                 v.wanted = wanted;
             }
+        } else if (type == NET_PUBLISH) {
+            std::string token = r.str(), name = netCleanPlaceName(r.str());
+            size_t len = r.u16();
+            if (!r.ok || len > NET_MAX_DESCRIPTION || len > r.left() || token.size() > NET_TOKEN_MAX) { v.drop = "bad request"; break; }
+            std::string description;
+            for (size_t i = 0; i < len; i++) {
+                unsigned c = r.u8();
+                if (c == '\n' || (c >= 32 && c < 127)) description += (char)c;
+            }
+            uint32_t placeSize = r.u32(), pictureSize = r.u32();
+            if (!r.ok || v.publish.state) { v.drop = "bad request"; break; }
+            int busy = 0;
+            for (size_t i = 0; i < l.visitors.size(); i++) busy += l.visitors[i]->publish.state != 0;
+            const char *why = l.placesDir.empty() ? "This server doesn't take new places" :
+                              token.empty() ? "Sign in to publish" : name.empty() ? "Give the place a name" :
+                              placeSize > NET_MAX_PLACE ? "The place is too big (32 MB at most)" :
+                              pictureSize > NET_MAX_PICTURE ? "The picture is too big" :
+                              busy >= LOBBY_UPLOADS ? "Others are publishing. Try again in a minute." : nullptr;
+            if (why) { publishAnswer(v, NET_PUBLISH_REFUSED, why); continue; }
+            v.publish.state = 1;
+            v.publish.name = name;
+            v.publish.description = description;
+            v.publish.placeSize = placeSize;
+            v.publish.pictureSize = pictureSize;
+            v.publish.started = now();
+            apiQueue(l, v, LOBBY_API_PUBLISH, "publisher\t" + apiEscape(token));
+        } else if (type == NET_PUBLISH_DATA) {
+            Upload &u = v.publish;
+            if (u.state != 2) continue;         // refused since it was sent
+            if (len > (size_t)u.placeSize + u.pictureSize - u.data.size()) { v.drop = "bad data"; break; }
+            u.data.insert(u.data.end(), p, p + len);
+            if (u.data.size() == (size_t)u.placeSize + u.pictureSize) publishFinish(l, v);
         } else if (type == NET_API) {
             int request = r.u16();
             std::string line((const char *)r.p, r.left());
@@ -752,7 +918,7 @@ static int lobbyRun(Lobby &l, int listener) {
                 if (ready < 0) v.drop = "no secure connection";
                 if (ready <= 0) continue;
                 unsigned char buf[2048];
-                for (int reads = 0; reads < 16 && !v.drop; reads++) {
+                for (int reads = 0; reads < 64 && !v.drop; reads++) {
                     int n = tlsRead(v.tls, buf, sizeof(buf));
                     if (n < 0) v.drop = "left";
                     if (n <= 0) break;
@@ -817,6 +983,7 @@ static int lobbyRun(Lobby &l, int listener) {
                     lobbyPicture(l, v);
                 }
                 if (v.out.size() > 256 * 1024) v.drop = "not receiving";
+                if (v.publish.state && t - v.publish.started > LOBBY_UPLOAD_LIMIT) publishAnswer(v, NET_PUBLISH_REFUSED, "That took too long");
             }
             if (v.web && !v.drop) lobbyWebTransmit(v);
             while (v.tls && v.tls->connected && !v.out.empty()) {

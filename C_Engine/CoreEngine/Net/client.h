@@ -66,6 +66,8 @@ struct NetExplosion { float x, y, z, radius; };
 
 struct NetReply { int request; std::string text; };
 
+enum NetPublishing { PUBLISH_NONE, PUBLISH_ASKING, PUBLISH_SENDING, PUBLISH_DONE, PUBLISH_REFUSED };
+
 struct NetClient {
     TlsLink *tls = nullptr;                 // the lobby connection is encrypted
     bool secure = false;
@@ -125,6 +127,11 @@ struct NetClient {
     std::vector<NetExplosion> explosions;
     std::vector<GuiElem> gui;           // my screen GUI, as the server last sent it
     unsigned guiSerial = 0;
+    // A place being published
+    int publishing = 0;                 // NetPublishing
+    std::string publishWhy;             // why not, or the name it went up as
+    std::vector<unsigned char> publishData;
+    size_t publishSent = 0;
 };
 
 static NetClient net;
@@ -294,6 +301,20 @@ static void netHandle(int type, const unsigned char *p, size_t n, double now) {
             if (offset != net.picture.size() || r.left() > size - offset) break;
             net.pictureSize = size;
             net.picture.insert(net.picture.end(), r.p, r.end);
+            return;
+        }
+        case NET_PUBLISHED: {
+            if (net.publishing != PUBLISH_ASKING && net.publishing != PUBLISH_SENDING) break;
+            unsigned state = r.u8();
+            std::string text = netCleanText(r.str(), 120);
+            if (!r.ok) break;
+            if (state == NET_PUBLISH_SEND) {
+                net.publishing = PUBLISH_SENDING;
+            } else {
+                net.publishing = state == NET_PUBLISH_DONE ? PUBLISH_DONE : PUBLISH_REFUSED;
+                net.publishWhy = text;
+                std::vector<unsigned char>().swap(net.publishData);
+            }
             return;
         }
         case NET_SORRY:
@@ -542,6 +563,17 @@ static void netPoll(double now) {
         net.wire.assign(ask.begin(), ask.end());
         net.webStage = 1;
     }
+    // A place goes out as fast as the connection takes it
+    while (net.publishing == PUBLISH_SENDING && net.publishSent < net.publishData.size() &&
+           net.out.size() < 96 * 1024 && net.wire.size() < 96 * 1024) {
+        size_t n = net.publishData.size() - net.publishSent;
+        if (n > NET_CHUNK) n = NET_CHUNK;
+        NetWriter w;
+        w.bytes(net.publishData.data() + net.publishSent, n);
+        netSend(NET_PUBLISH_DATA, w);
+        net.publishSent += n;
+        net.heard = now;            // (the server may say nothing while it listens)
+    }
     if (net.web && net.webStage == 2 && !net.out.empty() && net.wire.size() < 65536) {
         unsigned char mask[4] = {0};
         mbedtls_ctr_drbg_random(&tlsShared.random, mask, sizeof(mask));
@@ -657,6 +689,27 @@ static int netApi(const std::vector<std::string> &fields) {
     netSend(NET_API, w);
     net.apiOutstanding++;
     return request;
+}
+
+// Publish a place to the lobby, with its picture (PNG, may be empty).
+static bool netPublish(const std::string &token, const std::string &name, const std::string &description,
+                       const std::vector<unsigned char> &place, const std::vector<unsigned char> &picture) {
+    if (net.stage != NET_LOBBY || net.publishing == PUBLISH_ASKING || net.publishing == PUBLISH_SENDING) return false;
+    size_t len = description.size() > NET_MAX_DESCRIPTION ? NET_MAX_DESCRIPTION : description.size();
+    NetWriter w;
+    w.str(token);
+    w.str(name);
+    w.u16((unsigned)len);
+    w.bytes(description.data(), len);
+    w.u32((uint32_t)place.size());
+    w.u32((uint32_t)picture.size());
+    netSend(NET_PUBLISH, w);
+    net.publishing = PUBLISH_ASKING;
+    net.publishWhy.clear();
+    net.publishData = place;
+    net.publishData.insert(net.publishData.end(), picture.begin(), picture.end());
+    net.publishSent = 0;
+    return true;
 }
 
 static void netPick(int place, int instance = NET_ANY_INSTANCE, const std::string &token = std::string()) {

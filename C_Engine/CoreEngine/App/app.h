@@ -794,6 +794,25 @@ static std::string appWhen(long t) {
 #include "gui.h"
 #include "browse.h"
 #include "accounts.h"
+// Once a frame, after netPoll: what a lobby connection brings.
+static void appLobby() {
+    // The chosen server tells us its name
+    if (net.stage == NET_LOBBY && browse.direct.empty() && browse.server >= 0 &&
+        browse.servers[browse.server].name != net.serverName) {
+        browse.servers[browse.server].name = net.serverName;
+        browseSaveServers();
+    }
+    static bool inLobby = false;
+    bool now_ = net.stage == NET_LOBBY || net.stage == NET_STARTING;
+    if (now_ && !inLobby) {
+        SavedServer &sv = browseCurrent();      // remember its key the first time
+        if (sv.fingerprint.empty() && !net.fingerprint.empty()) { sv.fingerprint = net.fingerprint; browseSaveServers(); }
+        accountConnected();
+    }
+    inLobby = now_;
+    accountUpdate();
+}
+
 #ifdef OB_EDITOR_APP
 // The editor wants a 7 inch screen, two cores and 512 MB; 1 GB is recommended.
 static const char *appEditorRefusal() {
@@ -988,6 +1007,10 @@ static void appFrame(float dt, int width, int height) {
     if (app.screen == SCREEN_EDITOR && editor.dataModel) {
         uiBegin(width, height);
         editorHold();
+        if (editor.popup == POPUP_PUBLISH) {
+            netPoll(now);
+            appLobby();
+        }
         int result = editorUi();
         if (app.tapPending) editorTap(app.tapX, app.tapY);
         app.tapPending = false;
@@ -1040,24 +1063,8 @@ static void appFrame(float dt, int width, int height) {
         netClose();                     // the home screen connects again
         app.screen = SCREEN_PICKER;
     }
-    // The chosen server tells us its name
-    if (net.stage == NET_LOBBY && browse.direct.empty() && browse.server >= 0 &&
-        browse.servers[browse.server].name != net.serverName) {
-        browse.servers[browse.server].name = net.serverName;
-        browseSaveServers();
-    }
     browsePictures();
-    {
-        static bool inLobby = false;
-        bool now_ = net.stage == NET_LOBBY || net.stage == NET_STARTING;
-        if (now_ && !inLobby) {
-            SavedServer &sv = browseCurrent();      // remember its key the first time
-            if (sv.fingerprint.empty() && !net.fingerprint.empty()) { sv.fingerprint = net.fingerprint; browseSaveServers(); }
-            accountConnected();
-        }
-        inLobby = now_;
-    }
-    accountUpdate();
+    appLobby();
 
     bool inPlace = app.dataModel && (app.screen == SCREEN_GAME || app.screen == SCREEN_MENU);
     if (inPlace) {
