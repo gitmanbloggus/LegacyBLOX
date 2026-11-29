@@ -422,11 +422,44 @@ static bool physicsAnchored(const std::vector<Part*> &g) {
 
 // Build joints and bodies. Marks the parts of free assemblies as simulated;
 // call before collideBuild() and batchBuild() so those skip them.
+// The place's joint objects (welds): hold their two parts together. With a set
+// of parts, only the joints that touch it.
+static Node *physicsRoot = nullptr;
+static void physicsWeld(const std::unordered_map<Part*, char> *only) {
+    if (!physicsRoot) return;
+    std::vector<Node*> look(1, physicsRoot);
+    std::vector<JointNode*> welds;
+    while (!look.empty()) {
+        Node *n = look.back();
+        look.pop_back();
+        if (JointNode *j = dynamic_cast<JointNode*>(n)) welds.push_back(j);
+        look.insert(look.end(), n->children.begin(), n->children.end());
+    }
+    for (size_t i = 0; i < welds.size(); i++) {
+        Part *a = dynamic_cast<Part*>(welds[i]->part0), *b = dynamic_cast<Part*>(welds[i]->part1);
+        if (!a || !b || a == b || (only && !only->count(a) && !only->count(b))) continue;
+        bool both = true;                   // a part taken out of the world is not held
+        for (int k = 0; k < 2 && both; k++) {
+            Node *n = k ? (Node*)b : (Node*)a;
+            while (n && n != physicsRoot) n = n->parent;
+            both = n != nullptr;
+        }
+        if (!both) continue;
+        std::vector<Part*> &v = physics.joints[a];
+        if (std::find(v.begin(), v.end(), b) != v.end()) continue;
+        v.push_back(b);
+        physics.joints[b].push_back(a);
+        physics.jointCount++;
+    }
+}
+
 static void physicsBuild(Node *dataModel) {
     physics = PhysicsWorld();
+    physicsRoot = dataModel;
     std::vector<Part*> parts;
     if (dataModel) physicsCollectParts(dataModel, parts);
     physicsJoin(parts, std::vector<char>());
+    physicsWeld(nullptr);
 
     std::vector<std::vector<Part*> > groups;
     physicsAssemblies(parts, groups);
@@ -828,6 +861,7 @@ static void physicsRestructure(const std::vector<Part*> &all, const std::vector<
             mark.push_back(isFresh.count(p) ? 1 : 0);
         }
         physicsJoin(near, mark);
+        physicsWeld(&isFresh);
         seeds.insert(seeds.end(), fresh.begin(), fresh.end());
     }
 

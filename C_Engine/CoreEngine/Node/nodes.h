@@ -75,10 +75,10 @@ struct RawProp {
 };
 
 // A property a script has set that the engine has no field for.
-enum LooseKind { LOOSE_NIL, LOOSE_NUMBER, LOOSE_BOOL, LOOSE_STRING, LOOSE_VECTOR3 };
+enum LooseKind { LOOSE_NIL, LOOSE_NUMBER, LOOSE_BOOL, LOOSE_STRING, LOOSE_VECTOR3, LOOSE_CFRAME };
 struct LooseValue {
     int kind = LOOSE_NIL;
-    double v[3] = {0, 0, 0};
+    double v[12] = {0};         // a number or vector; a CFrame's position, then rotation rows
     std::string s;
 };
 
@@ -123,12 +123,23 @@ public:
     virtual Node *cloneSelf() const { return new Node(*this); }
 };
 
-// Copy an object and everything under it (Instance:Clone()).
-static Node *cloneTree(const Node *n) {
+typedef std::vector<std::pair<const Node*, Node*> > CloneMap;
+static Node *cloneInto(const Node *n, CloneMap &made) {
     Node *c = n->cloneSelf();
     c->parent = nullptr;
     c->children.clear();
-    for (size_t i = 0; i < n->children.size(); i++) cloneTree(n->children[i])->SetParent(c);
+    made.push_back(std::make_pair(n, c));
+    for (size_t i = 0; i < n->children.size(); i++) cloneInto(n->children[i], made)->SetParent(c);
+    return c;
+}
+static void cloneRelink(const CloneMap &made);          // below, after the classes that point
+
+// Copy an object and everything under it (Instance:Clone()). References among
+// the copied objects point at the copies.
+static Node *cloneTree(const Node *n) {
+    CloneMap made;
+    Node *c = cloneInto(n, made);
+    cloneRelink(made);
     return c;
 }
 
@@ -280,7 +291,7 @@ public:
 };
 
 // ScreenGui and what it holds (2009+): drawn over the game for its player
-enum GuiNodeKind { GUI_SCREEN, GUI_FRAME, GUI_LABEL, GUI_BUTTON, GUI_IMAGE, GUI_IMAGEBUTTON, GUI_TEXTBOX };
+enum GuiNodeKind { GUI_SCREEN, GUI_FRAME, GUI_LABEL, GUI_BUTTON, GUI_IMAGE, GUI_IMAGEBUTTON, GUI_TEXTBOX, GUI_BOARD };
 enum GuiAlign { GUI_LEFT, GUI_RIGHT, GUI_CENTRE };
 class GuiNode : public Node {
 public:
@@ -293,10 +304,26 @@ public:
     std::string text, image;
 };
 
+// Weld, Snap, Motor: holds two parts together
+class JointNode : public Node {
+public:
+    Node *cloneSelf() const override { return new JointNode(*this); }
+    Node *part0 = nullptr, *part1 = nullptr;
+    // Where the joint is from each part: X Y Z, then the rotation's rows
+    float c0[12] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1}, c1[12] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+};
+
 class HumanoidNode : public Node {
 public:
-    Node *cloneSelf() const override { return new HumanoidNode(*this); }
+    Node *cloneSelf() const override {
+        HumanoidNode *h = new HumanoidNode(*this);
+        h->walking = h->jump = h->afoot = h->grounded = false;
+        return h;
+    }
     float health = 100, maxHealth = 100, walkSpeed = 16;
+    // Walking, for characters scripts move (Game/npc.h)
+    float walkTo[3] = {0, 0, 0}, foot = 3, fall = 0;
+    bool walking = false, jump = false, afoot = false, grounded = false;
 };
 
 class PlayerNode : public Node {
@@ -306,6 +333,21 @@ public:
     int userId = 1;
     std::map<std::string, std::string> data;   // Player:SaveNumber/SaveString (kept per session for now)
 };
+
+static void cloneRelink(const CloneMap &made) {
+    std::vector<Node**> refs;
+    for (size_t i = 0; i < made.size(); i++) {
+        if (JointNode *j = dynamic_cast<JointNode*>(made[i].second)) { refs.push_back(&j->part0); refs.push_back(&j->part1); }
+        if (ValueNode *v = dynamic_cast<ValueNode*>(made[i].second))
+            if (v->kind == VALUE_OBJECT) refs.push_back(&v->object);
+    }
+    if (refs.empty()) return;
+    std::map<const Node*, Node*> to(made.begin(), made.end());
+    for (size_t i = 0; i < refs.size(); i++) {
+        std::map<const Node*, Node*>::const_iterator it = to.find(*refs[i]);
+        if (it != to.end()) *refs[i] = it->second;
+    }
+}
 
 #endif // _NODES_H_
 

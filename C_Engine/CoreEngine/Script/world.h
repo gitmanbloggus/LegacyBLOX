@@ -188,6 +188,13 @@ static bool looseGet(lua_State *L, Node *n, const char *k) {
         case LOOSE_BOOL: lua_pushboolean(L, v.v[0] != 0); break;
         case LOOSE_STRING: lua_pushlstring(L, v.s.data(), v.s.size()); break;
         case LOOSE_VECTOR3: pushVec3(L, v.v[0], v.v[1], v.v[2]); break;
+        case LOOSE_CFRAME: {
+            LCFrame c;
+            for (int i = 0; i < 3; i++) c.p[i] = v.v[i];
+            for (int i = 0; i < 9; i++) c.r[i / 3][i % 3] = v.v[3 + i];
+            pushCFrame(L, c);
+            break;
+        }
         default: lua_pushnil(L); break;
     }
     return true;
@@ -205,6 +212,16 @@ static bool looseSet(lua_State *L, Node *n, const char *k, int index) {
                 v.kind = LOOSE_VECTOR3; v.v[0] = a->x; v.v[1] = a->y; v.v[2] = a->z;
                 break;
             }
+            luaL_getmetatable(L, MT_CFRAME);
+            if (lua_getmetatable(L, index) && lua_rawequal(L, -1, -2)) {
+                LCFrame *c = (LCFrame *)lua_touserdata(L, index);
+                v.kind = LOOSE_CFRAME;
+                for (int i = 0; i < 3; i++) v.v[i] = c->p[i];
+                for (int i = 0; i < 9; i++) v.v[3 + i] = c->r[i / 3][i % 3];
+                lua_pop(L, 2);
+                break;
+            }
+            lua_settop(L, 3);
             return false;
         default: return false;
     }

@@ -23,7 +23,8 @@ static struct {
     std::vector<Block> list;
     bool written = false;       // the script holds code that wasn't made from blocks
     bool code = false, replace = false;
-    int group = BG_EVENTS, selected = 0;
+    int unfolded = 1 << BG_EVENTS, selected = 0;    // which categories show their blocks
+    float palScroll = 0;
     float scroll = 0, codeScroll = 0, listScroll = 0, lastY = 0;
     // Something pressed that may become a drag
     int pressKind = -1, pressId = 0;
@@ -164,7 +165,8 @@ static void blocksRows(std::vector<Block> &list, int parent, float x, float &y, 
 }
 
 static UiColor blockColour(int kind, int alpha = 255) {
-    static const unsigned char c[BG_COUNT][3] = {{196, 140, 20}, {200, 100, 30}, {120, 80, 190}, {50, 110, 200}, {40, 150, 90}, {170, 60, 100}};
+    static const unsigned char c[BG_COUNT][3] = {{196, 140, 20}, {200, 100, 30}, {120, 80, 190}, {50, 110, 200}, {40, 150, 90},
+                                                 {170, 60, 100}, {30, 140, 150}, {190, 60, 50}};
     const unsigned char *k = c[blockKinds[kind].group];
     return uiRGBA(k[0], k[1], k[2], alpha);
 }
@@ -173,6 +175,8 @@ static std::string blockShown(const Block &b, int v) {
     const std::string &value = b.values[v];
     if (blockKinds[b.kind].types[v] == BV_OBJECT) {
         if (value == "this") return "this object";
+        if (value == "player") return "the player";
+        if (value == "hit") return "what was hit";
         return value.substr(value.find_last_of('/') + 1);
     }
     if (blockKinds[b.kind].types[v] == BV_TEXT && value.empty()) return " ";
@@ -318,7 +322,19 @@ static void blocksEditValue() {
         blocksChanged();
         blocks.editId = 0;
     }
-    float top = y + 104 * s, lh = h - top - 82 * s, row = 36 * s;
+    float top = y + 104 * s;
+    if (!want) {
+        static const char *const others[2] = {"player", "hit"};
+        static const char *const called[2] = {"The player", "What a ray hit"};
+        for (int i = 0; i < 2; i++)
+            if (uiButton(x + 14 * s + i * (pw - 22 * s) * 0.5f, top, (pw - 34 * s) * 0.5f, 42 * s, called[i], b->values[v] == others[i], true)) {
+                b->values[v] = others[i];
+                blocksChanged();
+                blocks.editId = 0;
+            }
+        top += 50 * s;
+    }
+    float lh = h - top - 82 * s, row = 36 * s;
     browseScroll(x + 14 * s, top, pw - 28 * s, lh, targets.size() * row, blocks.listScroll);
     for (size_t i = (size_t)(blocks.listScroll / row); i < targets.size() && blocks.editId; i++) {
         float ry = top + i * row - blocks.listScroll;
@@ -348,7 +364,7 @@ static bool blocksScreen() {
     bool pressed = ui.pressedThisFrame && !modal, released = ui.releasedThisFrame && !modal;
     uiRect(0, 0, w, h, uiRGBA(22, 26, 36, 255));
 
-    float catW = 104 * s, palW = 290 * s, cx = catW + palW, cw = w - cx;
+    float cx = 340 * s, cw = w - cx;       // the tree of blocks on the left, the script right of it
     if (!blocks.code) {
         // ---- the script ----
         std::vector<BlockRow> rows;
@@ -389,22 +405,36 @@ static bool blocksScreen() {
         if (rows.empty())
             uiTextFit(cx + cw * 0.5f, h * 0.45f, 22 * s, "Drag a block here, starting with an event", cw - 40 * s, UI_TEXT_DIM, UI_CENTER);
 
-        // ---- the palette ----
+        // ---- the blocks, as a tree: tap a category to fold or unfold it ----
         uiRect(0, bar, cx, h - bar, uiRGBA(14, 18, 28, 255));
         int overBlock = -1;
+        float py = bar + 6 * s - blocks.palScroll, top = py;
         for (int g = 0; g < BG_COUNT; g++) {
-            float gy = bar + 8 * s + g * 62 * s;
-            if (uiButton(6 * s, gy, catW - 12 * s, 56 * s, blockGroupNames[g], blocks.group == g, true) && !modal) blocks.group = g;
+            bool open_ = (blocks.unfolded >> g) & 1;
+            if (py + 40 * s > bar && py < h) {
+                bool over = !modal && ui.pressY >= bar && uiInside(6 * s, py, cx - 30 * s, 40 * s, ui.pressX, ui.pressY);
+                uiRect(6 * s, py, cx - 30 * s, 40 * s, over && ui.pointerDown ? UI_BUTTON_HOT : uiRGBA(45, 56, 78));
+                for (int k = 0; k < BLOCK_KINDS; k++)
+                    if (blockKinds[k].group == g) { uiRect(6 * s, py, 8 * s, 40 * s, blockColour(k)); break; }
+                float ax = 28 * s, ay = py + 20 * s, a = 6 * s;
+                uiRect(ax - a, ay - 1.5f * s, a * 2, 3 * s, UI_TEXT);              // - when open
+                if (!open_) uiRect(ax - 1.5f * s, ay - a, 3 * s, a * 2, UI_TEXT);   // + when folded
+                uiText(48 * s, py + 10 * s, 20 * s, blockGroupNames[g], UI_TEXT);
+                if (over && released && !ui.dragged) blocks.unfolded ^= 1 << g;
+            }
+            py += 46 * s;
+            if (!open_) continue;
+            for (int k = 0; k < BLOCK_KINDS; k++) {
+                if (blockKinds[k].group != g) continue;
+                if (py + 44 * s > bar && py < h) {
+                    blockDraw(blockMake(k), 24 * s, py, cx - 52 * s, false, nullptr);
+                    if (pressed && ui.pressY >= bar && uiInside(24 * s, py - 3 * s, cx - 48 * s, 50 * s, ui.pressX, ui.pressY))
+                        overBlock = k;
+                }
+                py += 50 * s;
+            }
         }
-        float py = bar + 10 * s;
-        for (int k = 0; k < BLOCK_KINDS; k++) {
-            if (blockKinds[k].group != blocks.group) continue;
-            Block sample = blockMake(k);
-            if (blockKinds[k].types[0] == BV_OBJECT && !strcmp(blockKinds[k].defaults[0], "this")) sample.values[0] = "this";
-            blockDraw(sample, catW + 8 * s, py, palW - 16 * s, false, nullptr);
-            if (pressed && uiInside(catW, py - 3 * s, palW, 50 * s, ui.pressX, ui.pressY)) overBlock = k;
-            py += 52 * s;
-        }
+        float tree = py - top + 60 * s;
 
         // ---- fingers ----
         if (pressed) {
@@ -416,10 +446,17 @@ static bool blocksScreen() {
                     if (!rows[i].end && uiInside(rows[i].x, rows[i].y, rows[i].w, rows[i].h, ui.pressX, ui.pressY))
                         blocks.pressId = rows[i].block->id;
         }
-        if (!modal && ui.pointerDown && ui.dragged && (blocks.pressKind >= 0 || blocks.pressId)) blocks.dragging = true;
+        if (!modal && ui.pointerDown && ui.dragged && !blocks.dragging && (blocks.pressKind >= 0 || blocks.pressId)) {
+            // Up or down in the tree scrolls it; sideways takes the block
+            if (blocks.pressKind >= 0 && fabsf(ui.py - ui.pressY) > 1.5f * fabsf(ui.px - ui.pressX)) blocks.pressKind = -1;
+            else blocks.dragging = true;
+        }
         // Dragging empty space scrolls; so does holding a block near an edge
         if (!blocks.dragging) {
-            if (!modal) browseScroll(cx, bar, cw, h - bar, content, blocks.scroll);
+            if (!modal) {
+                browseScroll(cx, bar, cw, h - bar, content, blocks.scroll);
+                if (blocks.pressKind < 0 || ui.dragged) browseScroll(0, bar, cx, h - bar, tree, blocks.palScroll);
+            }
         } else {
             if (ui.px >= cx && ui.py > h - 50 * s) blocks.scroll += 9 * s;
             if (ui.px >= cx && ui.py < bar + 40 * s) blocks.scroll -= 9 * s;
@@ -452,14 +489,7 @@ static bool blocksScreen() {
                     blocks.selected = c.id;
                     if (blockKinds[b->kind].types[c.value] == BV_CHOICE) {
                         // Tapping steps through the choices
-                        std::vector<std::string> all;
-                        std::string list = blockKinds[b->kind].choices;
-                        for (size_t a = 0;;) {
-                            size_t bar2 = list.find('|', a);
-                            all.push_back(list.substr(a, bar2 == std::string::npos ? std::string::npos : bar2 - a));
-                            if (bar2 == std::string::npos) break;
-                            a = bar2 + 1;
-                        }
+                        std::vector<std::string> all = blockChoices(b->kind, c.value);
                         size_t now = std::find(all.begin(), all.end(), b->values[c.value]) - all.begin();
                         b->values[c.value] = all[(now + 1) % all.size()];
                         blocksChanged();

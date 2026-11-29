@@ -91,6 +91,8 @@ enum StructChange { STRUCT_ADDED, STRUCT_REMOVED, STRUCT_CHANGED, STRUCT_MAKE_JO
 static void (*scriptOnStructure)(Node *n, int change) = nullptr;
 static void (*scriptOnExplosion)(ExplosionNode *e) = nullptr;
 static void (*scriptOnSound)(SoundNode *s, bool play) = nullptr;
+static void (*scriptOnLighting)(LightingNode *l) = nullptr;
+static void (*scriptOnWalk)(HumanoidNode *h) = nullptr;
 static Node *scriptCharacter = nullptr;      // the local character model (set by the game)
 static void (*scriptTeleportCharacter)(double x, double y, double z) = nullptr;
 
@@ -505,6 +507,8 @@ static const char *className(Node *n) { return n->type[0] ? n->type : "Instance"
 static void fireEvent(Node *n, int event, Node *arg);
 static void fireEventString(Node *n, int event, const char *arg);
 
+static void jointArrived(Node *n);                     // joints.h
+
 // Scripts run in the Workspace, and in a player's PlayerGui.
 static bool scriptRunsThere(Node *n) {
     for (; n; n = n->parent)
@@ -530,6 +534,7 @@ static void setParent(Node *n, Node *newParent) {
     markDirty(n);
     if (!was && is && scriptOnExplosion)
         if (ExplosionNode *e = dynamic_cast<ExplosionNode*>(n)) scriptOnExplosion(e);
+    if (!was && is) jointArrived(n);
     if (scripts.running && newParent && scriptRunsThere(n)) scriptQueueScripts(n);
     if (old) fireEvent(old, EV_CHILD_REMOVED, n);
     if (newParent) fireEvent(newParent, EV_CHILD_ADDED, n);
@@ -683,6 +688,12 @@ static int mUserHasBadge(lua_State *L) { lua_pushboolean(L, 0); return 1; }
 static int mMoveTo(lua_State *L) {
     Node *n = toInstance(L, 1);
     LVec3 *t = checkVec3(L, 2);
+    if (HumanoidNode *h = dynamic_cast<HumanoidNode*>(n)) {     // walk there
+        h->walkTo[0] = (float)t->x; h->walkTo[1] = (float)t->y; h->walkTo[2] = (float)t->z;
+        h->walking = true;
+        if (scriptOnWalk) scriptOnWalk(h);
+        return 0;
+    }
     if (n == scriptCharacter && scriptTeleportCharacter) {
         scriptTeleportCharacter(t->x, t->y, t->z);
         return 0;
@@ -715,6 +726,7 @@ static int mStop(lua_State *L) { return soundCall(L, false); }
 
 #include "world.h"
 #include "gui.h"
+#include "joints.h"
 
 static const struct { const char *name; lua_CFunction fn; } instanceMethods[] = {
     {"Play", mPlay}, {"play", mPlay}, {"Stop", mStop}, {"stop", mStop}, {"Pause", mStop}, {"pause", mStop},
@@ -728,6 +740,7 @@ static const struct { const char *name; lua_CFunction fn; } instanceMethods[] = 
     {"FindPartsInRegion3", mFindPartsInRegion3}, {"FindPartsInRegion3WithIgnoreList", mFindPartsInRegion3},
     {"FindPartOnRay", mFindPartOnRay}, {"FindPartOnRayWithIgnoreList", mFindPartOnRay}, {"findPartOnRay", mFindPartOnRay},
     {"GetMass", mGetMass}, {"getMass", mGetMass},
+    {"SetMinutesAfterMidnight", mSetMinutes}, {"GetMinutesAfterMidnight", mGetMinutes},
     {"WaitForDataReady", mWaitForDataReady}, {"AwardBadge", mAwardBadge}, {"UserHasBadge", mUserHasBadge},
     {nullptr, nullptr}};
 
@@ -881,7 +894,7 @@ enum PropId {
     P_TRANSPARENCY, P_REFLECTANCE, P_ANCHORED, P_CANCOLLIDE, P_LOCKED, P_VELOCITY, P_ROTVELOCITY,
     P_SURFACE, P_DISABLED, P_TEXT, P_VALUE, P_HEALTH, P_MAXHEALTH, P_WALKSPEED, P_CHARACTER,
     P_DATAREADY, P_USERID, P_LOCALPLAYER, P_WORKSPACE, P_BLASTRADIUS, P_BLASTPRESSURE,
-    P_SOUNDID, P_VOLUME, P_LOOPED, P_SHAPE, P_FORMFACTOR
+    P_SOUNDID, P_VOLUME, P_LOOPED, P_SHAPE, P_FORMFACTOR, P_JUMP
 };
 enum MemberType { M_PROP, M_METHOD, M_EVENT };
 struct Member { int type, id; };
@@ -901,7 +914,7 @@ static const std::unordered_map<std::string, Member> &memberTable() {
         {"Character", P_CHARACTER}, {"DataReady", P_DATAREADY}, {"userId", P_USERID}, {"UserId", P_USERID},
         {"LocalPlayer", P_LOCALPLAYER}, {"Workspace", P_WORKSPACE}, {"BlastRadius", P_BLASTRADIUS},
         {"BlastPressure", P_BLASTPRESSURE}, {"SoundId", P_SOUNDID}, {"Volume", P_VOLUME}, {"Looped", P_LOOPED},
-        {"Shape", P_SHAPE}, {"shape", P_SHAPE}, {"FormFactor", P_FORMFACTOR}, {"formFactor", P_FORMFACTOR},
+        {"Jump", P_JUMP}, {"Shape", P_SHAPE}, {"shape", P_SHAPE}, {"FormFactor", P_FORMFACTOR}, {"formFactor", P_FORMFACTOR},
         {nullptr, 0}};
     for (int i = 0; props[i].name; i++) t[props[i].name] = Member{M_PROP, props[i].id};
     for (int i = 0; instanceMethods[i].name; i++) t[instanceMethods[i].name] = Member{M_METHOD, i};
@@ -980,6 +993,7 @@ static bool getProperty(lua_State *L, Node *n, int id) {
             if (id == P_HEALTH) { lua_pushnumber(L, h->health); return true; }
             if (id == P_MAXHEALTH) { lua_pushnumber(L, h->maxHealth); return true; }
             if (id == P_WALKSPEED) { lua_pushnumber(L, h->walkSpeed); return true; }
+            if (id == P_JUMP) { lua_pushboolean(L, h->jump); return true; }
             break;
         }
         case K_PLAYER: {
@@ -1088,6 +1102,11 @@ static bool setProperty(lua_State *L, Node *n, int id, const char *k) {
             }
             if (id == P_MAXHEALTH) { h->maxHealth = (float)luaL_checknumber(L, 3); return true; }
             if (id == P_WALKSPEED) { h->walkSpeed = (float)luaL_checknumber(L, 3); return true; }
+            if (id == P_JUMP) {
+                h->jump = lua_toboolean(L, 3) != 0;
+                if (h->jump && scriptOnWalk) scriptOnWalk(h);
+                return true;
+            }
             break;
         }
     }
@@ -1096,6 +1115,8 @@ static bool setProperty(lua_State *L, Node *n, int id, const char *k) {
 
 // 2007 lookup order: property, method, event, child with that name.
 static int instIndexName(lua_State *L, Node *n, const char *k) {
+    if (JointNode *j = nodeKind(n) == K_NODE ? dynamic_cast<JointNode*>(n) : nullptr) if (jointGet(L, j, k)) return 1;
+    if (LightingNode *l = nodeKind(n) == K_NODE ? dynamic_cast<LightingNode*>(n) : nullptr) if (lightingGet(L, l, k)) return 1;
     if (nodeKind(n) == K_GUI && guiGet(L, static_cast<GuiNode*>(n), k)) return 1;
     if (const Member *m = findMember(k)) {
         if (m->type == M_PROP) {
@@ -1118,6 +1139,8 @@ static int instIndexName(lua_State *L, Node *n, const char *k) {
 }
 
 static bool instSetName(lua_State *L, Node *n, const char *k) {
+    if (JointNode *j = nodeKind(n) == K_NODE ? dynamic_cast<JointNode*>(n) : nullptr) if (jointSet(L, j, k)) return true;
+    if (LightingNode *l = nodeKind(n) == K_NODE ? dynamic_cast<LightingNode*>(n) : nullptr) if (lightingSet(L, l, k)) return true;
     if (nodeKind(n) == K_GUI && guiSet(L, static_cast<GuiNode*>(n), k)) { fireEventString(n, EV_CHANGED, k); return true; }
     const Member *m = findMember(k);
     return m && m->type == M_PROP && setProperty(L, n, m->id, k);
@@ -1183,6 +1206,8 @@ static int instanceNew(lua_State *L) {
     } else if (!strcmp(c, "Decal") || !strcmp(c, "Texture")) n = new Decal;
     else if (!strcmp(c, "Explosion")) n = new ExplosionNode;
     else if (!strcmp(c, "HopperBin")) n = new HopperNode;
+    else if (!strcmp(c, "Weld") || !strcmp(c, "ManualWeld") || !strcmp(c, "Snap") || !strcmp(c, "Glue") ||
+             !strcmp(c, "Motor") || !strcmp(c, "Motor6D")) n = new JointNode;
     else if (guiClassKind(c) >= 0) { GuiNode *g = new GuiNode; g->kind = guiClassKind(c); n = g; }
     else n = new Node;      // Model, Folder, Explosion, ... (behaviour comes later)
     snprintf(n->type, sizeof(n->type), "%s", c);
@@ -1244,7 +1269,7 @@ static int luaWait(lua_State *L) {
 
 // delay(t, f) / spawn(f): run f on a new thread later
 static int luaDelay(lua_State *L) {
-    double t = luaL_checknumber(L, 1);
+    double t = luaL_optnumber(L, 1, 0);
     luaL_checktype(L, 2, LUA_TFUNCTION);
     lua_State *th = lua_newthread(L);
     lua_pushvalue(L, 2);

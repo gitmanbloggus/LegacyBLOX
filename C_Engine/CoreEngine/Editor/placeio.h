@@ -10,6 +10,7 @@
 #ifndef _PLACEIO_H_
 #define _PLACEIO_H_
 
+#include <map>
 #include <set>
 #include <stdio.h>
 #include <string.h>
@@ -64,6 +65,28 @@ static std::string placeCFrame(const std::string &name, const CFrame &cf) {
 static const char *const placeSurfaces[6] = {"RightSurface", "TopSurface", "BackSurface", "LeftSurface", "BottomSurface",
                                              "FrontSurface"};
 
+// What each object is called in the file being written
+static std::map<const Node*, std::string> placeReferents;
+
+static void placeName(PlaceWriter &w, Node *n) {
+    std::string referent = n->referent;
+    // A copy carries its original's referent: give it its own
+    if (referent.empty() || w.used.count(referent)) {
+        do referent = "LB" + placeWhole(w.nextReferent++);
+        while (w.used.count(referent));
+    }
+    w.used.insert(referent);
+    placeReferents[n] = referent;
+    for (size_t i = 0; i < n->children.size(); i++) placeName(w, n->children[i]);
+}
+
+// A reference is written as the target is called now (a copied weld's parts are
+// the copies); one to nothing that is saved stays as the file had it.
+static std::string placeRef(const std::string &name, const Node *target) {
+    std::map<const Node*, std::string>::const_iterator it = placeReferents.find(target);
+    return it == placeReferents.end() ? std::string() : placeProp("Ref", name, placeText(it->second));
+}
+
 // The property written from the object, or empty to keep what the file had.
 static std::string placeCurrent(Node *n, const std::string &name) {
     // (a name or script text left alone goes out exactly as it came, whatever
@@ -85,6 +108,10 @@ static std::string placeCurrent(Node *n, const std::string &name) {
         for (int i = 0; i < 6; i++)
             if (name == placeSurfaces[i]) return placeProp("token", name, placeWhole(p->surface[i]));
     }
+    if (JointNode *j = dynamic_cast<JointNode*>(n))
+        if (name == "Part0" || name == "Part1") return placeRef(name, name[4] == '0' ? j->part0 : j->part1);
+    if (ValueNode *v = dynamic_cast<ValueNode*>(n))
+        if (v->kind == VALUE_OBJECT && name == "Value") return placeRef(name, v->object);
     std::string other = placeOther(n, name);
     if (!other.empty()) return other;
     if (ScriptNode *s = dynamic_cast<ScriptNode*>(n))
@@ -109,13 +136,7 @@ static std::vector<std::string> placeNewProperties(Node *n) {
 }
 
 static void placeItem(PlaceWriter &w, Node *n, int depth) {
-    std::string pad(depth, '\t'), referent = n->referent;
-    // A copy carries its original's referent: give it its own
-    if (referent.empty() || w.used.count(referent)) {
-        do referent = "LB" + placeWhole(w.nextReferent++);
-        while (w.used.count(referent));
-    }
-    w.used.insert(referent);
+    std::string pad(depth, '\t'), referent = placeReferents[n];
     fprintf(w.f, "%s<Item class=\"%s\" referent=\"%s\">\n%s\t<Properties>\n", pad.c_str(), placeText(n->type).c_str(),
             placeText(referent).c_str(), pad.c_str());
     if (n->raw) {
@@ -152,7 +173,10 @@ static bool placeSave(Node *dataModel, const std::string &path) {
                "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" "
                "xsi:noNamespaceSchemaLocation=\"http://www.roblox.com/roblox.xsd\" version=\"4\">\n"
                "\t<External>null</External>\n\t<External>nil</External>\n");
+    placeReferents.clear();
+    for (size_t i = 0; i < dataModel->children.size(); i++) placeName(w, dataModel->children[i]);
     for (size_t i = 0; i < dataModel->children.size(); i++) placeItem(w, dataModel->children[i], 1);
+    placeReferents.clear();
     fprintf(f, "</roblox>\n");
     bool ok = !ferror(f);
     ok = fclose(f) == 0 && ok;

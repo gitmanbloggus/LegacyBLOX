@@ -11,6 +11,7 @@
 #ifndef _RBXL_XMLSTREAM_H_
 #define _RBXL_XMLSTREAM_H_
 
+#include <map>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -340,6 +341,28 @@ static void xs_color3(const XsProp *p, float out[3]) {
     }
 }
 
+// References between objects (a weld's parts, an ObjectValue), joined up once
+// everything is read.
+struct XsPending { Node **slot; std::string referent; };
+static std::vector<XsPending> xsPending;
+
+static void xsResolve(Node *root) {
+    if (xsPending.empty()) return;
+    std::map<std::string, Node*> named;
+    std::vector<Node*> look(1, root);
+    while (!look.empty()) {
+        Node *n = look.back();
+        look.pop_back();
+        if (!n->referent.empty()) named[n->referent] = n;
+        look.insert(look.end(), n->children.begin(), n->children.end());
+    }
+    for (size_t i = 0; i < xsPending.size(); i++) {
+        std::map<std::string, Node*>::const_iterator it = named.find(xsPending[i].referent);
+        if (it != named.end()) *xsPending[i].slot = it->second;
+    }
+    xsPending.clear();
+}
+
 // Apply one property to a node. Property names and aliases match the old
 // DOM loader (CoordinateFrame -> CFrame, CanSelect -> Locked).
 static void xs_applyProp(Node *node, XsProp *p) {
@@ -404,6 +427,14 @@ static void xs_applyProp(Node *node, XsProp *p) {
     if (ScriptNode *sc = dynamic_cast<ScriptNode*>(node)) {
         if (!strcmp(n, "Disabled")) { sc->disabled = !strcmp(p->text, "true"); return; }
     }
+    if (JointNode *j = dynamic_cast<JointNode*>(node)) {
+        if (!strcmp(n, "Part0") || !strcmp(n, "Part1")) {
+            XsPending r = {n[4] == '0' ? &j->part0 : &j->part1, p->text};
+            xsPending.push_back(r);
+            return;
+        }
+        if (!strcmp(n, "C0") || !strcmp(n, "C1")) { memcpy(n[1] == '0' ? j->c0 : j->c1, p->comp, sizeof(p->comp)); return; }
+    }
     if (GuiNode *g = dynamic_cast<GuiNode*>(node)) {
         if (!strcmp(n, "Position") || !strcmp(n, "Size")) {
             float *to = n[0] == 'P' ? g->pos : g->size;
@@ -433,7 +464,8 @@ static void xs_applyProp(Node *node, XsProp *p) {
             if (vn->kind == VALUE_STRING) vn->str = p->text;
             else if (vn->kind == VALUE_BOOL) vn->number = !strcmp(p->text, "true");
             else if (vn->kind == VALUE_NUMBER) vn->number = atof(p->text);
-            return;     // ObjectValue refs are not resolved yet
+            else if (vn->kind == VALUE_OBJECT) { XsPending r = {&vn->object, p->text}; xsPending.push_back(r); }
+            return;
         }
     }
     if (HumanoidNode *hn = dynamic_cast<HumanoidNode*>(node)) {
@@ -525,6 +557,9 @@ static Node *xs_newNodeForClass(const char *className) {
         GuiNode *g = new GuiNode;
         for (int i = 0; i < 7; i++) if (!strcmp(className, kinds[i])) g->kind = i;
         node = g;
+    } else if (!strcmp(className, "Weld") || !strcmp(className, "ManualWeld") || !strcmp(className, "Snap") ||
+               !strcmp(className, "Glue") || !strcmp(className, "Motor") || !strcmp(className, "Motor6D")) {
+        node = new JointNode;
     } else if (!strcmp(className, "HopperBin")) {
         node = new HopperNode;
     } else if (!strcmp(className, "Humanoid")) {
@@ -685,6 +720,7 @@ static Node *xs_readItem(XsReader *r, XsEvent *ev) {
 
 // Parse a whole XML place or model from f into a new data model.
 Node *parseRBXMxStream(FILE *f) {
+    xsPending.clear();
     Node *dataModel = xs_newNodeForClass("DataModel");
     XsReader *r = new XsReader;
     XsEvent *ev = new XsEvent;
@@ -711,6 +747,7 @@ Node *parseRBXMxStream(FILE *f) {
 
     delete ev;
     delete r;
+    xsResolve(dataModel);
     return dataModel;
 }
 

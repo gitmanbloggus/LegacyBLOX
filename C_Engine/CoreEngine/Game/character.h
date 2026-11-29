@@ -27,7 +27,7 @@
 #define CHAR_WALK_SPEED      16.0f    // Humanoid.WalkSpeed, studs/s
 #define CHAR_JUMP_VELOCITY   50.0f    // studs/s, about a 6.4 stud jump
 #define CHAR_GRAVITY         196.2f   // Workspace gravity, studs/s^2
-#define CHAR_FALLEN_HEIGHT   -500.0f  // below this the character respawns
+#define CHAR_FALLEN_HEIGHT   -500.0f  // falling below this kills the character
 #define CHAR_SPAWN_DROP      7.0f     // SpawnPlayer: dropPoint.y += 7
 #define CHAR_TORSO_HEIGHT    3.0f     // torso centre above the feet
 #define CHAR_SPHERE_RADIUS   1.0f
@@ -63,6 +63,7 @@ struct Character {
     Part *standingOn = nullptr;     // a moving part underfoot: the character rides it
     Part *seat = nullptr;           // the Seat or VehicleSeat sat in
     float seatDelay = 0;            // after getting up, before sitting again
+    bool fell = false;              // off the bottom of the world: dead
     float forcefield = 0;   // seconds of ForceField left
     bool neutral = true;    // Player.Neutral (no teams in solo play)
     int teamColor = 0;
@@ -175,6 +176,7 @@ static void characterSpawn(Node *dataModel) {
     player.climbing = false;
     player.standingOn = nullptr;
     player.seat = nullptr;
+    player.fell = false;
     player.forcefield = (float)duration;
     player.active = true;
 }
@@ -369,7 +371,12 @@ static void characterUpdate(Node *dataModel, float moveX, float moveZ, bool jump
     player.walkPhase = fmodf(player.walkPhase + dt * 9.0f * moving, 2.0f * (float)M_PI);
 
     if (player.forcefield > 0) player.forcefield -= dt;
-    if (player.pos.y < CHAR_FALLEN_HEIGHT) characterSpawn(dataModel);
+    // Fallen off the world: it stays there, dead, until the game respawns it
+    if (player.pos.y < CHAR_FALLEN_HEIGHT) {
+        player.pos.y = CHAR_FALLEN_HEIGHT;
+        player.vel = v3(0, 0, 0);
+        player.fell = true;
+    }
 }
 
 // camYawDelta/camPitchDelta in degrees, zoomDelta in studs.

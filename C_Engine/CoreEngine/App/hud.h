@@ -97,6 +97,8 @@ static void hudHealthBar(float x, float y, float w, float h, float part) {
     uiRect(x, y, w * part, h, uiRGBA(red, green, 40));
 }
 
+static std::vector<GuiElem> hudGui;          // the place's screen GUI, this frame
+
 static void hudTopBar() {
     float s = uiScale(), w = (float)ui.width, bar = HUD_BAR * s;
     uiRect(0, 0, w, bar, uiRGBA(0, 0, 0, 125));
@@ -127,7 +129,10 @@ static void hudTopBar() {
     bool hurt = health < 0.999f;
     uiTextFit(w - 12 * s, (hurt ? 5 : 10) * s, 20 * s, app.online ? net.name.c_str() : gamePlayerName, lw, UI_TEXT, UI_RIGHT);
     if (hurt) hudHealthBar(w - 12 * s - 140 * s, 29 * s, 140 * s, 6 * s, health);
-    if (app.online && app.showList) {
+    // (a place with a leaderboard shows the players itself)
+    bool board = false;
+    for (size_t i = 0; i < hudGui.size(); i++) board |= hudGui[i].kind == GUI_BOARD;
+    if (app.online && app.showList && !board) {
         float row = 22 * s, y = bar + 4 * s;
         int total = (int)net.players.size() + 1, shown = total < HUD_LIST_ROWS ? total : HUD_LIST_ROWS;
         for (int i = 0; i < shown; i++) {
@@ -179,7 +184,7 @@ static void appHud() {
     }
     // The place's own screen GUI, under the top bar and the menus
     {
-        static std::vector<GuiElem> mine;
+        std::vector<GuiElem> &mine = hudGui;
         mine.clear();
         if (app.online) mine = net.gui;
 #ifdef OB_SCRIPTS

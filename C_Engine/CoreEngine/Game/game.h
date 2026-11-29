@@ -200,9 +200,10 @@ static void gamePosePart(Part *q, int i, V3 feet, float yaw) {
     q->cf.X = feet.x + c * at[0] + s * at[2];
     q->cf.Y = feet.y + at[1];
     q->cf.Z = feet.z - s * at[0] + c * at[2];
-    q->cf.R00 = c; q->cf.R01 = 0; q->cf.R02 = s;
+    // (a body's front is its -Z side, so lookVector points where it faces)
+    q->cf.R00 = -c; q->cf.R01 = 0; q->cf.R02 = -s;
     q->cf.R10 = 0; q->cf.R11 = 1; q->cf.R12 = 0;
-    q->cf.R20 = -s; q->cf.R21 = 0; q->cf.R22 = c;
+    q->cf.R20 = s; q->cf.R21 = 0; q->cf.R22 = -c;
 }
 
 #ifdef OB_SCRIPTS
@@ -234,6 +235,12 @@ static void gameRebuildStatic() {
     physicsSyncParts();
     batchBuild(gameWorld);
     collideQuiet = batchQuiet = false;
+}
+
+// A script changed the sun or the ambient light (the server doesn't draw it)
+static void gameLightingChanged(LightingNode *l) {
+    gameLighting = *l;
+    gameLighting.children.clear();
 }
 
 static void gameTeleportCharacter(double x, double y, double z) {
@@ -440,6 +447,10 @@ static void gameRegenerate(HumanoidNode *h, float &timer, float dt) {
 static void (*gameExplodeOthers)(V3 at, float radius) = nullptr;      // the server's players
 static void (*gameExploded)(V3 at, float radius) = nullptr;           // to show or tell of it
 
+#ifdef OB_SCRIPTS
+#include "npc.h"
+#endif
+
 // An Explosion: breaks joints and throws loose parts, and kills characters in range.
 static void gameExplode(ExplosionNode *e) {
     V3 at = v3(e->pos[0], e->pos[1], e->pos[2]);
@@ -472,6 +483,12 @@ static void gameExplode(ExplosionNode *e) {
         gameHumanoid->health = 0;
         fireEvent(gameHumanoid, EV_DIED, nullptr);
     }
+#ifdef OB_SCRIPTS
+    for (size_t i = 0; i < gameWalkers.size(); i++) {      // characters in range die
+        Part *t = gameWalkers[i]->parent ? findPartNamed(gameWalkers[i]->parent, "Torso") : nullptr;
+        if (t && v3len(v3sub(v3(t->cf.X, t->cf.Y, t->cf.Z), at)) < r) gameWalkers[i]->health = 0;
+    }
+#endif
     if (gameExplodeOthers) gameExplodeOthers(at, r);
     if (gameExploded) gameExploded(at, r);
 }
@@ -514,6 +531,10 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
     scriptOnPartsChanged = gameScriptChanged;
     scriptOnStructure = gameStructureChanged;
     scriptOnExplosion = gameExplode;
+    scriptOnLighting = gameLightingChanged;
+    scriptOnWalk = gameWalk;
+    gameWalkers.clear();
+    gameFallen.clear();
     scriptRunAll();
 }
 #else
@@ -562,6 +583,10 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
     scriptOnPartsChanged = gameScriptChanged;
     scriptOnStructure = gameStructureChanged;
     scriptOnExplosion = gameExplode;
+    scriptOnLighting = gameLightingChanged;
+    scriptOnWalk = gameWalk;
+    gameWalkers.clear();
+    gameFallen.clear();
     if (!gameRemote) scriptRunAll();            // online, the server runs them
     pl->SetParent(players);                     // after the scripts started, as in 2007 solo play
     fireEvent(players, EV_CHILD_ADDED, pl);
@@ -617,6 +642,13 @@ static void gameScriptUpdate(float dt) {
         if (ms > 8) print_message("Scripts: slow step %.1f ms\n", ms);
     }
 
+    if (player.fell && !gameRemote) {
+        if (!gameHumanoid) characterSpawn(gameWorld);
+        else if (gameHumanoid->health > 0) {
+            gameHumanoid->health = 0;
+            fireEvent(gameHumanoid, EV_DIED, nullptr);
+        }
+    }
     if (!gameRemote) gameRegenerate(gameHumanoid, gameRegenTimer, dt);
     if (!gameRemote && gameHumanoid && gameHumanoid->health <= 0) {
         if ((gameRespawnTimer += dt) >= 5.0f) {         // 2007: respawn about five seconds after dying
@@ -627,6 +659,7 @@ static void gameScriptUpdate(float dt) {
     }
 
     if (player.seat && !gameInWorld(player.seat)) player.seat = nullptr;     // its map is gone
+    if (!gameRemote) gameUpdateWalkers(dt);
     gameUpdateScriptedParts();
 }
 #endif

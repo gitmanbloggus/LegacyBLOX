@@ -126,6 +126,16 @@ Scripts run on the server and what they play and explode reaches every player.
 Not yet: pictures and meshes that live on Roblox's site (the part's own shape is drawn),
 `Tool` objects, body movers' forces.
 
+- Welds: `Weld`, `Snap` and `Motor` objects hold their parts together (rigidly), from the place
+  file or made by scripts (`Part0`, `Part1`, `C0`, `C1`). `Lighting.TimeOfDay`, `Brightness`,
+  ambient colours and `SetMinutesAfterMidnight`.
+- Characters that aren't players: `Humanoid:MoveTo`, `Humanoid.Jump`, `WalkSpeed`; at no health
+  they fall apart. Falling off the world (below -500) kills.
+- Leaderboards: players' `leaderstats` values show at the top right, solo and online.
+
+Binary places (`<roblox!`) have to be converted first:
+`python3 C_Engine/tools/rbxl_to_xml.py in.rbxl out.rbxlx`.
+
 ## 4. Results on the test places
 
 - **2006 boat place:** 2 scripts start, no errors.

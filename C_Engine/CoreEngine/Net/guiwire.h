@@ -46,9 +46,68 @@ static void guiGather(Node *n, int parent, std::vector<GuiElem> &out) {
     for (size_t i = 0; i < g->children.size(); i++) guiGather(g->children[i], parent, out);
 }
 
+static GuiElem guiBox(int parent, float x, float y, float w, float h, const std::string &text, int align) {
+    GuiElem e;
+    e.parent = parent;
+    e.kind = text.empty() ? GUI_FRAME : GUI_LABEL;
+    e.pos[1] = x; e.pos[3] = y; e.size[1] = w; e.size[3] = h;
+    e.ink[0] = e.ink[1] = e.ink[2] = 255;
+    e.text = text.substr(0, GUI_MAX_TEXT);
+    e.align = align;
+    return e;
+}
+
+// The leaderboard (2008+): players' "leaderstats" values, top right.
+static void guiLeaderboard(Node *players, std::vector<GuiElem> &out) {
+    std::vector<Node*> with, columns;
+    for (size_t i = 0; players && i < players->children.size() && with.size() < 8; i++) {
+        Node *p = players->children[i];
+        for (size_t k = 0; k < p->children.size(); k++) {
+            if (strcmp(p->children[k]->name, "leaderstats")) continue;
+            Node *stats = p->children[k];
+            with.push_back(p);
+            for (size_t v = 0; v < stats->children.size() && columns.size() < 3; v++) {
+                bool had = false;
+                for (size_t c = 0; c < columns.size(); c++) had |= !strcmp(columns[c]->name, stats->children[v]->name);
+                if (!had && dynamic_cast<ValueNode*>(stats->children[v])) columns.push_back(stats->children[v]);
+            }
+            break;
+        }
+    }
+    if (with.empty() || columns.empty() || out.size() + (with.size() + 1) * (columns.size() + 1) + 1 > GUI_MAX_ELEMENTS) return;
+    float nameW = 120, colW = 66, row = 20, width = nameW + colW * columns.size() + 8, height = row * (with.size() + 1) + 6;
+    int board = (int)out.size();
+    GuiElem back = guiBox(-1, -width - 6, 34, width, height, "", GUI_LEFT);     // under a Hint bar
+    back.kind = GUI_BOARD;
+    back.pos[0] = 1;
+    back.back[3] = 130;
+    out.push_back(back);
+    for (size_t c = 0; c < columns.size(); c++)
+        out.push_back(guiBox(board, nameW + colW * c, 3, colW, row, columns[c]->name, GUI_RIGHT));
+    for (size_t i = 0; i < with.size(); i++) {
+        float y = 3 + row * (i + 1);
+        out.push_back(guiBox(board, 6, y, nameW - 6, row, with[i]->name, GUI_LEFT));
+        Node *stats = nullptr;
+        for (size_t k = 0; k < with[i]->children.size() && !stats; k++)
+            if (!strcmp(with[i]->children[k]->name, "leaderstats")) stats = with[i]->children[k];
+        for (size_t c = 0; stats && c < columns.size(); c++)
+            for (size_t v = 0; v < stats->children.size(); v++) {
+                ValueNode *value = dynamic_cast<ValueNode*>(stats->children[v]);
+                if (!value || strcmp(value->name, columns[c]->name)) continue;
+                char text[32];
+                snprintf(text, sizeof(text), "%.10g", value->number);
+                out.push_back(guiBox(board, nameW + colW * c, y, colW, row, value->kind == VALUE_STRING ? value->str : text,
+                                     GUI_RIGHT));
+                break;
+            }
+    }
+}
+
 static void guiFlatten(Node *playerGui, std::vector<GuiElem> &out) {
     out.clear();
     for (size_t i = 0; playerGui && i < playerGui->children.size(); i++) guiGather(playerGui->children[i], -1, out);
+    // PlayerGui is in a Player, which is in Players
+    if (playerGui && playerGui->parent && playerGui->parent->parent) guiLeaderboard(playerGui->parent->parent, out);
 }
 
 static void guiWrite(NetWriter &w, const std::vector<GuiElem> &list) {

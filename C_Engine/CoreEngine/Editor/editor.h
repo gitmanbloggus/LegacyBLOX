@@ -43,6 +43,10 @@ static struct {
         float x = 0, y = 0;         // where it was pressed
         double since = 0;
         V3 grab;                    // from the point held to the part's middle
+        // Resizing by one of the dots: which face, and where things began
+        int axis = -1, side = 0;
+        float size = 0, perStudX = 0, perStudY = 0;
+        V3 from;
     } drag;
 } editor;
 
@@ -245,6 +249,22 @@ static void editorInsert(int shape, bool spawn) {
     editor.selected = p;
 }
 
+// The parts that move together with a part: all of a character, else itself.
+static void editorWith(Part *p, std::vector<Part*> &out) {
+    out.clear();
+    if (p->parent && p->parent != editor.workspace && findChildOfType(p->parent, "Humanoid")) editorCollect(p->parent, out);
+    else out.push_back(p);
+}
+
+static void editorShift(Part *p, float dx, float dy, float dz) {
+    std::vector<Part*> all;
+    editorWith(p, all);
+    for (size_t i = 0; i < all.size(); i++) {
+        editorTouch(all[i]);
+        all[i]->cf.X += dx; all[i]->cf.Y += dy; all[i]->cf.Z += dz;
+    }
+}
+
 // Turn a part a quarter about a world axis (0: X, 1: Y, 2: Z).
 static void editorRotate(Part *p, int axis, int way) {
     float m[3][3] = {{p->cf.R00, p->cf.R01, p->cf.R02}, {p->cf.R10, p->cf.R11, p->cf.R12}, {p->cf.R20, p->cf.R21, p->cf.R22}};
@@ -260,11 +280,20 @@ static void editorRotate(Part *p, int axis, int way) {
 
 static void editorNudge(int axis, int way) {
     Part *p = dynamic_cast<Part*>(editor.selected);
+    // A selected model (a character just inserted, say) moves as a whole
+    if (!p && editor.tool == EDIT_MOVE && editor.selected && !strcmp(editor.selected->type, "Model")) {
+        std::vector<Part*> all;
+        editorCollect(editor.selected, all);
+        for (size_t i = 0; i < all.size(); i++) {
+            editorTouch(all[i]);
+            (&all[i]->cf.X)[axis] += way;
+        }
+        if (!all.empty()) return;
+    }
     if (!p || p->locked) { editor.status = p ? "That part is locked" : "Select a part first"; return; }
     editorTouch(p);
     if (editor.tool == EDIT_MOVE) {
-        float *c = axis == 0 ? &p->cf.X : axis == 1 ? &p->cf.Y : &p->cf.Z;
-        *c += way;
+        editorShift(p, axis == 0 ? (float)way : 0, axis == 1 ? (float)way : 0, axis == 2 ? (float)way : 0);
     } else if (editor.tool == EDIT_SIZE) {
         float *c = axis == 0 ? &p->scale.x : axis == 1 ? &p->scale.y : &p->scale.z;
         float step = axis == 1 && (*c + way * 0.4f) < 2 ? 0.4f : 1.0f;     // plates and bricks: 0.4 steps
@@ -329,19 +358,155 @@ static void editorTap(float px, float py) {
     editorSelect(editorPick(player.camEye, editorRay(px, py), &distance));
 }
 
+// A new character that scripts can walk, standing where the view looks.
+static void editorInsertCharacter() {
+    V3 at = editor.focus, dir = v3norm(v3sub(player.camTarget, player.camEye));
+    float distance;
+    if (editorPick(player.camEye, dir, &distance)) at = v3add(player.camEye, v3mul(dir, distance));
+    Node *model = editorMake("Model");
+    snprintf(model->name, sizeof(model->name), "NPC");
+    for (int i = 0; i < 6; i++) {
+        Part *q = new Part;
+        snprintf(q->name, sizeof(q->name), "%s", gameBody[i].name);
+        snprintf(q->type, sizeof(q->type), "Part");
+        q->parent = nullptr;
+        q->scale.x = gameBody[i].size[0]; q->scale.y = gameBody[i].size[1]; q->scale.z = gameBody[i].size[2];
+        q->color = gameBody[i].color;
+        q->anchored = true;
+        q->surface[FACE_TOP] = q->surface[FACE_BOTTOM] = SURF_SMOOTH;
+        gamePosePart(q, i, v3(roundf(at.x), at.y, roundf(at.z)), editor.yaw + 180);
+        q->SetParent(model);
+    }
+    Node *h = editorMake("Humanoid");
+    h->SetParent(model);
+    model->SetParent(editor.workspace);
+    editorFresh(model);
+    editorSelect(model);
+    editor.dirty = true;
+}
+
 // ---- dragging a part ----------------------------------------------------------------
 
 static void editorDragEnd() {
     if (editor.drag.moving) editor.status.clear();
     editor.drag.part = nullptr;
     editor.drag.moving = false;
+    editor.drag.axis = -1;
 }
 
 static bool editorDragging(int finger) { return editor.drag.moving && editor.drag.finger == finger; }
 
+// ---- the resize dots ----------------------------------------------------------------
+
+// Where a point of the world is on the screen; false behind the camera.
+static bool editorProject(V3 at, float *px, float *py) {
+    float x, y, w, h;
+    editorView(&x, &y, &w, &h);
+    V3 fwd = v3norm(v3sub(player.camTarget, player.camEye));
+    V3 right = v3norm(v3cross(fwd, v3(0, 1, 0))), up = v3cross(right, fwd), d = v3sub(at, player.camEye);
+    float z = v3dot(d, fwd), t = tanf(APP_FOV * 0.5f * (float)M_PI / 180.0f);
+    if (z < 0.5f) return false;
+    *px = x + (v3dot(d, right) / z / (t * w / h) + 1) * 0.5f * w;
+    *py = y + (1 - v3dot(d, up) / z / t) * 0.5f * h;
+    return true;
+}
+
+static V3 editorPartAxis(const Part *p, int a) {
+    const float *m = &p->cf.R00;
+    return v3(m[a], m[3 + a], m[6 + a]);
+}
+
+// The dot on one face: a little way out from its middle, so thin parts' dots
+// don't lie on top of each other. False if it isn't on the view.
+static bool editorHandle(const Part *p, int axis, int side, float *px, float *py) {
+    float half = fabsf((&p->scale.x)[axis]) * 0.5f;
+    V3 centre = v3(p->cf.X, p->cf.Y, p->cf.Z), out = v3mul(editorPartAxis(p, axis), (float)side);
+    V3 face = v3add(centre, v3mul(out, half));
+    // A steady distance on the screen, whatever the zoom
+    float reach = v3len(v3sub(face, player.camEye)) * 0.07f;
+    float x, y, w, h;
+    editorView(&x, &y, &w, &h);
+    return editorProject(v3add(face, v3mul(out, reach)), px, py) && uiInside(x, y, w, h, *px, *py);
+}
+
+static Part *editorSizing() {
+    Part *p = editor.tool == EDIT_SIZE ? dynamic_cast<Part*>(editor.selected) : nullptr;
+    return p && gameInWorld(p) ? p : nullptr;
+}
+
+static void editorDrawHandles() {
+    Part *p = editorSizing();
+    float s = editorScale();
+    static const unsigned char colour[3][3] = {{230, 60, 60}, {60, 190, 70}, {60, 120, 230}};
+    for (int axis = 0; p && !p->locked && axis < 3; axis++)
+        for (int side = -1; side <= 1; side += 2) {
+            float x, y;
+            if (!editorHandle(p, axis, side, &x, &y)) continue;
+            bool held = editor.drag.axis == axis && editor.drag.side == side;
+            uiCircle(x, y, (held ? 17 : 13) * s, uiRGBA(255, 255, 255, 235));
+            uiCircle(x, y, (held ? 13 : 9) * s, uiRGBA(colour[axis][0], colour[axis][1], colour[axis][2]));
+        }
+}
+
+// A finger on a dot takes hold of that face. The nearest, if several are close.
+static bool editorGrabHandle(int finger, float px, float py) {
+    Part *p = editorSizing();
+    if (!p) return false;
+    float best = 30 * editorScale(), hx = 0, hy = 0;
+    int axis = -1, side = 0;
+    for (int a = 0; a < 3; a++)
+        for (int d = -1; d <= 1; d += 2) {
+            float x, y;
+            if (editorHandle(p, a, d, &x, &y) && hypotf(x - px, y - py) < best) {
+                best = hypotf(x - px, y - py);
+                axis = a; side = d; hx = x; hy = y;
+            }
+        }
+    if (axis < 0) return false;
+    if (p->locked) { editor.status = "That part is locked"; return false; }
+    editor.drag.part = p;
+    editor.drag.moving = true;
+    editor.drag.finger = finger;
+    editor.drag.x = px; editor.drag.y = py;
+    editor.drag.axis = axis; editor.drag.side = side;
+    editor.drag.size = (&p->scale.x)[axis];
+    editor.drag.from = v3(p->cf.X, p->cf.Y, p->cf.Z);
+    // How far the dot goes on the screen for each stud the face moves out
+    V3 centre = editor.drag.from, out = v3mul(editorPartAxis(p, axis), (float)side);
+    V3 face = v3add(centre, v3mul(out, fabsf(editor.drag.size) * 0.5f));
+    float ax, ay, bx, by;
+    editor.drag.perStudX = editor.drag.perStudY = 0;
+    if (editorProject(face, &ax, &ay) && editorProject(v3add(face, out), &bx, &by)) {
+        editor.drag.perStudX = bx - ax;
+        editor.drag.perStudY = by - ay;
+    }
+    // Pointing almost straight at the camera: dragging up makes it longer
+    float least = 4 * editorScale();
+    if (hypotf(editor.drag.perStudX, editor.drag.perStudY) < least) { editor.drag.perStudX = 0; editor.drag.perStudY = -least * 3; }
+    return true;
+}
+
+// The held face follows the finger, whole studs at a time (thin parts in 0.4
+// steps upwards); the opposite face stays where it is.
+static void editorResizeTo(float px, float py) {
+    Part *p = editor.drag.part;
+    int axis = editor.drag.axis;
+    float ux = editor.drag.perStudX, uy = editor.drag.perStudY;
+    float studs = ((px - editor.drag.x) * ux + (py - editor.drag.y) * uy) / (ux * ux + uy * uy);
+    float size = editor.drag.size + studs;
+    float step = axis == 1 && size < 2 ? 0.4f : 1.0f;
+    size = clamp(floorf(size / step + 0.5f) * step, axis == 1 ? 0.4f : 1.0f, 512.0f);
+    if (fabsf(size - (&p->scale.x)[axis]) < 0.001f) return;
+    editorTouch(p);
+    (&p->scale.x)[axis] = size;
+    V3 at = v3add(editor.drag.from, v3mul(editorPartAxis(p, axis), editor.drag.side * (size - editor.drag.size) * 0.5f));
+    p->cf.X = at.x; p->cf.Y = at.y; p->cf.Z = at.z;
+}
+
 // A finger came down on the view: in Move mode it may be about to drag a part.
 static void editorPress(int finger, float px, float py) {
     editorDragEnd();
+    if (editorGrabHandle(finger, px, py)) return;
     if (editor.tool != EDIT_MOVE) return;
     float distance;
     V3 dir = editorRay(px, py);
@@ -372,6 +537,7 @@ static void editorHold() {
 static void editorDragTo(float px, float py) {
     Part *p = editor.drag.part;
     if (!p || !editor.drag.moving) return;
+    if (editor.drag.axis >= 0) { editorResizeTo(px, py); return; }
     // Half its size along each world axis, however it is turned
     float r[3][3] = {{p->cf.R00, p->cf.R01, p->cf.R02}, {p->cf.R10, p->cf.R11, p->cf.R12}, {p->cf.R20, p->cf.R21, p->cf.R22}};
     float half[3];
@@ -380,7 +546,16 @@ static void editorDragTo(float px, float py) {
     V3 dir = editorRay(px, py), eye = player.camEye;
     float distance, at[3] = {p->cf.X, p->cf.Y, p->cf.Z};
     const float *grab = &editor.drag.grab.x;
+    std::vector<Part*> with;
+    editorWith(p, with);
     Part *under = editorPick(eye, dir, &distance, p);
+    for (int i = 0; i < 8 && under && std::find(with.begin(), with.end(), under) != with.end(); i++) {
+        float more;
+        V3 past = v3add(eye, v3mul(dir, distance + 0.05f));
+        under = editorPick(past, dir, &more, under);
+        distance += more + 0.05f;
+    }
+    if (under && std::find(with.begin(), with.end(), under) != with.end()) return;
     V3 point = v3add(eye, v3mul(dir, distance));
     int normal = -1;            // the world axis the surface faces along
     float way = 1;
@@ -419,8 +594,7 @@ static void editorDragTo(float px, float py) {
         }
     }
     if (at[0] == p->cf.X && at[1] == p->cf.Y && at[2] == p->cf.Z) return;
-    editorTouch(p);
-    p->cf.X = at[0]; p->cf.Y = at[1]; p->cf.Z = at[2];
+    editorShift(p, at[0] - p->cf.X, at[1] - p->cf.Y, at[2] - p->cf.Z);
 }
 
 // ---- drawing ------------------------------------------------------------------------
@@ -649,6 +823,10 @@ static void editorPopups() {
                 editorInsert(shapes[i], i == 4);
                 done = true;
             }
+        if (uiButton(x + 12 * s + 2 * 166 * s, y + 132 * s, 160 * s, 64 * s, "Character", false, true)) {
+            editorInsertCharacter();
+            done = true;
+        }
         uiText(x + 12 * s, y + 208 * s, 17 * s, "Objects go inside what is selected", UI_TEXT_DIM);
         for (int i = 0; i < 10; i++)
             if (uiButton(x + 12 * s + (i % 4) * 124 * s, y + 236 * s + (i / 4) * 54 * s, 118 * s, 48 * s, editorObjectNames[i], false, true)) {
@@ -711,6 +889,7 @@ static int editorUi() {
     }
     int result = 0;
     bool busy = editor.popup != POPUP_NONE;
+    if (!busy) editorDrawHandles();
 
     // ---- right: Explorer above Properties ----
     float px = w - EDIT_PANEL * s, pw = EDIT_PANEL * s, half = (h - vy) * 0.52f;

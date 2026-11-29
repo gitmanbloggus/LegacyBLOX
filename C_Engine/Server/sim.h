@@ -21,6 +21,7 @@
 // ---- players ---------------------------------------------------------------------
 
 struct SimPlayer {
+    bool under = false;         // below the world
     int id = 0;
     std::string name;
     PlayerNode *player = nullptr;
@@ -266,7 +267,11 @@ static void simStep(float dt) {
         // Without a head, torso or humanoid (or the model) a character is dead
         bool whole = p.model->parent && t->parent == p.model && p.parts[1]->parent == p.model && p.humanoid->parent == p.model;
         if (!whole) simKill(p);
-        if (p.hasState && p.state.y < CHAR_FALLEN_HEIGHT) p.teleportHold = 0;
+        // Falling off the world kills, once: the device still reports the spot
+        // for a moment after the character is new
+        bool under = p.hasState && p.state.y <= CHAR_FALLEN_HEIGHT + 1;
+        if (under && !p.under) { p.teleportHold = 0; simKill(p); }
+        p.under = under;
         if (p.humanoid->health <= 0) {
             p.held = nullptr;
             if ((p.respawn += dt) >= 5.0f) {             // 2007: about five seconds after dying
@@ -289,6 +294,7 @@ static void simStep(float dt) {
         }
     }
 
+    gameUpdateWalkers(dt);
     gameUpdateScriptedParts();
     physicsUpdate(dt);
 }
