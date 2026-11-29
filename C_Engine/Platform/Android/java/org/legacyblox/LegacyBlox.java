@@ -14,6 +14,7 @@ import android.media.AudioManager;
 import android.opengl.GLSurfaceView;
 import android.os.Bundle;
 import android.os.Environment;
+import android.util.DisplayMetrics;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Window;
@@ -37,6 +38,7 @@ public class LegacyBlox extends Activity {
     static native void nativeChar(int c);
     static native void nativeTouch(int pointerId, int action, float x, float y);
     static native void nativePause();
+    static native void nativeDevice(float inches);
     static native boolean nativeWantsKeyboard();
 
     // Multi-touch arrived in Android 2.0 (API 5). The calls are in MultiTouch,
@@ -99,6 +101,10 @@ public class LegacyBlox extends Activity {
         view.setRenderer(new GLSurfaceView.Renderer() {
             public void onSurfaceCreated(GL10 gl, EGLConfig config) {
                 nativeSurfaceCreated(baseDir, filesDir);
+                DisplayMetrics m = new DisplayMetrics();
+                getWindowManager().getDefaultDisplay().getMetrics(m);
+                float w = m.widthPixels / m.xdpi, h = m.heightPixels / m.ydpi;
+                nativeDevice((float) Math.sqrt(w * w + h * h));
             }
             public void onSurfaceChanged(GL10 gl, int width, int height) {
                 nativeResize(width, height);

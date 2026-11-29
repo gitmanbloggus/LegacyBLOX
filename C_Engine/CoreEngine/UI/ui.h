@@ -19,6 +19,8 @@
 
 #include <math.h>
 #include <string.h>
+#include <map>
+#include <string>
 #include <vector>
 
 #include "font.h"
@@ -58,6 +60,7 @@ enum UiAlign { UI_LEFT, UI_CENTER, UI_RIGHT };
 
 struct Ui {
     int width = 800, height = 480;
+    float lines = 480;              // how many layout units tall the screen is (more on bigger screens)
     UiFont font;
 
     // Pointer: one at a time (the N900 and the PC have one; Android 1.6 mostly too)
@@ -79,7 +82,13 @@ struct Ui {
 
 static Ui ui;
 
-static inline float uiScale() { return ui.height / 480.0f; }
+static inline float uiScale() { return ui.height / ui.lines; }
+
+// Tablets have room for more, smaller things: a button is about the same size
+// under a finger on any screen. inches: the diagonal, 0 if unknown.
+static void uiSetScreen(float inches) {
+    ui.lines = inches >= 8.5f ? 800.0f : inches >= 6.5f ? 600.0f : inches >= 4.8f ? 540.0f : 480.0f;
+}
 
 // ---- input from the platform ------------------------------------------------
 
@@ -93,7 +102,7 @@ static void uiPointerDown(float x, float y) {
 }
 static void uiPointerMove(float x, float y) {
     ui.px = x; ui.py = y;
-    float dx = x - ui.pressX, dy = y - ui.pressY, lim = 14.0f * ui.height / 480.0f;
+    float dx = x - ui.pressX, dy = y - ui.pressY, lim = 14.0f * uiScale();
     if (ui.pointerDown && dx * dx + dy * dy > lim * lim) ui.dragged = true;
 }
 static void uiPointerUp(float x, float y) {
@@ -228,6 +237,37 @@ static bool uiButton(float x, float y, float w, float h, const char *label, bool
     float size = fminf(h * 0.6f, 26 * uiScale());
     uiTextFit(x + w * 0.5f, y + (h - size) * 0.5f, size, label, w - 8 * uiScale(), UI_TEXT, UI_CENTER);
     return activated;
+}
+
+// A text field: tap it, then type (appType() starts the typing).
+struct UiField {
+    std::string text;
+    bool entered = false;       // Enter was pressed in it
+    bool secret = false;
+    int most = 40;
+};
+
+static UiField *uiTyping = nullptr;
+static void appType(UiField *f);
+
+// True when its text changed since it was last drawn.
+static bool uiField(float x, float y, float w, float h, UiField &f, const char *placeholder) {
+    float s = uiScale();
+    bool on = uiTyping == &f;
+    if (uiButton(x, y, w, h, "", on, true)) appType(&f);
+    uiRect(x + 2 * s, y + 2 * s, w - 4 * s, h - 4 * s, on ? uiRGBA(255, 255, 255, 235) : uiRGBA(0, 0, 0, 190));
+    std::string shown = f.secret ? std::string(f.text.size(), '*') : f.text;
+    float size = fminf(h * 0.55f, 24 * s);
+    if (on) shown += "_";
+    // While typing the end stays in view; otherwise the start is shown
+    while (on && fontTextWidth(ui.font, shown.c_str(), size) > w - 20 * s && shown.size() > 1) shown.erase(0, 1);
+    if (!on && !shown.empty()) uiTextFit(x + 10 * s, y + (h - size) * 0.5f, size, shown.c_str(), w - 20 * s, UI_TEXT);
+    else if (shown.empty()) uiTextFit(x + 10 * s, y + (h - size) * 0.5f, size, placeholder, w - 20 * s, UI_TEXT_DIM);
+    else uiText(x + 10 * s, y + (h - size) * 0.5f, size, shown.c_str(), on ? uiRGBA(20, 20, 20) : UI_TEXT);
+    static std::map<const UiField*, std::string> before;
+    bool changed = before.count(&f) && before[&f] != f.text;
+    before[&f] = f.text;
+    return changed;
 }
 
 // Give the keyboard focus to the first widget when nothing has it.

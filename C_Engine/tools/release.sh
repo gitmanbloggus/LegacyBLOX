@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build the files for a release into C_Engine/release/:
 #   LegacyBLOX-VERSION.apk        Android 1.6+
+#   LegacyBLOX-Editor-VERSION.apk the editor, for tablets
 #   legacyblox_VERSION_armel.deb  Nokia N900
 # Neither contains Roblox's client content: players supply that themselves (see
 # the README). The server is built from source (make server).
@@ -11,6 +12,8 @@ rm -rf release && mkdir -p release
 make n900
 sh Platform/Android/build.sh
 cp Platform/Android/build/legacyblox.apk "release/LegacyBLOX-$version.apk"
+sh Platform/Android/build.sh editor
+cp Platform/Android/build/legacyblox-editor.apk "release/LegacyBLOX-Editor-$version.apk"
 pkg=release/pkg
 mkdir -p $pkg/DEBIAN $pkg/opt/legacyblox $pkg/usr/share/applications/hildon $pkg/usr/share/icons/hicolor/64x64/apps
 arm-linux-gnueabi-strip -o $pkg/opt/legacyblox/legacyblox Makefiles/build_n900/legacyblox

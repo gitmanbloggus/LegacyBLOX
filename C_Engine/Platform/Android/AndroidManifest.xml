@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- OpenBLOX for Android 1.6+ (API 4) -->
+<!-- LegacyBLOX for Android 1.6+ (API 4) -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           package="org.legacyblox"
           android:versionCode="2"
@@ -8,6 +8,8 @@
     <uses-feature android:glEsVersion="0x00010001" />
     <!-- joining game servers -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- the editor saves places on the SD card -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
     <application android:label="LegacyBLOX" android:icon="@drawable/icon">
         <!-- configChanges: sliding a keyboard open must not restart the game -->
         <activity android:name=".LegacyBlox"

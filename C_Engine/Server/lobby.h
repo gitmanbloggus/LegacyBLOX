@@ -19,6 +19,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <list>
+#include <map>
+#include <set>
+#include "../CoreEngine/Net/ticket.h"
 
 #define LOBBY_REPORT_FD     3
 #define LOBBY_RESERVE       30.0    // seconds a sent player's place is held until they arrive
@@ -26,9 +29,13 @@
 #define LOBBY_START_LIMIT   120.0   // an instance that isn't ready by now has failed
 #define LOBBY_QUIET_LIMIT   30.0    // a visitor that stops answering pings has gone
 #define LOBBY_RETRY         10.0    // after a failed start
+#define LOBBY_API_RUNNING   4       // account requests handled at once
+#define LOBBY_API_QUEUE     64
+#define LOBBY_API_TIMEOUT   20.0
+#define LOBBY_API_BURST     40      // requests from one address in ten seconds
 
 struct LobbyPlace {
-    std::string path, name, description;
+    std::string path, name, description, owner;
     std::vector<unsigned char> picture;
     uint64_t pictureHash = 0;
     uint32_t modified = 0;
@@ -43,11 +50,18 @@ struct Instance {
     bool ready = false, closing = false;
     int players = 0;
     std::vector<double> reserved;   // expiry times
+    std::set<int> users;            // accounts playing
     double started, emptySince;
 };
 
 struct Visitor {
     int fd;
+    TlsLink *tls = nullptr;
+    int serial = 0;
+    std::string name, colors, face;     // from HELLO, for guests
+    std::string token;                  // sent with PICK
+    Ticket who;                         // filled before sending them on
+    int checking = 0;                   // 1: asking the accounts who they are, 2: known
     in_addr address;
     std::vector<unsigned char> in, out;
     double connected, heard, nextList = 0;
@@ -68,8 +82,24 @@ struct Lobby {
     int port = NET_PORT, maxPlayers = 12, maxInstances = 8, syncRate = 5, simRate = 30;
     double emptyClose = LOBBY_EMPTY_CLOSE;
     std::string name = "LegacyBLOX server";
+    std::string dataDir, phpDir, ticketKey;
+    bool accounts = false;
+    int serial = 0;
     const char *bind = nullptr, *self = nullptr;
 };
+
+// One request being answered by api.php.
+struct ApiCall {
+    int visitor, request;           // request 0: the lobby's own "who is this?"
+    std::string input, output;
+    pid_t pid = 0;
+    int in = -1, out = -1;
+    size_t written = 0;
+    double started = 0;
+};
+
+static std::list<ApiCall> apiCalls;
+static std::map<uint32_t, std::vector<double> > apiRates;      // by address
 
 static int lobbyLoad(const Instance &i) { return i.players + (int)i.reserved.size(); }
 
@@ -111,6 +141,7 @@ static int lobbyStart(Lobby &l, int place) {
     pid_t parent = getpid();
     pid_t pid = fork();
     if (pid == 0) {
+        setenv("LB_TICKET_KEY", l.ticketKey.c_str(), 1);
         prctl(PR_SET_PDEATHSIG, SIGTERM);           // no instance outlives its lobby
         if (getppid() != parent) _exit(1);
         if (report[1] != LOBBY_REPORT_FD) dup2(report[1], LOBBY_REPORT_FD);
@@ -160,6 +191,8 @@ static void lobbyReports(Lobby &l) {
             std::string line = i->line.substr(0, end);
             i->line.erase(0, end + 1);
             if (line == "ready") i->ready = true;
+            else if (!line.compare(0, 5, "join ")) i->users.insert(atoi(line.c_str() + 5));
+            else if (!line.compare(0, 6, "leave ")) i->users.erase(atoi(line.c_str() + 6));
             else if (!line.compare(0, 8, "players ")) {
                 int players = atoi(line.c_str() + 8);
                 // Those who arrived no longer need their place held
@@ -203,6 +236,7 @@ static void lobbyReports(Lobby &l) {
 static void lobbyList(Lobby &l, Visitor &v) {
     NetWriter w;
     w.str(l.name);
+    w.u8(l.accounts);
     w.u8((unsigned)l.places.size());
     for (size_t p = 0; p < l.places.size(); p++) {
         int players = 0, servers = 0;
@@ -270,6 +304,7 @@ static void lobbySorry(Visitor &v, const char *why) {
     netFrame(v.out, NET_SORRY, w);
     v.picked = -1;
     v.wanted = 0;
+    v.checking = 0;
 }
 
 static Instance *lobbyByPort(Lobby &l, int port) {
@@ -282,11 +317,207 @@ static const char *lobbyWhyNot(Lobby &l, int place) {
     return now() - l.places[place].failedAt < LOBBY_RETRY ? "That place failed to start" : "No more servers can be started";
 }
 
+// ---- accounts: each request is one run of api.php -------------------------------------
+
+static std::string apiEscape(const std::string &s) {
+    std::string r;
+    for (size_t i = 0; i < s.size(); i++)
+        if (s[i] == '\\') r += "\\\\";
+        else if (s[i] == '\t') r += "\\t";
+        else if (s[i] == '\n') r += "\\n";
+        else if (s[i] != '\r') r += s[i];
+    return r;
+}
+
+// What api.php is told besides the request: the address, who is playing where
+// ("userid,port,place;") and whose the places are ("owner,place;").
+static std::string apiContext(Lobby &l, in_addr address) {
+    std::string online, owners;
+    for (std::list<Instance>::iterator i = l.instances.begin(); i != l.instances.end(); ++i)
+        for (std::set<int>::iterator u = i->users.begin(); u != i->users.end(); ++u) {
+            char head[48];
+            snprintf(head, sizeof(head), "%d,%d,", *u, i->port);
+            online += head + l.places[i->place].name + ";";
+        }
+    for (size_t p = 0; p < l.places.size(); p++)
+        if (!l.places[p].owner.empty()) owners += l.places[p].owner + "," + l.places[p].name + ";";
+    return std::string(inet_ntoa(address)) + "\t" + apiEscape(online) + "\t" + apiEscape(owners) + "\n";
+}
+
+static void apiReply(Visitor &v, int request, const std::string &text) {
+    size_t at = 0;
+    do {
+        size_t n = text.size() - at > 12000 ? 12000 : text.size() - at;
+        NetWriter w;
+        w.u16(request);
+        w.u8(at + n < text.size());
+        w.bytes(text.data() + at, n);
+        netFrame(v.out, NET_API_REPLY, w);
+        at += n;
+    } while (at < text.size());
+}
+
+static bool apiAllowed(uint32_t address) {
+    std::vector<double> &times = apiRates[address];
+    double t = now();
+    while (!times.empty() && times.front() < t - 10) times.erase(times.begin());
+    if (times.size() >= LOBBY_API_BURST) return false;
+    times.push_back(t);
+    if (apiRates.size() > 4096) apiRates.clear();
+    return true;
+}
+
+static void apiQueue(Lobby &l, Visitor &v, int request, const std::string &line) {
+    int mine = 0;
+    for (std::list<ApiCall>::iterator c = apiCalls.begin(); c != apiCalls.end(); ++c) mine += c->visitor == v.serial;
+    if (!l.accounts || apiCalls.size() >= LOBBY_API_QUEUE || mine >= 8 || !apiAllowed(v.address.s_addr)) {
+        if (request) apiReply(v, request, l.accounts ? "error\tThe server is busy. Try again.\n" : "error\tThis server has no accounts\n");
+        else v.drop = "too many requests";
+        return;
+    }
+    ApiCall c;
+    c.visitor = v.serial;
+    c.request = request;
+    c.input = apiContext(l, v.address) + line + "\n";
+    apiCalls.push_back(c);
+}
+
+static bool apiSpawn(Lobby &l, ApiCall &c) {
+    int in[2], out[2];
+    if (pipe(in)) return false;
+    if (pipe(out)) { close(in[0]); close(in[1]); return false; }
+    std::string script = l.phpDir + "/api.php";
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(in[0], 0);
+        dup2(out[1], 1);
+        for (int fd = 3; fd < 1024; fd++) close(fd);
+        setenv("LB_DATA", l.dataDir.c_str(), 1);
+        execlp("php", "php", script.c_str(), (char *)nullptr);
+        _exit(127);
+    }
+    close(in[0]);
+    close(out[1]);
+    if (pid < 0) { close(in[1]); close(out[0]); return false; }
+    c.pid = pid;
+    c.in = in[1];
+    c.out = out[0];
+    setNonBlocking(c.in);
+    setNonBlocking(c.out);
+    c.started = now();
+    return true;
+}
+
+static Visitor *lobbyVisitor(Lobby &l, int serial) {
+    for (size_t i = 0; i < l.visitors.size(); i++)
+        if (l.visitors[i]->serial == serial && !l.visitors[i]->drop) return l.visitors[i];
+    return nullptr;
+}
+
+static void lobbySorry(Visitor &v, const char *why);
+
+// The answer to "who is this?" for a player about to be sent on.
+static void apiWho(Visitor &v, const std::string &text) {
+    std::vector<std::string> f;
+    size_t line = text.find('\n');
+    if (text.compare(0, 3, "ok\n") || line == std::string::npos) {
+        lobbySorry(v, "Please sign in again");
+        v.checking = 0;
+        return;
+    }
+    size_t at = line + 1, end = text.find('\n', at);
+    std::string row = text.substr(at, end - at);
+    for (size_t tab = 0, from = 0; tab != std::string::npos; from = tab + 1) {
+        tab = row.find('\t', from);
+        f.push_back(row.substr(from, tab == std::string::npos ? tab : tab - from));
+    }
+    if (f.size() < 4) { lobbySorry(v, "The server had a problem"); v.checking = 0; return; }
+    v.who.user = atoi(f[0].c_str());
+    v.who.name = netCleanName(f[1]);
+    v.who.colors = f[2];
+    v.who.face = netCleanFace(f[3]);
+    v.checking = 2;
+}
+
+static void apiStep(Lobby &l) {
+    int running = 0;
+    for (std::list<ApiCall>::iterator c = apiCalls.begin(); c != apiCalls.end(); ++c) running += c->pid != 0;
+    for (std::list<ApiCall>::iterator c = apiCalls.begin(); c != apiCalls.end();) {
+        bool done = false;
+        if (!c->pid) {
+            if (running >= LOBBY_API_RUNNING) { ++c; continue; }
+            if (!apiSpawn(l, *c)) { c->output = "error\tThe server had a problem\n"; done = true; }
+            else running++;
+        }
+        if (c->pid) {
+            if (c->in >= 0) {
+                ssize_t n = write(c->in, c->input.data() + c->written, c->input.size() - c->written);
+                if (n > 0) c->written += n;
+                if (c->written >= c->input.size() || (n < 0 && errno != EAGAIN && errno != EINTR)) { close(c->in); c->in = -1; }
+            }
+            char buf[4096];
+            ssize_t n;
+            while ((n = read(c->out, buf, sizeof(buf))) > 0)
+                if (c->output.size() < NET_API_REPLY_MAX) c->output.append(buf, n);
+            bool late = now() - c->started > LOBBY_API_TIMEOUT;
+            if (n == 0 || late) {
+                if (c->in >= 0) close(c->in);
+                close(c->out);
+                if (late) kill(c->pid, SIGKILL);
+                waitpid(c->pid, nullptr, 0);
+                if (late || (c->output.compare(0, 2, "ok") && c->output.compare(0, 5, "error"))) {
+                    logLine("%s", "An account request failed (is php-cli with SQLite installed?)");
+                    c->output = "error\tThe server had a problem\n";
+                }
+                running--;
+                done = true;
+            }
+        }
+        if (!done) { ++c; continue; }
+        if (Visitor *v = lobbyVisitor(l, c->visitor)) {
+            if (c->request) apiReply(*v, c->request, c->output);
+            else apiWho(*v, c->output);
+        }
+        c = apiCalls.erase(c);
+    }
+}
+
+// A guest: "Guest_1234", with the colours and face they brought.
+static void lobbyGuest(Visitor &v) {
+    unsigned r = 0;
+    if (read(randomFd, &r, sizeof(r)) != sizeof(r)) r = rand();
+    char name[24];
+    snprintf(name, sizeof(name), "Guest_%04u", r % 10000);
+    v.who = Ticket();
+    v.who.name = name;
+    v.who.colors = v.colors;
+    v.who.face = v.face;
+    v.checking = 2;
+}
+
+static std::string lobbyTicket(Lobby &l, Visitor &v) {
+    unsigned char nonce[8];
+    if (read(randomFd, nonce, sizeof(nonce)) != sizeof(nonce)) return std::string();
+    v.who.nonce = tlsHex(nonce, sizeof(nonce));
+    return ticketMake(l.ticketKey, v.who);
+}
+
 // Send waiting players on, starting instances as needed.
 static void lobbyMatch(Lobby &l) {
     for (size_t k = 0; k < l.visitors.size(); k++) {
         Visitor &v = *l.visitors[k];
         if (v.drop || v.picked < 0 || v.sent) continue;
+        // First: who are they?
+        if (v.checking == 0) {
+            if (v.token.empty()) {
+                if (v.who.name.empty()) lobbyGuest(v);
+                else v.checking = 2;
+            } else {
+                v.checking = 1;
+                apiQueue(l, v, 0, "whoami\t" + apiEscape(v.token));
+            }
+        }
+        if (v.checking != 2) continue;
         Instance *i;
         if (v.wanted == NET_NEW_INSTANCE) {             // another one, just for them to begin with
             v.wanted = lobbyStart(l, v.picked);
@@ -306,8 +537,11 @@ static void lobbyMatch(Lobby &l) {
         }
         if (!i->ready) continue;
         i->reserved.push_back(now() + LOBBY_RESERVE);
+        std::string ticket = lobbyTicket(l, v);
         NetWriter w;
         w.u16(i->port);
+        w.u16((unsigned)ticket.size());
+        w.bytes(ticket.data(), ticket.size());
         netFrame(v.out, NET_REDIRECT, w);
         v.sent = true;
         // That was the last room: have the next one ready
@@ -333,12 +567,36 @@ static void lobbyFrames(Lobby &l, Visitor &v) {
             unsigned version = r.u16();
             if (type != NET_HELLO || !r.ok || magic != NET_MAGIC) v.drop = "not a LegacyBLOX client";
             else if (version != NET_VERSION) lobbyReject(v, "The server runs a different version");
-            else v.hello = true;
+            else {
+                v.name = netCleanName(r.str());
+                int colors[NET_COLORS];
+                for (int i = 0; i < NET_COLORS; i++) colors[i] = (int)r.u16();
+                v.face = netCleanFace(r.str());
+                char text[64];
+                snprintf(text, sizeof(text), "%d %d %d %d %d %d", colors[0], colors[1], colors[2], colors[3], colors[4], colors[5]);
+                v.colors = text;
+                if (!r.ok) v.drop = "bad hello";
+                else v.hello = true;
+            }
         } else if (type == NET_PICK) {
             unsigned place = r.u8();
             int wanted = r.u16();
-            if (!r.ok || place >= l.places.size() || v.picked >= 0) v.drop = "bad choice";
-            else { v.picked = (int)place; v.wanted = wanted; }
+            std::string token = r.str();
+            if (!r.ok || place >= l.places.size() || v.picked >= 0 || token.size() > NET_TOKEN_MAX) v.drop = "bad choice";
+            else {
+                // A guest keeps their name while connected
+                if (!token.empty() || v.who.user) v.who = Ticket();
+                v.token = token;
+                v.checking = 0;
+                v.picked = (int)place;
+                v.wanted = wanted;
+            }
+        } else if (type == NET_API) {
+            int request = r.u16();
+            std::string line((const char *)r.p, r.left());
+            if (!r.ok || !request || line.empty() || line.size() > NET_API_MAX || line.find('\n') != std::string::npos ||
+                line.find('\0') != std::string::npos) v.drop = "bad request";
+            else apiQueue(l, v, request, line);
         } else if (type == NET_VIEW) {
             unsigned place = r.u8();
             if (!r.ok || (place != 255 && place >= l.places.size())) v.drop = "bad choice";
@@ -369,16 +627,25 @@ static int lobbyRun(Lobby &l, int listener) {
             pollfd p = {i->fd, POLLIN, 0};
             fds.push_back(p);
         }
-        if (poll(fds.data(), fds.size(), 200) < 0 && errno != EINTR) break;
+        for (std::list<ApiCall>::iterator c = apiCalls.begin(); c != apiCalls.end(); ++c)
+            if (c->pid) { pollfd p = {c->out, POLLIN, 0}; fds.push_back(p); }
+        if (poll(fds.data(), fds.size(), apiCalls.empty() ? 200 : 20) < 0 && errno != EINTR) break;
         double t = now();
         for (size_t i = 0; i < l.visitors.size(); i++) {
             Visitor &v = *l.visitors[i];
-            if (fds[i + 1].revents & (POLLIN | POLLERR | POLLHUP)) {
-                unsigned char buf[1024];
-                ssize_t n = recv(v.fd, buf, sizeof(buf), 0);
-                if (n > 0) { v.in.insert(v.in.end(), buf, buf + n); v.heard = t; }
-                else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) v.drop = "left";
-                if (!v.drop) lobbyFrames(l, v);
+            if (fds[i + 1].revents & (POLLIN | POLLOUT | POLLERR | POLLHUP)) {
+                int ready = tlsHandshake(v.tls);
+                if (ready < 0) v.drop = "no secure connection";
+                if (ready <= 0) continue;
+                unsigned char buf[2048];
+                for (int reads = 0; reads < 16 && !v.drop; reads++) {
+                    int n = tlsRead(v.tls, buf, sizeof(buf));
+                    if (n < 0) v.drop = "left";
+                    if (n <= 0) break;
+                    v.in.insert(v.in.end(), buf, buf + n);
+                    v.heard = t;
+                    lobbyFrames(l, v);
+                }
             }
         }
         if (fds[0].revents & POLLIN) {
@@ -393,12 +660,16 @@ static int lobbyRun(Lobby &l, int listener) {
                 setNonBlocking(fd);
                 Visitor *v = new Visitor;
                 v->fd = fd;
+                v->tls = tlsOpen(fd, true);
+                v->serial = ++l.serial;
+                if (!v->tls) { close(fd); delete v; continue; }
                 v->address = from.sin_addr;
                 v->connected = v->heard = t;
                 l.visitors.push_back(v);
             }
         }
         lobbyReports(l);
+        apiStep(l);
         lobbyMatch(l);
         bool ping = t >= nextPing;
         if (ping) nextPing = t + 2;
@@ -414,12 +685,14 @@ static int lobbyRun(Lobby &l, int listener) {
                 }
                 if (v.out.size() > 256 * 1024) v.drop = "not receiving";
             }
-            if (!v.out.empty()) {
-                ssize_t n = ::send(v.fd, v.out.data(), v.out.size(), MSG_NOSIGNAL);
-                if (n > 0) v.out.erase(v.out.begin(), v.out.begin() + n);
-                else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) v.drop = "left";
+            while (v.tls->connected && !v.out.empty()) {
+                int n = tlsWrite(v.tls, v.out.data(), v.out.size());
+                if (n < 0) v.drop = "left";
+                if (n <= 0) break;
+                v.out.erase(v.out.begin(), v.out.begin() + n);
             }
             if (v.drop) {
+                tlsClose(v.tls);
                 close(v.fd);
                 delete l.visitors[i];
                 l.visitors.erase(l.visitors.begin() + i);
@@ -431,7 +704,9 @@ static int lobbyRun(Lobby &l, int listener) {
     logLine("Stopping");
     for (std::list<Instance>::iterator i = l.instances.begin(); i != l.instances.end(); ++i) kill(i->pid, SIGTERM);
     for (std::list<Instance>::iterator i = l.instances.begin(); i != l.instances.end(); ++i) waitpid(i->pid, nullptr, 0);
-    for (size_t i = 0; i < l.visitors.size(); i++) { close(l.visitors[i]->fd); delete l.visitors[i]; }
+    for (size_t i = 0; i < l.visitors.size(); i++) { tlsClose(l.visitors[i]->tls); close(l.visitors[i]->fd); delete l.visitors[i]; }
+    for (std::list<ApiCall>::iterator c = apiCalls.begin(); c != apiCalls.end(); ++c)
+        if (c->pid) { kill(c->pid, SIGKILL); waitpid(c->pid, nullptr, 0); }
     return 0;
 }
 
@@ -466,6 +741,10 @@ static void lobbyExtras(LobbyPlace &p) {
             if (text[i] == '\n' || (text[i] >= 32 && text[i] < 127)) p.description += (char)text[i];
         while (!p.description.empty() && (p.description[p.description.size() - 1] == '\n')) p.description.erase(p.description.size() - 1);
     }
+    std::vector<unsigned char> owner;      // Name.owner: whose place it is, for profiles
+    if (lobbyReadFile(base + ".owner", owner, 64))
+        for (size_t i = 0; i < owner.size() && p.owner.size() < NET_NAME_MAX; i++)
+            if (isalnum(owner[i]) || owner[i] == '_') p.owner += (char)owner[i];
     struct stat st;
     if (!stat(p.path.c_str(), &st)) p.modified = (uint32_t)st.st_mtime;
 }

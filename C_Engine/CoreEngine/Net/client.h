@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "replicate.h"      // needs the engine's nodes.h first
+#include "tls.h"
 
 #define NET_CONNECT_TIMEOUT 10.0
 #define NET_SILENCE_TIMEOUT 15.0
@@ -60,7 +61,18 @@ struct NetSound {
 
 struct NetExplosion { float x, y, z, radius; };
 
+struct NetReply { int request; std::string text; };
+
 struct NetClient {
+    TlsLink *tls = nullptr;                 // the lobby connection is encrypted
+    bool secure = false;
+    std::string expected, fingerprint;      // the server's key: remembered, and seen now
+    std::string ticket;                     // to show the instance we were sent to
+    bool accounts = false;                  // the lobby offers them
+    std::vector<NetReply> replies;          // answers to netApi, whole
+    std::string partial;
+    int nextRequest = 1;
+    size_t apiOutstanding = 0;
     NetStage stage = NET_OFF;
     std::string error;
     std::string host;                       // where we connected, for redirects
@@ -108,6 +120,7 @@ struct NetClient {
 static NetClient net;
 
 static void netClose() {
+    tlsClose(net.tls);
     if (net.tcp >= 0) close(net.tcp);
     if (net.udp >= 0) close(net.udp);
     net = NetClient();
@@ -130,8 +143,10 @@ static bool netParseAddress(const std::string &address, std::string &host, int &
     return !host.empty() && port > 0 && port < 65536;
 }
 
+// secure: a lobby, over TLS, whose key must be `expected` if that is known.
 static void netConnect(const std::string &address, const std::string &name, const int *colors,
-                       const std::string &face, double now) {
+                       const std::string &face, double now, bool secure, const std::string &expected = std::string(),
+                       const std::string &ticket = std::string()) {
     netClose();
     std::string host;
     int port;
@@ -158,6 +173,8 @@ static void netConnect(const std::string &address, const std::string &name, cons
     freeaddrinfo(found);
     if (!ok) { netFail("Can't reach the server"); return; }
 
+    net.secure = secure;
+    net.expected = expected;
     net.host = host;
     net.stage = NET_CONNECTING;
     net.since = net.heard = now;
@@ -167,6 +184,8 @@ static void netConnect(const std::string &address, const std::string &name, cons
     w.str(name);
     for (int i = 0; i < NET_COLORS; i++) w.u16(colors[i]);
     w.str(face);
+    w.u16((unsigned)ticket.size());
+    w.bytes(ticket.data(), ticket.size());
     netSend(NET_HELLO, w);              // goes out once connected
 }
 
@@ -183,6 +202,7 @@ static void netHandle(int type, const unsigned char *p, size_t n, double now) {
         case NET_PLACES: {
             if (net.stage != NET_JOINING && net.stage != NET_LOBBY && net.stage != NET_STARTING) break;
             std::string serverName = netCleanText(r.str(), 40);
+            bool accounts = r.u8() != 0;
             int count = r.u8();
             if (count > NET_MAX_PLACES) break;
             std::vector<NetPlace> places(count);
@@ -196,6 +216,7 @@ static void netHandle(int type, const unsigned char *p, size_t n, double now) {
             }
             if (!r.ok) break;
             net.serverName = serverName;
+            net.accounts = accounts;
             net.places.swap(places);
             if (net.stage == NET_JOINING) net.stage = NET_LOBBY;
             return;
@@ -239,12 +260,29 @@ static void netHandle(int type, const unsigned char *p, size_t n, double now) {
             net.sorry = netCleanText(r.str(), 80);
             net.stage = NET_LOBBY;
             return;
-        case NET_REDIRECT:
+        case NET_API_REPLY: {
+            if (net.stage != NET_LOBBY && net.stage != NET_STARTING) break;
+            int request = r.u16();
+            bool more = r.u8() != 0;
+            if (!r.ok || net.partial.size() + r.left() > NET_API_REPLY_MAX) break;
+            net.partial.append((const char *)r.p, r.left());
+            if (!more) {
+                NetReply reply = {request, net.partial};
+                net.replies.push_back(reply);
+                net.partial.clear();
+                if (net.apiOutstanding) net.apiOutstanding--;
+            }
+            return;
+        }
+        case NET_REDIRECT: {
             if (net.stage != NET_STARTING) break;
             net.redirect = r.u16();
-            if (!r.ok || !net.redirect) break;
+            size_t len = r.u16();
+            if (!r.ok || !net.redirect || len > r.left() || len > 512) break;
+            net.ticket.assign((const char *)r.p, len);
             net.stage = NET_REDIRECT_READY;
             return;
+        }
         case NET_WELCOME: {
             if (net.stage != NET_JOINING) break;
             net.id = r.u8();
@@ -410,6 +448,7 @@ static void netPoll(double now) {
             socklen_t len = sizeof(err);
             getsockopt(net.tcp, SOL_SOCKET, SO_ERROR, &err, &len);
             if (err || (p.revents & (POLLERR | POLLHUP))) { netFail("No server answered at that address"); return; }
+            if (net.secure && !(net.tls = tlsOpen(net.tcp, false))) { netFail("Encryption couldn't start"); return; }
             net.stage = NET_JOINING;
             net.heard = now;
         } else {
@@ -417,18 +456,46 @@ static void netPoll(double now) {
             return;
         }
     }
-    if (!net.out.empty()) {
-        ssize_t n = send(net.tcp, net.out.data(), net.out.size(), MSG_NOSIGNAL);
-        if (n > 0) net.out.erase(net.out.begin(), net.out.begin() + n);
-        else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { netFail("Connection lost"); return; }
+    if (net.tls && !net.tls->connected) {
+        int done = tlsHandshake(net.tls);
+        if (done < 0) { netFail("That isn't a LegacyBLOX server, or it runs another version"); return; }
+        if (!done) {
+            if (now - net.heard > NET_CONNECT_TIMEOUT) netFail("The server stopped answering");
+            return;
+        }
+        // Nothing is sent before the server has shown the key we know it by
+        net.fingerprint = tlsFingerprint(net.tls);
+        if (net.fingerprint.empty() || (!net.expected.empty() && net.expected != net.fingerprint)) {
+            netFail("This server's key has changed. Remove and add it again if you trust it.");
+            return;
+        }
+        net.heard = now;
+    }
+    while (!net.out.empty()) {
+        int n;
+        if (net.tls) {
+            n = tlsWrite(net.tls, net.out.data(), net.out.size());
+        } else {
+            ssize_t r = send(net.tcp, net.out.data(), net.out.size(), MSG_NOSIGNAL);
+            n = r >= 0 ? (int)r : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? 0 : -1;
+        }
+        if (n < 0) { netFail("Connection lost"); return; }
+        if (n == 0) break;
+        net.out.erase(net.out.begin(), net.out.begin() + n);
     }
     // A bounded amount each frame, so a download doesn't stall the screen
     bool closed = false;
     unsigned char buf[8192];
     for (int i = 0; i < 32; i++) {
-        ssize_t n = recv(net.tcp, buf, sizeof(buf), 0);
+        int n;
+        if (net.tls) {
+            n = tlsRead(net.tls, buf, sizeof(buf));
+        } else {
+            ssize_t r = recv(net.tcp, buf, sizeof(buf), 0);
+            n = r > 0 ? (int)r : r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
+        }
         if (n > 0) { net.in.insert(net.in.end(), buf, buf + n); net.heard = now; continue; }
-        if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) closed = true;
+        if (n < 0) closed = true;
         break;
     }
     size_t pos = 0;
@@ -459,10 +526,36 @@ static void netPoll(double now) {
         netFail("The server stopped answering");
 }
 
-static void netPick(int place, int instance = NET_ANY_INSTANCE) {
+// A request to the accounts: tab-separated fields. Returns its number, 0 if it can't go.
+static int netApi(const std::vector<std::string> &fields) {
+    if ((net.stage != NET_LOBBY && net.stage != NET_STARTING) || !net.accounts) return 0;
+    std::string line;
+    for (size_t i = 0; i < fields.size(); i++) {
+        if (i) line += '\t';
+        for (size_t k = 0; k < fields[i].size(); k++) {
+            char c = fields[i][k];
+            if (c == '\\') line += "\\\\";
+            else if (c == '\t') line += "\\t";
+            else if (c == '\n') line += "\\n";
+            else if (c != '\r') line += c;
+        }
+    }
+    if (line.size() > NET_API_MAX) return 0;
+    NetWriter w;
+    int request = net.nextRequest;
+    net.nextRequest = net.nextRequest % 60000 + 1;
+    w.u16(request);
+    w.bytes(line.data(), line.size());
+    netSend(NET_API, w);
+    net.apiOutstanding++;
+    return request;
+}
+
+static void netPick(int place, int instance = NET_ANY_INSTANCE, const std::string &token = std::string()) {
     NetWriter w;
     w.u8(place);
     w.u16(instance);
+    w.str(token);
     netSend(NET_PICK, w);
     net.sorry.clear();
     net.stage = NET_STARTING;

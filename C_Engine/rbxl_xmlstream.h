@@ -486,6 +486,32 @@ static Node *xs_newNodeForClass(const char *className) {
     return node;
 }
 
+static bool xsKeepProperties = false;      // the editor: remember every property
+
+static void xs_escape(std::string &out, const std::string &s) {
+    for (size_t i = 0; i < s.size(); i++) {
+        char c = s[i];
+        if (c == '<') out += "&lt;";
+        else if (c == '>') out += "&gt;";
+        else if (c == '&') out += "&amp;";
+        else if (c == '"') out += "&quot;";
+        else out += c;
+    }
+}
+
+static void xs_writeOpen(std::string &out, const XsEvent *ev) {
+    out += '<';
+    out += ev->name;
+    for (int i = 0; i < ev->attrCount; i++) {
+        out += ' ';
+        out += ev->attrs[i].name;
+        out += "=\"";
+        xs_escape(out, ev->attrs[i].value);
+        out += '"';
+    }
+    out += '>';
+}
+
 // Read one property element whose OPEN event is in ev, up to its CLOSE.
 static void xs_readProp(XsReader *r, XsEvent *ev, Node *node) {
     XsProp p;
@@ -497,8 +523,12 @@ static void xs_readProp(XsReader *r, XsEvent *ev, Node *node) {
 
     // Script source can be any length: capture it whole.
     ScriptNode *scriptNode = dynamic_cast<ScriptNode*>(node);
+    bool isSource = scriptNode && !strcmp(p.name, "Source");
+    std::string text, kept;
+    if (isSource || xsKeepProperties) r->bigText = &text;
+    if (xsKeepProperties) xs_writeOpen(kept, ev);
     std::string source;
-    if (scriptNode && !strcmp(p.name, "Source")) r->bigText = &source;
+    bool leaf = true;       // nothing but text since the last opening tag
 
     int compIdx = -1;
     int depth = 1;
@@ -509,12 +539,24 @@ static void xs_readProp(XsReader *r, XsEvent *ev, Node *node) {
             case XS_OPEN:
                 depth++;
                 compIdx = (depth == 2) ? xs_compIndex(ev->name) : -1;
+                if (xsKeepProperties) xs_writeOpen(kept, ev);
+                text.clear();               // indentation
+                leaf = true;
                 break;
             case XS_CLOSE:
                 depth--;
                 compIdx = -1;
+                if (xsKeepProperties) {
+                    if (leaf) xs_escape(kept, text);        // a value that is only spaces
+                    kept += "</"; kept += ev->name; kept += '>';
+                }
+                text.clear();
+                leaf = false;
                 break;
             case XS_TEXT:
+                if (xsKeepProperties) xs_escape(kept, text);
+                if (isSource) source += text;
+                text.clear();
                 if (depth == 1) {
                     strcpy(p.text, ev->text);
                 } else if (depth == 2 && compIdx == 100) {
@@ -525,8 +567,14 @@ static void xs_readProp(XsReader *r, XsEvent *ev, Node *node) {
                 break;
         }
     }
-    if (r->bigText) {
-        r->bigText = nullptr;
+    r->bigText = nullptr;
+    if (xsKeepProperties) {
+        RawProp raw = {p.name, kept};
+        std::vector<RawProp> *list = node->raw ? new std::vector<RawProp>(*node->raw) : new std::vector<RawProp>;
+        list->push_back(raw);
+        node->raw.reset(list);
+    }
+    if (isSource) {
         scriptNode->source = source;
         return;
     }
@@ -559,6 +607,7 @@ static void xs_readItemChildren(XsReader *r, XsEvent *ev, Node *parent);
 // Read one <Item> whose OPEN event is in ev, up to its CLOSE.
 static Node *xs_readItem(XsReader *r, XsEvent *ev) {
     Node *node = xs_newNodeForClass(xs_attr(ev, "class"));
+    node->referent = xs_attr(ev, "referent");
 
     for (;;) {
         switch (xs_next(r, ev)) {

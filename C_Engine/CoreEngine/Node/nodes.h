@@ -63,14 +63,23 @@ typedef CFrame CoordinateFrame;
 
 void render_cf(CFrame cf, vec3 size, int color, float transparency, int shape);
 
+#include <memory>
 #include <vector>
 #include <string>
 #include <map>
+
+// One property as it was in the place file, kept when the editor loads a place,
+// so that saving loses nothing the engine doesn't understand.
+struct RawProp {
+    std::string name, xml;
+};
 
 // Base Node
 class Node {
 public:
     virtual ~Node() {}
+    std::shared_ptr<const std::vector<RawProp> > raw;
+    std::string referent;           // how Ref properties in the file point here
     char name[64];
     char type[32];
     Node* parent;

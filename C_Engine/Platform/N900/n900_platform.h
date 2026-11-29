@@ -77,6 +77,7 @@ static bool platformInit() {
     bool windowed = getenv("OB_WINDOWED") != nullptr;
     int sw = DisplayWidth(plat.dpy, screen), sh = DisplayHeight(plat.dpy, screen);
     if (!windowed && sw <= 800) { plat.width = sw; plat.height = sh; }   // the phone: whole screen
+    if (const char *size = getenv("OB_SIZE")) sscanf(size, "%dx%d", &plat.width, &plat.height);   // a PC window
 
     plat.eglDpy = eglGetDisplay((EGLNativeDisplayType)plat.dpy);
     EGLint major, minor;

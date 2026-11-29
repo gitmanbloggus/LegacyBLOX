@@ -3,6 +3,8 @@
 
     Usage: legacyblox-server [options] folder | place.rbxl ...
         --name TEXT       what players see the server called
+        --data FOLDER     the server's key and accounts (default legacyblox-data)
+        --php-dir FOLDER  where api.php is (default: Server/php beside the build)
         --port N          TCP and UDP port (default 53640); a lobby's instances
                           use the ports after it
         --max-players N   per server, default 12
@@ -59,6 +61,7 @@ static double platformTime() {
 }
 
 #include "sim.h"
+#include "../CoreEngine/Net/ticket.h"
 
 void render_cf(CFrame, vec3, int, float, int) {}      // nothing is drawn
 void levelLoaderMenu(Node **, Node **, int, char **) {}
@@ -99,6 +102,7 @@ struct Client {
     uint64_t token = 0;
     std::string name, face;
     int colors[NET_COLORS];
+    int user = 0;                       // the account, 0 for a guest
     double chatTimes[5] = {0, 0, 0, 0, 0};     // when the last messages were sent
 
     bool hasUdp = false, hasState = false;
@@ -114,6 +118,9 @@ static std::vector<unsigned char> place;
 static std::string placeName;
 static uint64_t placeHash;
 static int maxPlayers = 12;
+static std::string ticketKey;                   // from the lobby: players must bring its tickets
+static std::map<std::string, long> usedTickets; // nonce -> when it may be forgotten
+static std::vector<std::string> reports;         // lines for the lobby
 static int randomFd = -1;
 static volatile sig_atomic_t stopping = 0;
 
@@ -145,7 +152,30 @@ static void handleHello(Client *c, NetReader &r) {
     std::string name = netCleanName(r.str());
     for (int i = 0; i < NET_COLORS; i++) c->colors[i] = (int)r.u16();
     c->face = netCleanFace(r.str());
+    size_t len = r.u16();
+    std::string text = r.ok && len <= r.left() && len <= 512 ? std::string((const char *)r.p, len) : std::string();
     if (!r.ok) { c->drop = "bad hello"; return; }
+    Ticket ticket;
+    if (!ticketKey.empty()) {
+        long t = (long)time(nullptr);
+        for (std::map<std::string, long>::iterator it = usedTickets.begin(); it != usedTickets.end();)
+            if (it->second < t) usedTickets.erase(it++);
+            else ++it;
+        if (!ticketRead(ticketKey, text, ticket) || usedTickets.count(ticket.nonce)) {
+            reject(c, "Join through the server's list of places");
+            return;
+        }
+        usedTickets[ticket.nonce] = t + TICKET_LIFE + 1;
+        name = netCleanName(ticket.name);
+        c->user = ticket.user;
+        if (c->user) {                          // an account's look is the account's
+            sscanf(ticket.colors.c_str(), "%d %d %d %d %d %d", &c->colors[0], &c->colors[1], &c->colors[2],
+                   &c->colors[3], &c->colors[4], &c->colors[5]);
+            c->face = netCleanFace(ticket.face);
+            for (size_t i = 0; i < clients.size(); i++)
+                if (clients[i] != c && clients[i]->user == c->user && !clients[i]->drop) clients[i]->drop = "signed in again";
+        }
+    }
 
     bool used[NET_MAX_PLAYERS + 1] = {false};
     int count = 0;
@@ -188,7 +218,15 @@ static void broadcastWorld() {
             clients[i]->out.insert(clients[i]->out.end(), changes.begin(), changes.end());
 }
 
+static void report(const char *what, const Client *c) {
+    if (!c->user) return;
+    char line[48];
+    snprintf(line, sizeof(line), "%s %d\n", what, c->user);
+    reports.push_back(line);
+}
+
 static void handleReady(Client *c) {
+    report("join", c);
     // A character for the newcomer, everyone else up to date, then the whole
     // difference from the place file for the newcomer.
     simAddPlayer(c->id, c->name);
@@ -429,6 +467,7 @@ static void removeDropped() {
         if (c->id) logLine("%s: %s", c->name.c_str(), c->drop);
         clients.erase(clients.begin() + i);
         if (c->stage == STAGE_PLAYING) {
+            report("leave", c);
             simRemovePlayer(c->id);
             NetWriter w;
             w.u8(c->id);
@@ -438,6 +477,7 @@ static void removeDropped() {
         delete c;
     }
 }
+
 
 #include "lobby.h"
 
@@ -462,6 +502,19 @@ static bool loadPlace(const char *path) {
     return true;
 }
 
+static std::string absolutePath(const char *p) {
+    char cwd[1024];
+    return p[0] == '/' || !getcwd(cwd, sizeof(cwd)) ? std::string(p) : std::string(cwd) + "/" + p;
+}
+
+// A path relative to the folder this program is in.
+static std::string besideProgram(const char *relative) {
+    char self[1024];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+    std::string dir(self, n > 0 ? n : 0);
+    return dir.substr(0, dir.rfind('/')) + "/" + relative;
+}
+
 static int usage() {
     fprintf(stderr, "Usage: legacyblox-server [--name TEXT] [--port N] [--max-players N] [--max-instances N] [--empty-close SECONDS]\n"
                     "                       [--bind ADDRESS] [--sync-rate N] [--sim-rate N] place.rbxl | folder ...\n");
@@ -473,12 +526,14 @@ int main(int argc, char **argv) {
     const char *bindTo = nullptr, *path = nullptr;
     std::vector<const char*> paths;
     bool instance = false;
-    const char *serverName = nullptr;
+    const char *serverName = nullptr, *dataDir = "legacyblox-data", *phpDir = nullptr;
     int maxInstances = 8;
     double emptyClose = LOBBY_EMPTY_CLOSE;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--name") && i + 1 < argc) serverName = argv[++i];
+        else if (!strcmp(argv[i], "--data") && i + 1 < argc) dataDir = argv[++i];
+        else if (!strcmp(argv[i], "--php-dir") && i + 1 < argc) phpDir = argv[++i];
         else if (!strcmp(argv[i], "--max-players") && i + 1 < argc) maxPlayers = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bind") && i + 1 < argc) bindTo = argv[++i];
         else if (!strcmp(argv[i], "--sync-rate") && i + 1 < argc) syncRate = atoi(argv[++i]);
@@ -531,6 +586,20 @@ int main(int argc, char **argv) {
         l.port = port; l.maxPlayers = maxPlayers; l.maxInstances = maxInstances; l.emptyClose = emptyClose;
         l.syncRate = syncRate; l.simRate = simRate; l.bind = bindTo; l.self = "/proc/self/exe";
         if (serverName) l.name = netCleanText(serverName, 40);
+        std::string fingerprint;
+        if (!tlsServe(dataDir, fingerprint)) { fprintf(stderr, "Can't set up encryption in %s\n", dataDir); return 1; }
+        unsigned char key[32];
+        randomFd = open("/dev/urandom", O_RDONLY);
+        if (randomFd < 0 || read(randomFd, key, sizeof(key)) != sizeof(key)) { perror("/dev/urandom"); return 1; }
+        fcntl(randomFd, F_SETFD, FD_CLOEXEC);
+        l.ticketKey = tlsHex(key, sizeof(key));
+        l.dataDir = absolutePath(dataDir);
+        l.phpDir = phpDir ? std::string(phpDir) : besideProgram("../../Server/php");
+        struct stat st;
+        l.accounts = !stat((l.phpDir + "/api.php").c_str(), &st) &&
+                     !system("php -r 'exit(extension_loaded(\"pdo_sqlite\") && defined(\"PASSWORD_ARGON2ID\") ? 0 : 1);' >/dev/null 2>&1");
+        logLine("Key fingerprint: %s", fingerprint.substr(0, 32).c_str());
+        logLine("Accounts: %s", l.accounts ? "on" : "off (needs php-cli with SQLite and Argon2)");
         char info[160];
         snprintf(info, sizeof(info), "%d place%s on port %d, up to %d servers of %d players", (int)l.places.size(),
                  l.places.size() == 1 ? "" : "s", port, maxInstances, maxPlayers);
@@ -540,6 +609,10 @@ int main(int argc, char **argv) {
     }
     // For the lobby that started us: ready, and later how many are playing
     int reported = -1;
+    if (instance) {
+        if (const char *k = getenv("LB_TICKET_KEY")) ticketKey = k;
+        if (ticketKey.empty()) { fprintf(stderr, "Instances are started by the lobby\n"); return 1; }
+    }
     if (instance && write(LOBBY_REPORT_FD, "ready\n", 6) != 6) return 1;
 
     char info[160];
@@ -630,6 +703,10 @@ int main(int argc, char **argv) {
         }
         removeDropped();
         if (instance) {
+            while (!reports.empty()) {
+                if (write(LOBBY_REPORT_FD, reports[0].data(), reports[0].size()) != (ssize_t)reports[0].size()) break;
+                reports.erase(reports.begin());
+            }
             int players = 0;
             for (size_t i = 0; i < clients.size(); i++) players += clients[i]->id != 0;
             if (players != reported) {

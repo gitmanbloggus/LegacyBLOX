@@ -17,6 +17,9 @@ LegacyBLOX is a fan project. It is not made or endorsed by Roblox.
 - Runs place scripts with Lua 5.1.5 (a basic framework, see [docs/LUA.md](docs/LUA.md)).
 - Home screen with local and online places, saved servers, settings and touch controls.
 - A top bar with menu, chat and tools, health, a player list, and a pause menu.
+- LegacyBLOX Editor, an early place editor app for tablets of 7" and up ([docs/EDITOR.md](docs/EDITOR.md)).
+- Accounts on each server, with profiles, friends and blocking; guests can play too
+  ([docs/SERVER.md](docs/SERVER.md)).
 - Sound, chat, explosions, fire, smoke and sparkles, and characters that fall apart.
 - Avatar editor: body colours, face and player name.
 - Early multiplayer: join a server by address, pick a place and play in the same world, with new
@@ -56,6 +59,10 @@ Without a content folder the game still runs, with plain colours and no sounds.
 
 ## Building and installing
 
+All builds need the **mbedTLS 3** source tarball (`mbedtls-3.x.tar.bz2`, from
+[its releases](https://github.com/Mbed-TLS/mbedtls/releases)) beside this folder, or its path in
+`MBEDTLS_TAR`. It is built once per platform.
+
 ### Android
 
 You need Android NDK r10e, the API 4 `android.jar`, build-tools 30.0.3 and a JDK. The paths can be
@@ -69,6 +76,8 @@ adb push MyPlace.rbxl /sdcard/legacyblox/
 ```
 
 Places go in `legacyblox/` or `legacyblox/places/` on the SD card.
+
+The tablet editor is a second app from the same sources: `build.sh editor` ([docs/EDITOR.md](docs/EDITOR.md)).
 
 ### Nokia N900
 

@@ -2,12 +2,17 @@
 # against Mesa. OB_HOST_DESKTOP_GL: Mesa here has no OpenGL ES 1.1, so desktop GL stands in. Run: build_n900_host/legacyblox <place.rbxl>  (OB_WINDOWED=1 for a window)
 TARGET   := build_n900_host/legacyblox
 CXXFLAGS := -DOB_HOST_DESKTOP_GL -std=gnu++11 -O2 -g -Wall -Wno-unused-variable -Wno-unused-function -fno-exceptions \
-            -I.. -I../ThirdParty/khronos/include
+            -I.. -I../ThirdParty/khronos/include -I../ThirdParty/mbedtls-build/include
 LIBS     := -lX11 -ldl -lm -lpthread
 
-$(TARGET): ../main_n900.cpp build_n900_host/lua.o $(wildcard ../CoreEngine/*/*.h ../Platform/N900/*.h ../*.h)
+MBED := ../ThirdParty/mbedtls-build
+
+$(TARGET): ../main_n900.cpp $(MBED)/host/libmbed.a build_n900_host/lua.o $(wildcard ../CoreEngine/*/*.h ../Platform/N900/*.h ../*.h)
 	@mkdir -p build_n900_host
-	$(CXX) $(CXXFLAGS) ../main_n900.cpp build_n900_host/lua.o $(LIBS) -o $(TARGET)
+	$(CXX) $(CXXFLAGS) ../main_n900.cpp build_n900_host/lua.o $(MBED)/host/libmbed.a $(LIBS) -o $(TARGET)
+
+$(MBED)/host/libmbed.a:
+	sh ../tools/build_mbedtls.sh host "$(CC)"
 
 # Lua 5.1.5 (C)
 build_n900_host/lua.o: $(wildcard ../ThirdParty/lua-5.1.5/*.c ../ThirdParty/lua-5.1.5/*.h)
@@ -15,4 +20,11 @@ build_n900_host/lua.o: $(wildcard ../ThirdParty/lua-5.1.5/*.c ../ThirdParty/lua-
 	$(CC) -O2 -g -c ../ThirdParty/lua-5.1.5/onelua.c -o $@
 
 clean:
-	rm -f $(TARGET) build_n900_host/lua.o
+	rm -f $(TARGET) build_n900_host/legacyblox-editor build_n900_host/lua.o
+
+# The editor app, for trying on a PC: OB_SIZE=1280x800 OB_INCHES=10.1 build_n900_host/legacyblox-editor
+build_n900_host/legacyblox-editor: ../main_n900.cpp $(MBED)/host/libmbed.a build_n900_host/lua.o $(wildcard ../CoreEngine/*/*.h ../Platform/N900/*.h ../*.h)
+	@mkdir -p build_n900_host
+	$(CXX) $(CXXFLAGS) -DOB_EDITOR_APP ../main_n900.cpp build_n900_host/lua.o $(MBED)/host/libmbed.a $(LIBS) -o $@
+
+editor: build_n900_host/legacyblox-editor

@@ -3,9 +3,14 @@
 TARGET   := build_server/legacyblox-server
 CXXFLAGS := -std=gnu++11 -O2 -g -ffast-math -Wall -Wno-unused-variable -Wno-unused-function -fno-exceptions -I..
 
-$(TARGET): ../Server/server.cpp ../Server/sim.h ../Server/lobby.h build_server/lua.o $(wildcard ../CoreEngine/*/*.h ../*.h)
+MBED := ../ThirdParty/mbedtls-build
+
+$(TARGET): ../Server/server.cpp ../Server/sim.h ../Server/lobby.h build_server/lua.o $(MBED)/server/libmbed.a $(wildcard ../CoreEngine/*/*.h ../*.h)
 	@mkdir -p build_server
-	$(CXX) $(CXXFLAGS) ../Server/server.cpp build_server/lua.o -lm -o $(TARGET)
+	$(CXX) $(CXXFLAGS) -I$(MBED)/include ../Server/server.cpp build_server/lua.o $(MBED)/server/libmbed.a -lm -o $(TARGET)
+
+$(MBED)/server/libmbed.a:
+	sh ../tools/build_mbedtls.sh server "$(CC)"
 
 # Lua 5.1.5 (C)
 build_server/lua.o: $(wildcard ../ThirdParty/lua-5.1.5/*.c ../ThirdParty/lua-5.1.5/*.h)

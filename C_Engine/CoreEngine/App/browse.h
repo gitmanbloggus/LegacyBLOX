@@ -99,26 +99,45 @@ static void browseSaveServers() {
     mkdir(libraryDir().c_str(), 0755);
     FILE *f = fopen(browseServersPath().c_str(), "w");
     if (!f) return;
+    chmod(browseServersPath().c_str(), 0600);       // it holds sign-ins
     fprintf(f, "selected %d\n", browse.server);
-    for (size_t i = 0; i < browse.servers.size(); i++)
-        fprintf(f, "%s\t%s\n", browse.servers[i].address.c_str(), browse.servers[i].name.c_str());
+    for (size_t i = 0; i < browse.servers.size(); i++) {
+        const SavedServer &sv = browse.servers[i];
+        fprintf(f, "%s\t%s\t%s\t%s\t%s\t%d\n", sv.address.c_str(), sv.name.c_str(), sv.fingerprint.c_str(),
+                sv.token.c_str(), sv.user.c_str(), sv.userId);
+    }
     fclose(f);
 }
 
 static void browseLoadServers() {
     FILE *f = fopen(browseServersPath().c_str(), "r");
     if (!f) return;                             // none until the player adds one
-    char line[256];
+    char line[512];
     while (fgets(line, sizeof(line), f)) {
         if (!strncmp(line, "selected ", 9)) { browse.server = atoi(line + 9); continue; }
+        std::string field[6];
+        int n = 0;
+        for (const char *c = line; *c && *c != '\n' && n < 6; c++) {
+            if (*c == '\t') n++;
+            else if (*c >= 32 && *c < 127) field[n] += *c;
+        }
         SavedServer sv;
-        const char *c = line;
-        for (; *c && *c != '\t' && *c != '\n'; c++) if (appAddressChar(*c)) sv.address += *c;
-        if (*c == '\t') for (c++; *c >= 32 && *c < 127; c++) sv.name += *c;
+        for (size_t i = 0; i < field[0].size(); i++) if (appAddressChar(field[0][i])) sv.address += field[0][i];
+        sv.name = field[1]; sv.fingerprint = field[2]; sv.token = field[3]; sv.user = field[4];
+        sv.userId = atoi(field[5].c_str());
         if (!sv.address.empty() && browse.servers.size() < 64) browse.servers.push_back(sv);
     }
     fclose(f);
     if (browse.server < 0 || browse.server >= (int)browse.servers.size()) browse.server = browse.servers.empty() ? -1 : 0;
+}
+
+// The server in use. One joined without saving it (OB_JOIN) is remembered
+// only while the game runs.
+static SavedServer &browseCurrent() {
+    static SavedServer passing;
+    if (browse.direct.empty() && browse.server >= 0) return browse.servers[browse.server];
+    if (passing.address != browse.direct) { passing = SavedServer(); passing.address = browse.direct; }
+    return passing;
 }
 
 static std::string browseAddressNow() {
@@ -128,7 +147,8 @@ static std::string browseAddressNow() {
 
 static void browseConnect() {
     std::string address = browseAddressNow();
-    if (!address.empty()) netConnect(address, avatar.name, avatar.colors, avatar.face, platformTime());
+    if (!address.empty())
+        netConnect(address, avatar.name, avatar.colors, avatar.face, platformTime(), true, browseCurrent().fingerprint);
 }
 
 static void browseGo(AppScreen screen) {
@@ -254,7 +274,7 @@ static void browseOpenPlace(int place) {
 
 static void browsePlay(int place, int instance) {
     browse.place = place;
-    netPick(place, instance);
+    netPick(place, instance, browseCurrent().token);
     app.message.clear();
     netView(-1);
     browseGo(SCREEN_CONNECTING);
@@ -319,9 +339,11 @@ static void browseTopBar() {
     }
     x += bw + gap;
     float uw = w - x - 10 * s, ar = bh * 0.42f;
-    if (uiButton(x, by, uw, bh, "")) { avatarOpen(app.characterModel); browseGo(SCREEN_AVATAR); }   // the avatar editor
+    if (uiButton(x, by, uw, bh, "")) accountOpenMine();      // your profile, or the avatar editor
     appAvatar(x + uw - 8 * s - ar, by + bh * 0.5f, ar);
-    uiTextFit(x + 10 * s, by + bh * 0.5f - 12 * s, 24 * s, avatar.name.c_str(), uw - 2 * ar - 28 * s, UI_TEXT);
+    const char *who = browse.online && !browseCurrent().user.empty() ? browseCurrent().user.c_str() :
+                      browse.online && net.stage == NET_LOBBY && net.accounts ? "Sign in" : avatar.name.c_str();
+    uiTextFit(x + 10 * s, by + bh * 0.5f - 12 * s, 24 * s, who, uw - 2 * ar - 28 * s, UI_TEXT);
 }
 
 static void browseHome() {

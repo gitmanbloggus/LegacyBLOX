@@ -19,6 +19,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <set>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,7 +44,8 @@ enum AppKey {
 };
 
 enum AppScreen { SCREEN_PICKER, SCREEN_LOADING, SCREEN_GAME, SCREEN_MENU, SCREEN_SETTINGS, SCREEN_AVATAR, SCREEN_CONNECTING,
-                 SCREEN_SERVERS, SCREEN_ADD_SERVER, SCREEN_PLACE };
+                 SCREEN_SERVERS, SCREEN_ADD_SERVER, SCREEN_PLACE, SCREEN_SIGNIN, SCREEN_USERS, SCREEN_PROFILE,
+                 SCREEN_ACCOUNT, SCREEN_EDITOR, SCREEN_EDITOR_HOME };
 
 struct AppSettings {
     float drawDistance = 350;
@@ -123,6 +125,14 @@ struct App {
     float menuScroll = 0;
     float lastHealth = 100;
     double hurtAt = -10;
+    AppScreen avatarBack = SCREEN_PICKER;
+    // The device, from the platform (0: not told): for the editor's requirements
+    float screenInches = 0;
+    int memoryMB = 0, cores = 0;
+    bool editorTest = false;        // play-testing from the editor
+    std::string testPath;
+    float panX = 0, panY = 0;       // two fingers dragging in the editor
+    bool profilePreview = false;    // draw the profile's character this frame
     int zoomTouch = 0;              // the zoom button held: -1 in, 1 out
     float zoomPending = 0;          // from pinching and the mouse wheel
 
@@ -134,7 +144,12 @@ struct App {
 
 static App app;
 
-struct SavedServer { std::string address, name; };
+struct SavedServer {
+    std::string address, name;
+    std::string fingerprint;        // of its key, from the first connection
+    std::string token, user;        // signed in
+    int userId = 0;
+};
 
 // The home, Servers and place screens (browse.h)
 struct Browse {
@@ -243,6 +258,23 @@ static void appLoadUiImages() {
 static bool appAddressChar(char c) { return isalnum((unsigned char)c) || c == '.' || c == '-' || c == ':'; }
 
 static void appJoin(const std::string &address);        // browse.h
+static SavedServer &browseCurrent();
+static void browseSaveServers();
+static void accountConnected();                         // accounts.h
+static void accountOpenMine();
+static void accountSaveAvatar();
+static void accountInit();
+#ifdef OB_EDITOR_APP
+static bool editorTouchesView(float x, float y);        // Editor/editor.h
+static void editorListPlaces();                         // Editor/home.h
+#endif
+
+// Typing into a field: a real keyboard, or the platform's on-screen one.
+static void appType(UiField *f) {
+    uiTyping = f;
+    memset(app.keys, 0, sizeof(app.keys));
+}
+static void appStopTyping() { uiTyping = nullptr; }
 static void hudChatOpen();                              // hud.h
 static void hudChatClose();
 static void hudChatType(char c);
@@ -325,6 +357,7 @@ static void appInit(const std::vector<std::string> &placeDirs, Node *characterMo
     appLoadUiImages();
     libraryLoad();
     browseLoadServers();
+    accountInit();
     gameDrawOthers = onlineDrawPlayers;
     uiOnActivate = soundClick;
     gameDrawEffects = effectsDraw;
@@ -334,6 +367,10 @@ static void appInit(const std::vector<std::string> &placeDirs, Node *characterMo
 #endif
     avatarLoad(defaultName);
     avatarApply(characterModel);
+#ifdef OB_EDITOR_APP
+    editorListPlaces();
+    app.screen = SCREEN_EDITOR_HOME;
+#endif
 }
 
 // ---- input from the platform -----------------------------------------------------
@@ -345,6 +382,17 @@ static void appKey(AppKey k, bool down) {
         if (!down) app.keys[k] = false;
         else if (k == KEY_ENTER) hudChatSend();
         else if (k == KEY_BACK) { if (!app.chatLine.empty()) app.chatLine.erase(app.chatLine.size() - 1); else hudChatClose(); }
+        return;
+    }
+    if (uiTyping && !inGame) {                  // typing: only Enter and Backspace act
+        if (!down) return;
+        if (k == KEY_ENTER) {
+            if (uiTyping->most > 100) { if ((int)uiTyping->text.size() < uiTyping->most) uiTyping->text += '\n'; }
+            else { uiTyping->entered = true; appStopTyping(); }
+        } else if (k == KEY_BACK) {
+            if (!uiTyping->text.empty()) uiTyping->text.erase(uiTyping->text.size() - 1);
+            else appStopTyping();
+        }
         return;
     }
     app.keys[k] = down;
@@ -378,6 +426,10 @@ static void appKey(AppKey k, bool down) {
 
 // Typed characters (for the search box)
 static void appChar(char c) {
+    if (uiTyping && app.screen != SCREEN_GAME) {
+        if (c >= 32 && c < 127 && (int)uiTyping->text.size() < uiTyping->most) uiTyping->text += c;
+        return;
+    }
     if (app.screen == SCREEN_GAME) {
         if (app.chatOpen) hudChatType(c);
         else if (c == '/') hudChatOpen();
@@ -397,21 +449,21 @@ enum TouchAction { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP };
 enum FingerRole { ROLE_NONE, ROLE_UI, ROLE_STICK, ROLE_JUMP, ROLE_CAMERA, ROLE_ZOOM };
 
 // Zoom with the mouse wheel: positive moves away
-static void appZoom(float studs) { if (app.screen == SCREEN_GAME) app.zoomPending += studs; }
+static void appZoom(float studs) { if (app.screen == SCREEN_GAME || app.screen == SCREEN_EDITOR) app.zoomPending += studs; }
 
 // The tool buttons along the bottom of the screen
 static void hudToolRect(int i, int count, float *x, float *y, float *w, float *h) {
-    float s = ui.height / 480.0f, bw = 108 * s, gap = 6 * s;
+    float s = uiScale(), bw = 108 * s, gap = 6 * s;
     *w = bw; *h = 44 * s;
     *x = ui.width * 0.5f - (count * bw + (count - 1) * gap) * 0.5f + i * (bw + gap);
     *y = ui.height - *h - 8 * s;
 }
 
 // Where the HUD's controls are (shared by drawing and touch handling)
-#define HUD_BAR 40.0f           // the top bar's height at 480 lines
+#define HUD_BAR 40.0f           // the top bar's height, in layout units
 struct HudLayout { float stickX, stickY, stickR, jumpX, jumpY, jumpR, zoomX, zoomInY, zoomOutY, zoomR; };
 static HudLayout hudLayout() {
-    float s = ui.height / 480.0f, w = (float)ui.width, h = (float)ui.height;
+    float s = uiScale(), w = (float)ui.width, h = (float)ui.height;
     HudLayout l;
     l.stickR = 70 * s; l.stickX = 30 * s + l.stickR; l.stickY = h - 30 * s - l.stickR;
     l.jumpR = 50 * s; l.jumpX = w - 40 * s - l.jumpR; l.jumpY = h - 40 * s - l.jumpR;
@@ -438,6 +490,9 @@ static void appTouch(int id, TouchAction what, float x, float y) {
         f->used = true; f->id = id; f->x = x; f->y = y;
         f->startX = x; f->startY = y; f->moved = false;
         f->role = ROLE_UI;
+#ifdef OB_EDITOR_APP
+        if (app.screen == SCREEN_EDITOR && editorTouchesView(x, y)) f->role = ROLE_CAMERA;
+#endif
         if (app.screen == SCREEN_GAME) {
             HudLayout l = hudLayout();
             float sdx = x - l.stickX, sdy = y - l.stickY, jdx = x - l.jumpX, jdy = y - l.jumpY;
@@ -447,7 +502,7 @@ static void appTouch(int id, TouchAction what, float x, float y) {
                 hudToolRect(i, (int)app.tools.size(), &bx, &by, &bw, &bh);
                 onTool = uiInside(bx, by, bw, bh, x, y);
             }
-            float s = ui.height / 480.0f;
+            float s = uiScale();
             float zdx = x - l.zoomX, zin = y - l.zoomInY, zout = y - l.zoomOutY, zr = l.zoomR * 1.2f;
             // The top bar, and the chat's Send button under it
             bool onChat = app.chatOpen && x < ui.width * 0.6f && y < ui.height * 0.6f;
@@ -491,12 +546,13 @@ static void appTouch(int id, TouchAction what, float x, float y) {
                     if (&app.fingers[i] != f && app.fingers[i].used && app.fingers[i].role == ROLE_CAMERA) other = &app.fingers[i];
                 if (other) {
                     float before = hypotf(f->x - other->x, f->y - other->y), after = hypotf(x - other->x, y - other->y);
-                    app.zoomPending += (before - after) * 0.12f * 480.0f / ui.height;
+                    app.zoomPending += (before - after) * 0.12f / uiScale();
+                    app.panX += (x - f->x) * 0.5f; app.panY += (y - f->y) * 0.5f;
                     f->moved = other->moved = true;
                     break;
                 }
-                if (fabsf(x - f->startX) + fabsf(y - f->startY) > 20.0f * ui.height / 480.0f) f->moved = true;
-                if (app.tool && !f->moved) return;      // maybe a tap: don't turn yet
+                if (fabsf(x - f->startX) + fabsf(y - f->startY) > 20.0f * uiScale()) f->moved = true;
+                if ((app.tool || app.screen == SCREEN_EDITOR) && !f->moved) return;      // maybe a tap
                 app.dragYaw -= (x - f->x) * 0.4f; app.dragPitch += (y - f->y) * 0.4f; break;
             }
             default: break;
@@ -518,7 +574,9 @@ static void appTouch(int id, TouchAction what, float x, float y) {
             break;
         }
         case ROLE_CAMERA:
-            if (app.tool && !f->moved && app.screen == SCREEN_GAME) { app.tapPending = true; app.tapX = x; app.tapY = y; }
+            if (!f->moved && ((app.tool && app.screen == SCREEN_GAME) || app.screen == SCREEN_EDITOR)) {
+                app.tapPending = true; app.tapX = x; app.tapY = y;
+            }
             break;
         default: break;
     }
@@ -596,7 +654,8 @@ static void appConnecting() {
     if (net.stage == NET_REDIRECT_READY) {
         char to[200];
         snprintf(to, sizeof(to), "%s:%d", net.host.c_str(), net.redirect);
-        netConnect(to, avatar.name, avatar.colors, avatar.face, platformTime());
+        std::string ticket = net.ticket;
+        netConnect(to, avatar.name, avatar.colors, avatar.face, platformTime(), false, std::string(), ticket);
     }
     if (net.stage == NET_LOBBY) {               // it couldn't: back to the place, which says why
         app.message = net.sorry;
@@ -696,6 +755,26 @@ static std::string appWhen(long t) {
 }
 
 #include "browse.h"
+#include "accounts.h"
+#ifdef OB_EDITOR_APP
+// The editor wants a 7 inch screen, two cores and 512 MB; 1 GB is recommended.
+static const char *appEditorRefusal() {
+    if (app.screenInches > 0 && app.screenInches < 6.7f) return "It needs a screen of 7 inches or more.";
+    if (app.cores > 0 && app.cores < 2) return "It needs a dual-core processor.";
+    if (app.memoryMB > 0 && app.memoryMB < 400) return "It needs 512 MB of memory.";
+    return nullptr;
+}
+#include "../Editor/editor.h"
+#include "../Editor/home.h"
+#endif
+
+static void accountInit() {
+    account.name.most = 20;
+    account.password.secret = account.newPassword.secret = true;
+    account.password.most = account.newPassword.most = 64;
+    account.search.most = 20;
+    account.about.most = 400;
+}
 
 static void appAvatarEditor() {
     if (app.background.tex) {
@@ -707,7 +786,8 @@ static void appAvatarEditor() {
         if (avatar.name.empty()) avatar.name = "Player";
         avatarSave();
         avatarApply(app.characterModel);
-        app.screen = SCREEN_PICKER;
+        accountSaveAvatar();
+        app.screen = app.avatarBack;
         ui.focus = -1;
     }
 }
@@ -734,6 +814,11 @@ static void appDoLoading() {
         app.message = "Couldn't load " + app.placeName;
         if (app.online) netClose();
         app.screen = SCREEN_PICKER;
+#ifdef OB_EDITOR_APP
+        app.editorTest = false;
+        app.screen = SCREEN_EDITOR_HOME;
+        editorHome.message = app.message;
+#endif
         return;
     }
     app.dataModel = dm;
@@ -776,7 +861,14 @@ static void appLeavePlace() {
     gameUnload(app.dataModel);
     app.dataModel = nullptr;
     app.screen = SCREEN_PICKER;
-    ui.focus = -1;
+#ifdef OB_EDITOR_APP
+    if (app.editorTest) {
+        app.editorTest = false;
+        std::string name = app.testPath.substr(app.testPath.find_last_of('/') + 1);
+        editorListPlaces();
+        app.screen = editorOpen(app.testPath, name.substr(0, name.rfind('.'))) ? SCREEN_EDITOR : SCREEN_EDITOR_HOME;
+    }
+#endif
 }
 
 // The settings, two to a row: also a tab of the pause menu.
@@ -828,7 +920,7 @@ static void appSettings() {
 #include "hud.h"
 
 // Platforms without a physical keyboard show theirs while this is true.
-static bool appWantsKeyboard() { return app.screen == SCREEN_GAME && app.chatOpen; }
+static bool appWantsKeyboard() { return app.screen == SCREEN_GAME ? app.chatOpen : uiTyping != nullptr; }
 
 static void appRenderWorld() {
     glViewport(0, 0, ui.width, ui.height);
@@ -856,6 +948,49 @@ static void appFrame(float dt, int width, int height) {
 
     if (app.screen == SCREEN_LOADING) appDoLoading();
 
+#ifdef OB_EDITOR_APP
+    if (app.screen == SCREEN_EDITOR && editor.dataModel) {
+        uiBegin(width, height);
+        int result = editorUi();
+        if (app.tapPending) editorTap(app.tapX, app.tapY);
+        app.tapPending = false;
+        float turn = ((app.keys[KEY_LEFT] ? 1.0f : 0.0f) - (app.keys[KEY_RIGHT] ? 1.0f : 0.0f)) * 90 * dt;
+        float tilt = ((app.keys[KEY_UP] ? 1.0f : 0.0f) - (app.keys[KEY_DOWN] ? 1.0f : 0.0f)) * 60 * dt;
+        editorCamera(app.dragYaw + turn, app.dragPitch + tilt, app.zoomPending, app.panX, app.panY);
+        app.dragYaw = app.dragPitch = app.zoomPending = app.panX = app.panY = 0;
+        browse.lastY = ui.py;
+        editorRender();
+        if (editor.wantPicture) {
+            // The saved place's picture for the list, before the interface covers it
+            editor.wantPicture = false;
+            float vx, vy, vw, vh;
+            editorView(&vx, &vy, &vw, &vh);     // it starts at the bottom left, where pixels are read from
+            thumbCapture(editor.name, (int)vw, (int)vh);
+        }
+        uiEnd();
+        if (result == 1) {
+            appStopTyping();
+            editorClose();
+            editorListPlaces();
+            app.screen = SCREEN_EDITOR_HOME;
+        } else if (result == 2) {
+            // Play-test: the saved file, played solo
+            appStopTyping();
+            app.testPath = editor.path;
+            std::string name = editor.name;
+            editorClose();
+            app.editorTest = true;
+            app.placeName = name;
+            app.loadingPath = app.testPath;
+            app.loadingPlace = -1;
+            app.loadingFramesShown = 0;
+            app.online = false;
+            app.screen = SCREEN_LOADING;
+        }
+        return;
+    }
+#endif
+
     netPoll(now);
     if (app.online && app.dataModel && net.stage != NET_PLAYING) {
         std::string why = net.error.empty() ? "Disconnected" : net.error;
@@ -875,6 +1010,17 @@ static void appFrame(float dt, int width, int height) {
         browseSaveServers();
     }
     browsePictures();
+    {
+        static bool inLobby = false;
+        bool now_ = net.stage == NET_LOBBY || net.stage == NET_STARTING;
+        if (now_ && !inLobby) {
+            SavedServer &sv = browseCurrent();      // remember its key the first time
+            if (sv.fingerprint.empty() && !net.fingerprint.empty()) { sv.fingerprint = net.fingerprint; browseSaveServers(); }
+            accountConnected();
+        }
+        inLobby = now_;
+    }
+    accountUpdate();
 
     bool inPlace = app.dataModel && (app.screen == SCREEN_GAME || app.screen == SCREEN_MENU);
     if (inPlace) {
@@ -921,6 +1067,7 @@ static void appFrame(float dt, int width, int height) {
             onlineUpdate(app.characterModel, dead);
             for (size_t i = 0; i < net.chats.size(); i++) {
                 const NetPlayer *from = netFindPlayer(net.chats[i].first);
+                if (from && account.blocked.count(from->name)) continue;       // blocked: not heard
                 if (from || net.chats[i].first == net.id) chatAdd(from ? from->name : net.name, net.chats[i].second);
             }
             net.chats.clear();
@@ -979,6 +1126,13 @@ static void appFrame(float dt, int width, int height) {
         case SCREEN_SERVERS:  browseServersScreen(); break;
         case SCREEN_ADD_SERVER: browseAddScreen(); break;
         case SCREEN_PLACE:    browsePlacePage(); break;
+        case SCREEN_SIGNIN:   accountSignInScreen(); break;
+#ifdef OB_EDITOR_APP
+        case SCREEN_EDITOR_HOME: editorHomeScreen(); break;
+#endif
+        case SCREEN_USERS:    accountUsersScreen(); break;
+        case SCREEN_PROFILE:  accountProfileScreen(); break;
+        case SCREEN_ACCOUNT:  accountSettingsScreen(); break;
         case SCREEN_LOADING:  appLoading(); break;
         case SCREEN_SETTINGS: appSettings(); break;
         case SCREEN_AVATAR:   appAvatarEditor(); break;
@@ -987,8 +1141,16 @@ static void appFrame(float dt, int width, int height) {
     }
     browse.lastY = ui.py;
     bool preview = app.screen == SCREEN_AVATAR;     // not on the frame the editor closes
+    bool profile = app.screen == SCREEN_PROFILE && app.profilePreview;
     uiEnd();
-    if (preview) avatarRenderPreview(width, height);
+    if (preview) {
+        characterSetModel(app.characterModel);
+        avatarRenderPreview(width, height);
+    } else if (profile && account.model) {
+        characterSetModel(account.model);
+        avatarRenderPreview(width, height);
+        characterSetModel(app.characterModel);
+    }
 }
 
 #endif // _APP_H_

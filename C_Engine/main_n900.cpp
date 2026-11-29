@@ -134,6 +134,16 @@ int main(int argc, char **argv) {
         characterModel = loadPlace(path, false);
     }
     appInit(dirs, characterModel);
+    {
+        // The phone itself is too small for the editor; a PC window is not
+        FILE *m = fopen("/proc/meminfo", "r");
+        long kb = 0;
+        if (m) { if (fscanf(m, "MemTotal: %ld", &kb) != 1) kb = 0; fclose(m); }
+        app.memoryMB = (int)(kb / 1024);
+        app.cores = (int)sysconf(_SC_NPROCESSORS_CONF);
+        app.screenInches = getenv("OB_INCHES") ? atof(getenv("OB_INCHES")) : plat.width > 800 ? 10.1f : 3.5f;
+        uiSetScreen(app.screenInches);
+    }
     audioStart();
 
     if (!startPlace.empty()) {

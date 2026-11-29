@@ -15,6 +15,8 @@ Makefiles/build_server/legacyblox-server MyPlace.rbxl        # or just some file
 | Option | Meaning |
 |---|---|
 | `--name TEXT` | what players see the server called |
+| `--data FOLDER` | the server's key and the accounts (default `legacyblox-data`) |
+| `--php-dir FOLDER` | where `api.php` is (default: found beside the build) |
 | `--port N` | TCP **and** UDP port (default 53640) |
 | `--max-players N` | per server, default 12, up to 32 |
 | `--max-instances N` | run at most this many instances (default 8) |
@@ -23,7 +25,14 @@ Makefiles/build_server/legacyblox-server MyPlace.rbxl        # or just some file
 | `--sync-rate N` | times a second moving parts are sent (default 5) |
 | `--sim-rate N` | times a second the world is simulated (default 30) |
 
-It needs only a C++ compiler (Linux).
+Building it needs a C++ compiler (Linux) and the mbedTLS 3 source tarball (see the README).
+Accounts also need PHP 8 on the server:
+
+```sh
+sudo apt install php-cli php-sqlite3
+```
+
+Without PHP the server still runs, with guests only.
 
 ## Pictures and descriptions
 
@@ -55,12 +64,50 @@ The server is a **lobby** for its places:
 3. Tap a place to see its description and running instances, then **Play**. If the device doesn't
    have the place, it downloads it to `$HOME/.legacyblox/cache/`.
 
+Sign-in tokens are kept on the device in `$HOME/.legacyblox/servers.txt`.
+
 For testing, `OB_JOIN=address` shows a server's places as soon as the game starts, and
 `OB_PLACE=name` joins one of them.
 
 On your home network, use the server computer's local address. From elsewhere, forward the port
 and the next `--max-instances` ports (TCP and UDP) on your router, and allow them through the
 computer's firewall.
+
+## Accounts, friends and profiles
+
+Each server has its own accounts. Anyone can play as a guest (`Guest_1234`) or create an account
+in the game: tap your name on the home screen.
+
+- **Profile:** your avatar, an About me text, your places and friend count. Your avatar follows
+  your account to other devices.
+- **Players:** search, and sort by newest, name, online or friends.
+- **Friends:** send, accept and remove requests, see where friends are playing and join them.
+- **Block:** removes the friendship, stops requests, hides where you are from them (and theirs
+  from you) and hides their chat on your screen.
+- A place belongs to a player when `Name.owner` beside it holds their name.
+
+How it is protected:
+
+- The connection to the server is encrypted (TLS 1.2). The server makes its own key the first
+  time (`server.key` in the data folder) and each game remembers it; if it changes, the game
+  refuses to connect until you remove and add the server again. The very first connection is
+  trusted.
+- Passwords are stored as Argon2id hashes, sign-in tokens as SHA-256 hashes.
+- Joining a game needs a ticket from the lobby, signed, single-use and short-lived. The game
+  connection itself (movement, chat, the world) is **not** encrypted.
+- Sign-ins, registrations and friend requests are rate limited.
+- No email addresses or names are asked for, so a forgotten password can only be reset by whoever
+  runs the server.
+
+Looking after accounts, in the server's folder:
+
+```sh
+LB_DATA=legacyblox-data php C_Engine/Server/php/admin.php list
+LB_DATA=legacyblox-data php C_Engine/Server/php/admin.php ban NAME     # also unban, delete, password
+```
+
+Back up the data folder. If you open a server to the public, the law may require more of you
+(for example about children): check before you do.
 
 ## What is shared
 
@@ -89,8 +136,7 @@ On a phone, large moving assemblies are not simulated while online: they follow 
   other players' health. Footsteps of others are not heard.
 - LocalScripts are not run online.
 - Players don't collide with each other. Chat has no filter.
-- No accounts and no passwords: anyone who can reach the port can join, under any name.
-- Nothing is encrypted.
+- No reporting or moderation tools in the game yet; guests can join and chat.
 - Join only servers you trust: their places run on your device. Scripts from a server are not run
   there, but the place loader has not been hardened against hostile files.
 - The server as source only: letting a fast player's device be the source (step 3) is not built.

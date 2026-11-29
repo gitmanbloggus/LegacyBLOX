@@ -33,3 +33,6 @@ C_Engine/Platform/Android/build/
 
 # Release files
 C_Engine/release/
+
+# mbedTLS, built from its source tarball
+C_Engine/ThirdParty/mbedtls-build/

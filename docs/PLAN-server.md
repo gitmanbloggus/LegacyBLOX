@@ -37,7 +37,7 @@ Build order:
 | 1 | Server, joining by address, players see each other move | built (`SERVER.md`) |
 | 2 | World events and physics sync, with the server as source | built (`SERVER.md`) |
 | 3 | Client sources and speed-based switching | |
-| 4 | PHP accounts, friends, avatars, places, tickets | places and instances: a C++ lobby for now (`SERVER.md`) |
+| 4 | PHP accounts, friends, avatars, places, tickets | built: accounts, friends, profiles, avatars, tickets (`SERVER.md`); uploading places waits for the editor |
 | 5 | UI: 2016-style top bar and player list, health, sounds, chat, pause menu, particles, GUI objects, touch zoom (in-game chat needs step 1 only) | built, except GUI objects (put off with Natural Disasters) |
 
 ## 1. What it has to do

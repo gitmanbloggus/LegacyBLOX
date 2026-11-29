@@ -20,6 +20,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 
 #define OB_GLES 1
@@ -178,6 +179,19 @@ JNIEXPORT jboolean JNICALL Java_org_legacyblox_Sound_nativeMix(JNIEnv *env, jcla
     bool any = audioMix(mix, n);
     env->SetShortArrayRegion(block, 0, n, (const jshort *)mix);
     return any ? JNI_TRUE : JNI_FALSE;
+}
+
+// The screen's size, memory and cores, for the editor's requirements.
+JNIEXPORT void JNICALL Java_org_legacyblox_LegacyBlox_nativeDevice(JNIEnv *, jclass, jfloat inches) {
+    app.screenInches = inches;
+    uiSetScreen(inches);
+    app.cores = (int)sysconf(_SC_NPROCESSORS_CONF);
+    if (FILE *f = fopen("/proc/meminfo", "r")) {
+        long kb = 0;
+        if (fscanf(f, "MemTotal: %ld", &kb) == 1) app.memoryMB = (int)(kb / 1024);
+        fclose(f);
+    }
+    print_message("Device: %.1f inch screen, %d cores, %d MB\n", app.screenInches, app.cores, app.memoryMB);
 }
 
 // A finger (pointer id) went down (0), up (1) or moved (2), as MotionEvent.ACTION_*.

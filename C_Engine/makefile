@@ -40,3 +40,6 @@ server:
 
 server-clean:
 	$(MAKE) -C ./Makefiles -f makefile_server clean
+
+editor-host:
+	$(MAKE) -C ./Makefiles -f makefile_n900_host editor
