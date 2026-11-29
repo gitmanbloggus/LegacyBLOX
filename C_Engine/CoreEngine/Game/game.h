@@ -6,10 +6,16 @@
 #ifndef _GAME_H_
 #define _GAME_H_
 
+#ifndef OB_SERVER
 #include "shapes.h"
+#endif
 #include "collide.h"
 #include "physics.h"
+#ifdef OB_SERVER
+#include "headless.h"
+#else
 #include "../Render/batch.h"
+#endif
 #include "character.h"
 #ifdef OB_SCRIPTS
 #include "../Script/script.h"
@@ -25,6 +31,7 @@ static LightingNode *findLighting(Node *n) {
     return nullptr;
 }
 
+#ifndef OB_SERVER
 // Sun and ambient from the place's Lighting. Call after the camera is applied,
 // so the lights stay fixed in the world.
 static void gameApplyLights() {
@@ -68,6 +75,7 @@ static void gameApplyLights() {
     glLightfv(GL_LIGHT1, GL_DIFFUSE, skyColor);
     glLightfv(GL_LIGHT1, GL_SPECULAR, zero);
 }
+#endif
 
 // Only Workspace is the live world, as in Roblox. Other services (Lighting,
 // ServerStorage, ...) hold parts that scripts copy in later; maps and disasters
@@ -81,6 +89,7 @@ static Node *findWorkspace(Node *dataModel) {
     return nullptr;
 }
 
+#ifndef OB_SERVER
 // Find the content folder and upload the shared textures (once; needs a GL context).
 static bool gameContentReady = false;
 static void gameInitContent() {
@@ -99,15 +108,32 @@ static void gameReloadGL() {
     gameInitContent();
     if (gameWorld) batchBuild(gameWorld);   // the old buffer ids are simply forgotten
 }
+#endif
 
 static char gamePlayerName[24] = "Player";      // set by the avatar editor
+static void (*gameDrawOthers)() = nullptr;      // other players, in an online game
+// Online the server runs the scripts and decides what happens to the world.
+static bool gameRemote = false;
+// Character models in the world: never part of the physics, collision or replication.
+static std::vector<Node*> gameCharacters;
+static bool gameInCharacter(Node *n) {
+    for (; n; n = n->parent)
+        for (size_t i = 0; i < gameCharacters.size(); i++) if (n == gameCharacters[i]) return true;
+    return false;
+}
 
 #ifdef OB_SCRIPTS
 static void gameStartScripts(Node *dataModel, Node *characterModel);
 #endif
 
+#define REMOTE_MAX_AWAKE 12     // handhelds online: the server's corrections carry the rest
+
 static void gameInit(Node *dataModel, Node *characterModel) {
+    physicsFollow = gameRemote;
+    physicsMaxAwake = gameRemote && PHYS_MAX_AWAKE ? REMOTE_MAX_AWAKE : PHYS_MAX_AWAKE;
+#ifndef OB_SERVER
     gameInitContent();
+#endif
     gameLighting = LightingNode();
     if (LightingNode *l = dataModel ? findLighting(dataModel) : nullptr) gameLighting = *l;
     gameLighting.children.clear();
@@ -128,8 +154,13 @@ static void gameInit(Node *dataModel, Node *characterModel) {
         for (size_t k = 0; k < physics.bodies[i].parts.size(); k++)
             gameMovingParts.push_back(physics.bodies[i].parts[k].part);
 
+#ifdef OB_SERVER
+    (void)characterModel;
+    player.active = false;                      // players come and go; there is no local one
+#else
     characterSetModel(characterModel);
     characterSpawn(gameWorld);
+#endif
 #ifdef OB_SCRIPTS
     if (dataModel) gameStartScripts(dataModel, characterModel);
 #endif
@@ -165,6 +196,11 @@ static float gameRespawnTimer = 0;
 // SCRIPTED_REBAKE_GAP seconds); parts that keep changing (rising water) stay live.
 #define SCRIPTED_SETTLE_TIME 3.0
 #define SCRIPTED_REBAKE_GAP 10.0
+// Hundreds of live parts (a map arriving) are very slow on a phone, and baking
+// them is quick by comparison: don't wait as long.
+#define SCRIPTED_CROWD 200
+#define SCRIPTED_CROWD_SETTLE 0.7
+#define SCRIPTED_CROWD_GAP 2.0
 static std::vector<Part*> gameScriptedParts;
 static double gameLastRebake = -1e9;
 
@@ -189,6 +225,7 @@ static void markSimulated(Node *n) {
 }
 
 static void gameMakeScripted(Node *n) {
+    if (std::find(gameCharacters.begin(), gameCharacters.end(), n) != gameCharacters.end()) return;
     if (Part *p = dynamic_cast<Part*>(n)) {
         p->scriptChangedAt = scripts.time;
         if (!p->scriptDynamic && !p->simulated) {       // physics parts are already live
@@ -226,17 +263,19 @@ static void gameUpdateScriptedParts() {
         }
     }
     if (gameScriptedParts.empty()) return;
-    if (scripts.time - gameLastRebake >= SCRIPTED_REBAKE_GAP) {
+    bool crowd = gameScriptedParts.size() > SCRIPTED_CROWD;
+    double settle = crowd ? SCRIPTED_CROWD_SETTLE : SCRIPTED_SETTLE_TIME;
+    if (scripts.time - gameLastRebake >= (crowd ? SCRIPTED_CROWD_GAP : SCRIPTED_REBAKE_GAP)) {
         // Bake back the parts scripts have stopped changing
         size_t settled = 0;
         for (size_t i = 0; i < gameScriptedParts.size(); i++)
-            if (scripts.time - gameScriptedParts[i]->scriptChangedAt >= SCRIPTED_SETTLE_TIME) settled++;
-        if (settled > 0) {
+            if (scripts.time - gameScriptedParts[i]->scriptChangedAt >= settle) settled++;
+        if (settled > (crowd ? SCRIPTED_CROWD / 2 : 0)) {
             double t0 = platformTime();
             std::vector<Part*> still;
             for (size_t i = 0; i < gameScriptedParts.size(); i++) {
                 Part *p = gameScriptedParts[i];
-                if (scripts.time - p->scriptChangedAt >= SCRIPTED_SETTLE_TIME) {
+                if (scripts.time - p->scriptChangedAt >= settle) {
                     p->scriptDynamic = false;
                     p->simulated = false;
                 } else {
@@ -272,14 +311,9 @@ static bool gameStructDirty = false;
 static double gameLastStructure = -1e9;
 
 static void gameCollectBodyParts(Node *n, std::vector<Part*> &out) {
-    if (n == gameCharacterModel) return;                // the character is not part of the physics
+    if (std::find(gameCharacters.begin(), gameCharacters.end(), n) != gameCharacters.end()) return;    // characters are not part of the physics
     if (Part *p = dynamic_cast<Part*>(n)) out.push_back(p);
     for (size_t i = 0; i < n->children.size(); i++) gameCollectBodyParts(n->children[i], out);
-}
-
-static bool gameInCharacter(Node *n) {
-    for (; n; n = n->parent) if (n == gameCharacterModel) return true;
-    return false;
 }
 
 // Note a change; gameApplyStructure() acts on them all together once a frame.
@@ -370,6 +404,8 @@ static void gameApplyStructure() {
                       (int)added.size(), (int)physics.bodies.size());
 }
 
+static void (*gameExplodeOthers)(V3 at, float radius) = nullptr;      // the server's players
+
 // An Explosion: breaks joints and throws loose parts, and kills characters in range.
 static void gameExplode(ExplosionNode *e) {
     V3 at = v3(e->pos[0], e->pos[1], e->pos[2]);
@@ -399,6 +435,7 @@ static void gameExplode(ExplosionNode *e) {
         gameHumanoid->health = 0;
         fireEvent(gameHumanoid, EV_DIED, nullptr);
     }
+    if (gameExplodeOthers) gameExplodeOthers(at, r);
 }
 
 // Players service, the local player and its character model, then the scripts.
@@ -411,6 +448,27 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
         players->parent = nullptr;
         players->SetParent(dataModel);
     }
+    gameCharacters.clear();
+    gameRemoved.clear(); gameSeeds.clear(); gameFresh.clear();
+    gameStructDirty = false;
+    gameLastStructure = -1e9;
+    gameTouchingBefore.clear();
+#ifdef OB_SERVER
+    (void)characterModel;
+    if (!findChildOfType(dataModel, "Players")) {
+        Node *players = new Node;
+        snprintf(players->name, sizeof(players->name), "Players");
+        snprintf(players->type, sizeof(players->type), "Players");
+        players->parent = nullptr;
+        players->SetParent(dataModel);
+    }
+    scriptInit(dataModel, gameWorld);
+    scriptOnPartsChanged = gameScriptChanged;
+    scriptOnStructure = gameStructureChanged;
+    scriptOnExplosion = gameExplode;
+    scriptRunAll();
+}
+#else
     PlayerNode *pl = new PlayerNode;
     snprintf(pl->name, sizeof(pl->name), "%s", gamePlayerName);
     snprintf(pl->type, sizeof(pl->type), "Player");
@@ -447,24 +505,23 @@ static void gameStartScripts(Node *dataModel, Node *characterModel) {
     model->SetParent(gameWorld);
     pl->character = model;
     gameCharacterModel = model;
-    gameTouchingBefore.clear();
+    gameCharacters.push_back(model);
     scriptCharacter = model;
     scriptTeleportCharacter = gameTeleportCharacter;
 
-    gameRemoved.clear(); gameSeeds.clear(); gameFresh.clear();
-    gameStructDirty = false;
-    gameLastStructure = -1e9;
     scriptInit(dataModel, gameWorld);
     scriptOnPartsChanged = gameScriptChanged;
     scriptOnStructure = gameStructureChanged;
     scriptOnExplosion = gameExplode;
-    scriptRunAll();
+    if (!gameRemote) scriptRunAll();            // online, the server runs them
     pl->SetParent(players);                     // after the scripts started, as in 2007 solo play
     fireEvent(players, EV_CHILD_ADDED, pl);
     fireEvent(players, EV_PLAYER_ADDED, pl);
 }
+#endif
 
 // Touched events, death and respawn, script time, and world rebuilds.
+#ifndef OB_SERVER
 static void gameScriptUpdate(float dt) {
     if (!scripts.L) return;
     Part *hit = gameCharacterModel ? dynamic_cast<Part*>(findChildNamed(gameCharacterModel, "Left Leg")) : nullptr;
@@ -488,7 +545,7 @@ static void gameScriptUpdate(float dt) {
         if (ms > 8) print_message("Scripts: slow step %.1f ms\n", ms);
     }
 
-    if (gameHumanoid && gameHumanoid->health <= 0) {
+    if (!gameRemote && gameHumanoid && gameHumanoid->health <= 0) {
         if ((gameRespawnTimer += dt) >= 5.0f) {         // 2007: respawn about five seconds after dying
             gameRespawnTimer = 0;
             gameHumanoid->health = gameHumanoid->maxHealth;
@@ -498,6 +555,7 @@ static void gameScriptUpdate(float dt) {
 
     gameUpdateScriptedParts();
 }
+#endif
 
 // ---- building tools (the 2006 HopperBins) --------------------------------------
 
@@ -583,6 +641,8 @@ static void gameUnload(Node *dataModel) {
     gameCharacterModel = nullptr;
     gameHumanoid = nullptr;
 #endif
+    gameCharacters.clear();
+    gameRemote = false;
     gameFreeBuffers();
     float drawDistance = batchWorld.drawDistance;
     batchWorld = BatchWorld();
@@ -595,6 +655,7 @@ static void gameUnload(Node *dataModel) {
     if (dataModel) deleteTree(dataModel);
 }
 
+#ifndef OB_SERVER
 static void gameUpdate(Node *dataModel, float moveX, float moveZ, bool jumpHeld,
                        float camYawDelta, float camPitchDelta, float zoomDelta, float dt) {
     physicsFocus = player.pos;
@@ -623,7 +684,10 @@ static void gameRender() {
 #endif
     if (renderSky) skyDraw(eye);    // only where nothing opaque was drawn
     characterRender();
+    if (gameDrawOthers) gameDrawOthers();
     batchDrawTransparent();
 }
+
+#endif
 
 #endif // _GAME_H_

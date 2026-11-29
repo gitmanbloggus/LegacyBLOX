@@ -41,12 +41,14 @@ static const float charSphereY[3] = {1.0f, 2.5f, 4.0f};
 
 enum CharLimb { LIMB_NONE, LIMB_LEFT_ARM, LIMB_RIGHT_ARM, LIMB_LEFT_LEG, LIMB_RIGHT_LEG };
 
+#ifndef OB_SERVER
 struct CharPart {
     Part *part;
     Xform local;        // relative to the feet, facing +Z
     int limb;
     V3 pivot;           // shoulder or hip, in the same space
 };
+#endif
 
 struct Character {
     bool active = false;
@@ -62,7 +64,9 @@ struct Character {
     float forcefield = 0;   // seconds of ForceField left
     bool neutral = true;    // Player.Neutral (no teams in solo play)
     int teamColor = 0;
+#ifndef OB_SERVER
     std::vector<CharPart> parts;
+#endif
 
     // Animation
     float walkPhase = 0, walkAmount = 0, airAmount = 0;
@@ -90,7 +94,8 @@ static Part *findPartNamed(Node *n, const char *name) {
     return nullptr;
 }
 
-static void collectCharParts(Node *n, V3 feet) {
+#ifndef OB_SERVER
+static void collectCharParts(Node *n, V3 feet, std::vector<CharPart> &out) {
     if (Part *p = dynamic_cast<Part*>(n)) {
         CharPart cp;
         cp.part = p;
@@ -101,19 +106,23 @@ static void collectCharParts(Node *n, V3 feet) {
         float top = cp.local.pos[1] + fabsf(p->scale.y) * 0.5f;
         bool arm = cp.limb == LIMB_LEFT_ARM || cp.limb == LIMB_RIGHT_ARM;
         cp.pivot = v3(cp.local.pos[0], arm ? top - 0.5f : top, cp.local.pos[2]);
-        player.parts.push_back(cp);
+        out.push_back(cp);
     }
-    for (size_t i = 0; i < n->children.size(); i++) collectCharParts(n->children[i], feet);
+    for (size_t i = 0; i < n->children.size(); i++) collectCharParts(n->children[i], feet, out);
 }
 
-// Take the look of the loaded character model (content/fonts/character.rbxm).
-static void characterSetModel(Node *model) {
-    player.parts.clear();
+// The body parts of a character model, posed relative to its feet.
+static void characterParts(Node *model, std::vector<CharPart> &out) {
+    out.clear();
     if (!model) return;
     Part *torso = findPartNamed(model, "Torso");
     V3 feet = torso ? v3(torso->cf.X, torso->cf.Y - CHAR_TORSO_HEIGHT, torso->cf.Z) : v3(0, 0, 0);
-    collectCharParts(model, feet);
+    collectCharParts(model, feet, out);
 }
+
+// Take the look of the loaded character model (content/fonts/character.rbxm).
+static void characterSetModel(Node *model) { characterParts(model, player.parts); }
+#endif
 
 // Is the character overlapping anything at this feet position?
 static bool characterOverlaps(V3 feet) {
@@ -354,6 +363,7 @@ static void characterCamera(float camYawDelta, float camPitchDelta, float zoomDe
     camera_z = -player.camEye.z;
 }
 
+#ifndef OB_SERVER
 // a * b for Xforms (apply b, then a)
 static Xform xformMul(const Xform &a, const Xform &b) {
     Xform r;
@@ -375,19 +385,20 @@ static Xform xformRotX(float deg, V3 pivot) {
     return r;
 }
 
-static void characterRender() {
-    if (!player.active) return;
-    float y = player.yaw * (float)M_PI / 180.0f, cy = cosf(y), sy = sinf(y);
-    Xform root = {{{cy, 0, -sy}, {0, 1, 0}, {sy, 0, cy}}, {player.pos.x, player.pos.y, player.pos.z}};
+// Draw a character standing at pos, in a walking or jumping pose.
+static void characterDraw(const std::vector<CharPart> &parts, V3 pos, float yaw, float walkPhase,
+                          float walkAmount, float airAmount, bool forcefield) {
+    float y = yaw * (float)M_PI / 180.0f, cy = cosf(y), sy = sinf(y);
+    Xform root = {{{cy, 0, -sy}, {0, 1, 0}, {sy, 0, cy}}, {pos.x, pos.y, pos.z}};
 
-    float swing = sinf(player.walkPhase) * 45.0f * player.walkAmount;
-    for (size_t i = 0; i < player.parts.size(); i++) {
-        const CharPart &cp = player.parts[i];
+    float swing = sinf(walkPhase) * 45.0f * walkAmount;
+    for (size_t i = 0; i < parts.size(); i++) {
+        const CharPart &cp = parts[i];
         // Negative angles swing forward (+Z). Arms swing against the legs.
         float angle = 0;
         switch (cp.limb) {
-            case LIMB_LEFT_ARM:  angle =  swing + player.airAmount * -160.0f; break;
-            case LIMB_RIGHT_ARM: angle = -swing + player.airAmount * -160.0f; break;
+            case LIMB_LEFT_ARM:  angle =  swing + airAmount * -160.0f; break;
+            case LIMB_RIGHT_ARM: angle = -swing + airAmount * -160.0f; break;
             case LIMB_LEFT_LEG:  angle = -swing; break;
             case LIMB_RIGHT_LEG: angle =  swing; break;
         }
@@ -395,7 +406,7 @@ static void characterRender() {
         if (angle != 0) x = xformMul(xformRotX(angle, cp.pivot), x);
         drawPartAt(cp.part, xformMul(root, x));
     }
-    if (player.forcefield > 0) {
+    if (forcefield) {
         // ForceField: a translucent bubble around the character.
         float size[3] = {6, 7, 6}, off[3] = {0, 2.5f, 0};
         unsigned char rgba[4];
@@ -403,5 +414,12 @@ static void characterRender() {
         drawShapeAt(VIS_SPHERE, size, off, root, rgba);
     }
 }
+
+static void characterRender() {
+    if (!player.active) return;
+    characterDraw(player.parts, player.pos, player.yaw, player.walkPhase, player.walkAmount, player.airAmount,
+                  player.forcefield > 0);
+}
+#endif
 
 #endif // _CHARACTER_H_

@@ -142,6 +142,8 @@ int main(int argc, char **argv) {
         appStartLoading(0);
     }
 
+    if (const char *server = getenv("OB_JOIN")) appJoin(server);     // join a server straight away
+
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glEnable(GL_BLEND);
@@ -173,8 +175,10 @@ int main(int argc, char **argv) {
 
         frames++;
         if (profile && now >= reportAt) {
-            print_message("%.1f fps, frame %.1f ms, %d chunks, %d triangles, %d bodies awake\n", frames / 5.0,
-                frameTime * 1000 / frames, batchWorld.lastChunksDrawn, batchWorld.lastTriangles, physicsAwakeCount());
+            print_message("%.1f fps, frame %.1f ms (physics %.1f), %d chunks, %d triangles, %d bodies awake\n", frames / 5.0,
+                frameTime * 1000 / frames, physicsSeconds * 1000 / frames, batchWorld.lastChunksDrawn,
+                batchWorld.lastTriangles, physicsAwakeCount());
+            physicsSeconds = 0;
             frames = 0;
             frameTime = 0;
             reportAt = now + 5;

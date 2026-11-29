@@ -1,0 +1,16 @@
+# The game server: the engine without graphics, plus Lua. Run:
+#   build_server/openblox-server place.rbxl
+TARGET   := build_server/openblox-server
+CXXFLAGS := -std=gnu++11 -O2 -g -ffast-math -Wall -Wno-unused-variable -Wno-unused-function -fno-exceptions -I..
+
+$(TARGET): ../Server/server.cpp ../Server/sim.h ../Server/lobby.h build_server/lua.o $(wildcard ../CoreEngine/*/*.h ../*.h)
+	@mkdir -p build_server
+	$(CXX) $(CXXFLAGS) ../Server/server.cpp build_server/lua.o -lm -o $(TARGET)
+
+# Lua 5.1.5 (C)
+build_server/lua.o: $(wildcard ../ThirdParty/lua-5.1.5/*.c ../ThirdParty/lua-5.1.5/*.h)
+	@mkdir -p build_server
+	$(CC) -O2 -g -c ../ThirdParty/lua-5.1.5/onelua.c -o $@
+
+clean:
+	rm -f $(TARGET) build_server/lua.o

@@ -91,23 +91,28 @@ static void avatarSave() {
     fclose(f);
 }
 
-// Dress the character model the game draws (and clones for scripts).
-static void avatarApply(Node *model) {
-    snprintf(gamePlayerName, sizeof(gamePlayerName), "%s", avatar.name.c_str());
+// Give a character model these body colours and this face.
+static void avatarDress(Node *model, const int *colors, const std::string &face) {
     if (!model) return;
     for (int i = 0; i < AVATAR_PARTS; i++)
-        if (Part *p = findPartNamed(model, avatarPartNames[i])) p->color = avatar.colors[i];
+        if (Part *p = findPartNamed(model, avatarPartNames[i])) p->color = colors[i];
     Part *head = findPartNamed(model, "Head");
     if (!head) return;
     for (size_t i = 0; i < head->children.size(); i++) {
         Decal *d = dynamic_cast<Decal*>(head->children[i]);
         if (!d || strcmp(d->name, "face")) continue;
-        d->transparency = avatar.face == "none" ? 1.0f : 0.0f;
-        if (avatar.face == "classic" || avatar.face == "none")
+        d->transparency = face == "none" ? 1.0f : 0.0f;
+        if (face == "classic" || face == "none")
             snprintf(d->texture, sizeof(d->texture), "rbxasset://textures/face.png");
         else
-            snprintf(d->texture, sizeof(d->texture), "rbxasset://textures/faces/%s", avatar.face.c_str());
+            snprintf(d->texture, sizeof(d->texture), "rbxasset://textures/faces/%s", face.c_str());
     }
+}
+
+// Dress the character model the game draws (and clones for scripts).
+static void avatarApply(Node *model) {
+    snprintf(gamePlayerName, sizeof(gamePlayerName), "%s", avatar.name.c_str());
+    avatarDress(model, avatar.colors, avatar.face);
 }
 
 // The client has one face; more can be dropped into content/textures/faces.

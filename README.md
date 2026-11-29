@@ -15,9 +15,10 @@ LegacyBLOX is a fan project. It is not made or endorsed by Roblox.
 - The 2006 building tools (Hammer, Clone, Move) in places that include them.
 - Trusses can be climbed, and anchored parts with a Velocity carry what rests on them.
 - Runs place scripts with Lua 5.1.5 (a basic framework, see [docs/LUA.md](docs/LUA.md)).
-- Home screen with a places browser, settings and touch controls.
+- Home screen with local and online places, saved servers, settings and touch controls.
 - Avatar editor: body colours, face and player name.
-- Only solo play. Online play is planned ([docs/PLAN-server.md](docs/PLAN-server.md)).
+- Early multiplayer: join a server by address, pick a place and play in the same world, with new
+  server instances started as they fill ([docs/SERVER.md](docs/SERVER.md)).
 
 ## Platforms
 
@@ -82,6 +83,19 @@ make n900-host
 OB_CONTENT=/path/to/content OB_WINDOWED=1 Makefiles/build_n900_host/openblox /path/to/places
 ```
 
+## Multiplayer
+
+On a Linux computer:
+
+```sh
+cd C_Engine
+make server
+Makefiles/build_server/openblox-server MyPlace.rbxl   # or a folder of places
+```
+
+Then add that computer's address under **Servers** in the game and pick a place under **Online**. Details and
+limitations are in [docs/SERVER.md](docs/SERVER.md).
+
 ## Controls
 
 | Action | Touch | Keyboard |
@@ -97,7 +111,7 @@ bricks are not affected. In the 2006 boat map, break the part anchoring a boat t
 
 To climb a truss, walk into it. Keep walking forward to go up, back to go down, or jump off.
 
-Tap the player button at the top right of the home screen to open the avatar editor.
+Tap your name at the top right of the home screen to open the avatar editor.
 
 ## Credits
 

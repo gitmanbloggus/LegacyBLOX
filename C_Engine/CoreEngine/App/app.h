@@ -29,6 +29,7 @@
 #include "../UI/ui.h"
 #include "library.h"
 #include "avatar.h"
+#include "online.h"
 
 // Game keys (held state) and menu keys, as sent by the platform
 enum AppKey {
@@ -37,7 +38,8 @@ enum AppKey {
     KEY_ENTER, KEY_BACK, KEY_COUNT
 };
 
-enum AppScreen { SCREEN_PICKER, SCREEN_LOADING, SCREEN_GAME, SCREEN_MENU, SCREEN_SETTINGS, SCREEN_AVATAR };
+enum AppScreen { SCREEN_PICKER, SCREEN_LOADING, SCREEN_GAME, SCREEN_MENU, SCREEN_SETTINGS, SCREEN_AVATAR, SCREEN_CONNECTING,
+                 SCREEN_SERVERS, SCREEN_ADD_SERVER, SCREEN_PLACE };
 
 struct AppSettings {
     float drawDistance = 350;
@@ -54,13 +56,13 @@ struct AppSettings {
 struct PlaceEntry {
     std::string path, name;
     long size;
+    long modified = 0;
     UiImage thumb;          // snapshot, loaded when first shown
     bool thumbTried = false;
 };
 
 #define APP_FOV 70.0f
 
-enum BrowseTab { TAB_POPULAR, TAB_RECENT, TAB_ONLINE };
 
 struct App {
     AppScreen screen = SCREEN_PICKER;
@@ -68,12 +70,8 @@ struct App {
     AppSettings settings;
     std::vector<std::string> placeDirs;
     std::vector<PlaceEntry> places;
-    float listScroll = 0;
     std::string message;            // shown on the home screen (load errors)
-    std::string search;             // home screen search text
-    bool searchActive = false;      // typing goes into the search box
     int selected = -1;              // place shown in the detail panel
-    int tab = TAB_POPULAR;
     UiImage background, defaultThumb, logo;
     int playingPlace = -1;
     bool thumbPending = false;      // take a snapshot once the place has been on screen a moment
@@ -84,7 +82,8 @@ struct App {
     Node *characterModel = nullptr;
     int loadingPlace = -1;
     int loadingFramesShown = 0;
-    std::string placeName;
+    std::string placeName, loadingPath;
+    bool online = false;            // the place being loaded or played is a server's
 
     bool keys[KEY_COUNT];
 
@@ -117,6 +116,25 @@ struct App {
 };
 
 static App app;
+
+struct SavedServer { std::string address, name; };
+
+// The home, Servers and place screens (browse.h)
+struct Browse {
+    bool online = false;            // the Online tab, else Local
+    int localTab = 0, onlineTab = 0;
+    float gridScroll = 0, serverScroll = 0, instanceScroll = 0, textScroll = 0, lastY = 0;
+    std::vector<SavedServer> servers;
+    int server = -1;                // the chosen one
+    std::string direct;             // an address joined without saving it (OB_JOIN)
+    std::string address;            // being typed on the Add screen
+    bool addBack = false;
+    int removing = -1;
+    int place = -1, instance = 0;   // on the place page
+    std::map<uint64_t, UiImage> pictures;
+};
+
+static Browse browse;
 
 // ---- settings file -----------------------------------------------------------
 
@@ -177,6 +195,8 @@ static void appScanPlaces() {
             FILE *f = fopen(p.path.c_str(), "rb");
             p.size = 0;
             if (f) { fseek(f, 0, SEEK_END); p.size = ftell(f); fclose(f); }
+            struct stat st;
+            if (!stat(p.path.c_str(), &st)) p.modified = (long)st.st_mtime;
             bool dup = false;
             for (size_t i = 0; i < app.places.size() && !dup; i++) dup = app.places[i].name == p.name;
             if (!dup) app.places.push_back(p);
@@ -197,6 +217,16 @@ static void appLoadUiImages() {
     app.logo = uiImageLoad((ui + "roblox_logo.png").c_str(), 512, GL_RGBA);
 }
 
+// ---- server addresses -------------------------------------------------------------
+
+#define ADDRESS_MAX 80
+
+static bool appAddressChar(char c) { return isalnum((unsigned char)c) || c == '.' || c == '-' || c == ':'; }
+
+static void appJoin(const std::string &address);        // browse.h
+static void browseAddServer();
+static void browseLoadServers();
+
 // After a lost GL context (Android): every texture id is gone.
 static void appReloadGL() {
     appLoadUiImages();
@@ -204,6 +234,7 @@ static void appReloadGL() {
         app.places[i].thumb = UiImage();
         app.places[i].thumbTried = false;
     }
+    browse.pictures.clear();
 }
 
 static void appInit(const std::vector<std::string> &placeDirs, Node *characterModel) {
@@ -224,6 +255,8 @@ static void appInit(const std::vector<std::string> &placeDirs, Node *characterMo
     }
     appLoadUiImages();
     libraryLoad();
+    browseLoadServers();
+    gameDrawOthers = onlineDrawPlayers;
     avatarLoad(defaultName);
     avatarApply(characterModel);
 }
@@ -241,16 +274,16 @@ static void appKey(AppKey k, bool down) {
         case KEY_LEFT:  if (!inGame) uiKey(UIKEY_LEFT); break;
         case KEY_RIGHT: if (!inGame) uiKey(UIKEY_RIGHT); break;
         case KEY_ENTER:
-            if (app.searchActive && app.screen == SCREEN_PICKER) app.searchActive = false;
+            if (app.screen == SCREEN_ADD_SERVER && ui.focus < 0) browseAddServer();
             else uiKey(UIKEY_ENTER);
             break;
         case KEY_BACK:
-            // Typing a name on a real keyboard: Backspace deletes
+            // Typing on a real keyboard: Backspace deletes
             if (app.screen == SCREEN_AVATAR && avatar.typing && !avatar.name.empty()) {
                 avatar.name.erase(avatar.name.size() - 1);
-            } else if (app.searchActive && app.screen == SCREEN_PICKER) {
-                if (!app.search.empty()) app.search.erase(app.search.size() - 1);
-                else app.searchActive = false;
+            } else if (app.screen == SCREEN_ADD_SERVER) {
+                if (!browse.address.empty()) browse.address.erase(browse.address.size() - 1);
+                else browse.addBack = true;
             } else {
                 uiKey(UIKEY_BACK);
             }
@@ -266,8 +299,7 @@ static void appChar(char c) {
         if (avatar.tab == 2 && avatarNameChar(c)) { avatar.typing = true; avatarType(c); }
         return;
     }
-    if (!app.searchActive || app.screen != SCREEN_PICKER) return;
-    if (c >= 32 && c < 127 && app.search.size() < 40) app.search += c;
+    if (app.screen == SCREEN_ADD_SERVER && appAddressChar(c) && browse.address.size() < ADDRESS_MAX) browse.address += c;
 }
 
 // ---- touch / pointer -----------------------------------------------------------
@@ -424,7 +456,67 @@ static void appStartLoading(int index) {
     app.loadingPlace = index;
     app.loadingFramesShown = 0;
     app.placeName = app.places[index].name;
+    app.loadingPath = app.places[index].path;
+    app.online = false;
     app.screen = SCREEN_LOADING;
+}
+
+// The server's place, wherever it was found on this device.
+static void appStartOnline(const std::string &path) {
+    app.loadingPlace = -1;
+    app.loadingFramesShown = 0;
+    app.placeName = net.placeName;
+    app.loadingPath = path;
+    app.online = true;
+    app.screen = SCREEN_LOADING;
+}
+
+static void appConnecting() {
+    float s = uiScale(), w = (float)ui.width, h = (float)ui.height;
+    if (app.background.tex) {
+        appImageCover(app.background, 0, 0, w, h, uiRGBA(255, 255, 255));
+        uiRect(0, 0, w, h, uiRGBA(10, 20, 40, 150));
+    }
+    if (net.stage == NET_REDIRECT_READY) {
+        char to[200];
+        snprintf(to, sizeof(to), "%s:%d", net.host.c_str(), net.redirect);
+        netConnect(to, avatar.name, avatar.colors, avatar.face, platformTime());
+    }
+    if (net.stage == NET_LOBBY) {               // it couldn't: back to the place, which says why
+        app.message = net.sorry;
+        app.screen = SCREEN_PLACE;
+        ui.focus = -1;
+        return;
+    }
+    appTitle("Joining");
+    char msg[200] = "Connecting...";
+    if (net.stage == NET_STARTING) snprintf(msg, sizeof(msg), "Finding a server...");
+    if (net.stage == NET_DOWNLOADING)
+        snprintf(msg, sizeof(msg), "Downloading %s: %d%%", net.placeName.c_str(),
+                 (int)(net.place.size() * 100.0 / net.placeSize));
+    uiTextFit(w * 0.5f, h * 0.45f, 26 * s, msg, w - 40 * s, UI_TEXT, UI_CENTER);
+    bool cancel = uiButton(w * 0.5f - 110 * s, h * 0.65f, 220 * s, 50 * s, "Cancel") || ui.keyPressed[UIKEY_BACK];
+
+    if (net.stage == NET_WELCOMED) {
+        // Do we have this very file already?
+        std::string found;
+        std::string cached = onlineCachePath(net.placeHash);
+        for (size_t i = 0; i < app.places.size() && found.empty(); i++)
+            if (app.places[i].size == (long)net.placeSize &&
+                onlineFileMatches(app.places[i].path, net.placeSize, net.placeHash)) found = app.places[i].path;
+        if (found.empty() && onlineFileMatches(cached, net.placeSize, net.placeHash)) found = cached;
+        if (!found.empty()) appStartOnline(found);
+        else netWantPlace();
+    } else if (net.stage == NET_DOWNLOADED) {
+        std::string cached = onlineCachePath(net.placeHash);
+        if (onlineSavePlace(cached)) appStartOnline(cached);
+        else netFail("Can't save the place (is the storage full?)");
+    }
+    if (cancel) {
+        netClose();
+        app.screen = SCREEN_PICKER;
+        ui.focus = -1;
+    }
 }
 
 // The classic head: a yellow circle with the client's face on it.
@@ -444,14 +536,6 @@ static void appThumb(float x, float y, float w, float h, const std::string &name
     uiFrame(x, y, w, h, 2 * uiScale(), uiRGBA(0, 0, 0, 120));
     char letter[2] = {name.empty() ? '?' : (char)toupper((unsigned char)name[0]), 0};
     uiText(x + w * 0.5f, y + h * 0.5f - h * 0.3f, h * 0.6f, letter, uiRGBA(255, 255, 255, 220), UI_CENTER);
-}
-
-static bool appMatchesSearch(const std::string &name) {
-    if (app.search.empty()) return true;
-    std::string a = name, b = app.search;
-    for (size_t i = 0; i < a.size(); i++) a[i] = (char)tolower((unsigned char)a[i]);
-    for (size_t i = 0; i < b.size(); i++) b[i] = (char)tolower((unsigned char)b[i]);
-    return a.find(b) != std::string::npos;
 }
 
 // Draw an image over a rectangle, cropped to fill it without stretching.
@@ -484,24 +568,6 @@ static void appPlaceThumb(PlaceEntry &p, float x, float y, float w, float h) {
     uiFrame(x, y, w, h, 2 * uiScale(), uiRGBA(0, 0, 0, 140));
 }
 
-// The places shown on the current tab, in order.
-static std::vector<int> appBrowseList() {
-    std::vector<int> v;
-    if (app.tab == TAB_ONLINE) return v;
-    for (size_t i = 0; i < app.places.size(); i++)
-        if (appMatchesSearch(app.places[i].name)) v.push_back((int)i);
-    if (app.tab == TAB_POPULAR) {
-        std::stable_sort(v.begin(), v.end(), [](int a, int b) {
-            return placeStats[app.places[a].name].plays > placeStats[app.places[b].name].plays;
-        });
-    } else {
-        std::stable_sort(v.begin(), v.end(), [](int a, int b) {
-            return placeStats[app.places[a].name].lastPlayed > placeStats[app.places[b].name].lastPlayed;
-        });
-    }
-    return v;
-}
-
 static std::string appWhen(long t) {
     if (!t) return "never";
     long d = (long)time(nullptr) - t;
@@ -513,145 +579,7 @@ static std::string appWhen(long t) {
     return buf;
 }
 
-// Home screen and places browser (from the "Roblox home screen" sketch): a top
-// bar with Settings | Search | the player, the selected place on the left, and
-// Popular / Recent / Online tabs over a grid of places on the right.
-static void appPicker() {
-    float s = uiScale(), w = (float)ui.width, h = (float)ui.height;
-    float barH = 58 * s;
-
-    // Background: the 2014 app's city, darkened so text stays readable
-    if (app.background.tex) {
-        appImageCover(app.background, 0, 0, w, h, uiRGBA(255, 255, 255));
-        uiRect(0, 0, w, h, uiRGBA(10, 20, 40, 120));
-    }
-
-    std::vector<int> shown = appBrowseList();
-    if (app.selected >= (int)app.places.size()) app.selected = -1;
-    if (app.selected < 0 && !shown.empty()) app.selected = shown[0];
-
-    // ---- grid (right) ----
-    float gridX = w * 0.52f, gridW = w - gridX - 14 * s;
-    float tabsY = barH + 10 * s, tabsH = 40 * s;
-    float gap = 14 * s, cardW = (gridW - gap) * 0.5f, thumbH = cardW * 9 / 16, cardH = thumbH + 34 * s;
-    float top = tabsY + tabsH + 12 * s, viewH = h - top;
-    int rows = ((int)shown.size() + 1) / 2;
-    float contentH = rows * (cardH + gap);
-    if (ui.pointerDown && ui.dragged && ui.pressX >= gridX && ui.pressY >= top) app.listScroll -= (ui.py - app.lastPY);
-    app.lastPY = ui.py;
-    const int firstCard = 7;        // Settings, Search, player, Play, 3 tabs
-    if (ui.focus >= firstCard) {    // keep the focused card visible
-        float fy = ((ui.focus - firstCard) / 2) * (cardH + gap);
-        if (fy < app.listScroll) app.listScroll = fy;
-        if (fy + cardH > app.listScroll + viewH) app.listScroll = fy + cardH - viewH;
-    }
-    app.listScroll = fmaxf(0, fminf(app.listScroll, fmaxf(0, contentH - viewH)));
-
-    ui.widgetIndex = firstCard;
-    for (size_t k = 0; k < shown.size(); k++) {
-        PlaceEntry &p = app.places[shown[k]];
-        float x = gridX + (k % 2) * (cardW + gap);
-        float y = top + (k / 2) * (cardH + gap) - app.listScroll;
-        if (y + cardH < top - cardH || y > h) { ui.widgetIndex++; continue; }
-        bool sel = shown[k] == app.selected;
-        if (uiButton(x - 4 * s, y - 4 * s, cardW + 8 * s, cardH + 4 * s, "", sel)) {
-            // Tap: select, tap again (or Enter) to play
-            if (sel || ui.keyPressed[UIKEY_ENTER]) appStartLoading(shown[k]);
-            else app.selected = shown[k];
-        }
-        appPlaceThumb(p, x, y, cardW, thumbH);
-        uiTextFit(x + cardW * 0.5f, y + thumbH + 6 * s, 18 * s, p.name.c_str(), cardW, UI_TEXT, UI_CENTER);
-    }
-    int widgetsEnd = ui.widgetIndex;
-    if (app.tab == TAB_ONLINE) {
-        uiText(gridX, top + 6 * s, 20 * s, "Online places need an OpenBLOX server.", UI_TEXT);
-        uiText(gridX, top + 34 * s, 17 * s, "Server support is planned (docs/PLAN-lua-and-server.md).", UI_TEXT_DIM);
-    } else if (shown.empty()) {
-        const char *msg = app.places.empty() ? "No places yet: copy .rbxl files to" : "Nothing matches the search";
-        uiText(gridX, top + 6 * s, 18 * s, msg, UI_TEXT_DIM);
-        if (app.places.empty())
-            for (size_t i = 0; i < app.placeDirs.size() && i < 4; i++)
-                uiTextFit(gridX, top + (32 + 24 * i) * s, 16 * s, app.placeDirs[i].c_str(), gridW, UI_TEXT_DIM);
-    }
-
-    // Cover cards scrolled up under the tabs
-    if (app.background.tex) {
-        // repaint the strip with the background so the cut looks clean
-        float ia = (float)app.background.w / app.background.h, ra = w / h;
-        float u0 = 0, u1 = 1, v0 = 0, v1 = 1;
-        if (ra > ia) { float k = ia / ra; v0 = (1 - k) * 0.5f; v1 = 1 - v0; }
-        else         { float k = ra / ia; u0 = (1 - k) * 0.5f; u1 = 1 - u0; }
-        float fy0 = barH / h, fy1 = (top - 4 * s) / h, fx0 = (gridX - 10 * s) / w;
-        uiQuad(app.background.tex, gridX - 10 * s, barH, w, top - 4 * s,
-               u0 + (u1 - u0) * fx0, v0 + (v1 - v0) * fy0, u1, v0 + (v1 - v0) * fy1, uiRGBA(255, 255, 255));
-        uiRect(gridX - 10 * s, barH, w - gridX + 10 * s, top - 4 * s - barH, uiRGBA(10, 20, 40, 120));
-    } else {
-        uiRect(gridX - 10 * s, barH, w - gridX + 10 * s, top - barH - 4 * s, uiRGBA(31, 41, 61, 255));
-    }
-
-    // ---- tabs ----
-    ui.widgetIndex = 4;
-    const char *tabs[3] = {"Popular", "Recent", "Online"};
-    float tw = (gridW - 2 * 8 * s) / 3;
-    for (int t = 0; t < 3; t++)
-        if (uiButton(gridX + t * (tw + 8 * s), tabsY, tw, tabsH, tabs[t], app.tab == t)) {
-            app.tab = t;
-            app.listScroll = 0;
-        }
-
-    // ---- selected place (left) ----
-    float px = 14 * s, pw = gridX - 28 * s, py = barH + 10 * s;
-    uiRect(px - 6 * s, py - 6 * s, pw + 12 * s, h - py - 8 * s, uiRGBA(0, 0, 0, 110));
-    ui.widgetIndex = 3;
-    if (app.selected >= 0) {
-        PlaceEntry &p = app.places[app.selected];
-        float th = pw * 9 / 16;
-        if (th > h * 0.45f) th = h * 0.45f;
-        appPlaceThumb(p, px, py, pw, th);
-        float ty = py + th + 8 * s;
-        uiTextFit(px, ty, 26 * s, p.name.c_str(), pw, UI_TEXT);
-        ty += 34 * s;
-        const PlaceStats &st = placeStats[p.name];
-        char info[160];
-        snprintf(info, sizeof(info), "%.1f MB   played %d time%s, last %s", p.size / 1048576.0, st.plays,
-                 st.plays == 1 ? "" : "s", appWhen(st.lastPlayed).c_str());
-        uiTextFit(px, ty, 16 * s, info, pw, UI_TEXT_DIM);
-        float bh = 54 * s, by = h - bh - 16 * s;
-        if (by < ty + 30 * s) by = ty + 30 * s;
-        // Play: the 2009 site's green
-        bool hot = ui.pointerDown && uiInside(px, by, pw, bh, ui.pressX, ui.pressY);
-        if (uiButton(px, by, pw, bh, "", false, true)) appStartLoading(app.selected);
-        uiRect(px, by, pw, bh, hot ? uiRGBA(60, 190, 60) : uiRGBA(40, 160, 40));
-        if (ui.focus == 3) uiFrame(px, by, pw, bh, 2 * s, UI_FOCUS);
-        uiText(px + pw * 0.5f, by + (bh - 30 * s) * 0.5f, 30 * s, "Play", UI_TEXT, UI_CENTER);
-    } else {
-        ui.widgetIndex++;
-        if (app.logo.tex) {
-            float lw = pw * 0.8f, lh = lw * app.logo.h / app.logo.w;
-            uiQuad(app.logo.tex, px + (pw - lw) * 0.5f, py + 20 * s, px + (pw + lw) * 0.5f, py + 20 * s + lh, 0, 0, 1, 1, uiRGBA(255, 255, 255));
-        }
-    }
-
-    // ---- top bar: Settings | Search | player ----
-    uiRect(0, 0, w, barH, uiRGBA(16, 24, 40, 230));
-    uiRect(0, barH - 3 * s, w, 3 * s, UI_TEXT);              // the underline in the sketch
-    ui.widgetIndex = 0;
-    float bx = 12 * s, by = 8 * s, bh = barH - 16 * s;
-    bool openSettings = uiButton(bx, by, 150 * s, bh, "Settings");
-    float sx = bx + 162 * s, sw = w * 0.5f - 20 * s;
-    std::string label = app.search.empty() && !app.searchActive ? "Search" : app.search + (app.searchActive ? "_" : "");
-    if (uiButton(sx, by, sw, bh, label.c_str(), app.searchActive)) app.searchActive = !app.searchActive;
-    float ux = sx + sw + 12 * s;
-    bool openAvatar = uiButton(ux, by, w - ux - 12 * s, bh, "");   // the player: avatar editor
-    float ar = bh * 0.42f;
-    appAvatar(w - 12 * s - 8 * s - ar, by + bh * 0.5f, ar);
-    uiTextFit(ux + 12 * s, by + bh * 0.5f - 12 * s, 24 * s, avatar.name.c_str(), w - ux - 60 * s - 2 * ar, UI_TEXT);
-    ui.widgetIndex = widgetsEnd;
-
-    if (!app.message.empty()) uiText(w * 0.26f, h - 100 * s, 18 * s, app.message.c_str(), uiRGBA(255, 120, 100), UI_CENTER);
-    if (openAvatar) { avatarOpen(app.characterModel); app.screen = SCREEN_AVATAR; ui.focus = -1; }
-    if (openSettings) { app.settingsReturn = SCREEN_PICKER; app.screen = SCREEN_SETTINGS; ui.focus = -1; }
-}
+#include "browse.h"
 
 static void appAvatarEditor() {
     if (app.background.tex) {
@@ -683,20 +611,23 @@ static void appLoading() {
 // Load once the loading screen has been on screen for a frame.
 static void appDoLoading() {
     if (app.loadingFramesShown++ < 2) return;
-    const PlaceEntry &p = app.places[app.loadingPlace];
-    FILE *f = fopen(p.path.c_str(), "rb");
+    FILE *f = fopen(app.loadingPath.c_str(), "rb");
     Node *dm = f ? parseRBXL(f) : nullptr;
     if (f) fclose(f);
     if (!dm) {
-        app.message = "Couldn't load " + p.name;
+        app.message = "Couldn't load " + app.placeName;
+        if (app.online) netClose();
         app.screen = SCREEN_PICKER;
         return;
     }
     app.dataModel = dm;
-    libraryPlayed(p.name);
+    if (app.online) syncStart(dm);          // number the objects as the server does
+    gameRemote = app.online;
+    if (!app.online) libraryPlayed(app.placeName);
     app.playingPlace = app.loadingPlace;
-    app.thumbPending = true;
+    app.thumbPending = !app.online;
     app.thumbTimer = 0;
+    if (app.online) snprintf(gamePlayerName, sizeof(gamePlayerName), "%s", net.name.c_str());   // may be "Name2"
     gameInit(dm, app.characterModel);
     app.tool = 0;
     app.tapPending = false;
@@ -707,9 +638,17 @@ static void appDoLoading() {
     appApplySettings();
     app.message.clear();
     appEnterGame();
+    if (app.online) netReady(platformTime());
 }
 
 static void appLeavePlace() {
+    if (app.online) {
+        netClose();
+        onlineClearLooks();
+        syncStop();
+        avatarApply(app.characterModel);        // our own name again
+        app.online = false;
+    }
     gameUnload(app.dataModel);
     app.dataModel = nullptr;
     app.screen = SCREEN_PICKER;
@@ -775,7 +714,8 @@ static void appMenu() {
     if (uiButton(x, y, bw, bh, "Resume") || ui.keyPressed[UIKEY_BACK]) appEnterGame();
     y += gap;
     if (uiButton(x, y, bw, bh, "Reset character")) {
-        characterSpawn(gameWorld);
+        if (app.online) netSendReset();         // the server decides: die, then respawn
+        else characterSpawn(gameWorld);
         appEnterGame();
     }
     y += gap;
@@ -795,6 +735,7 @@ static void appHud() {
         ui.focus = 0;
         return;
     }
+    if (app.online) onlineHud((app.settings.showFps ? 40 : 10) * s);
     if (app.settings.showFps) {
         char t[32];
         snprintf(t, sizeof(t), "%.0f fps", app.fps);
@@ -825,11 +766,12 @@ static void appHud() {
         if (uiButton(bx, by, bw, bh, toolNames[t], app.tool == t, true)) {
             app.tool = app.tool == t ? 0 : t;
             gameHeldPart = nullptr;
+            net.selfFlags = 0;
         }
     }
     if (app.tool) {
         const char *hint = app.tool == TOOL_HAMMER ? "Tap a brick to break it" : app.tool == TOOL_CLONE ? "Tap a brick to copy it" :
-                           gameHeldPart ? "Tap where to put it" : "Tap a brick to pick it up";
+                           gameHeldPart || (net.selfFlags & NET_SELF_HOLDING) ? "Tap where to put it" : "Tap a brick to pick it up";
         uiText(w * 0.5f, ui.height - 78 * s, 18 * s, hint, UI_TEXT, UI_CENTER);
     }
 #endif
@@ -891,6 +833,26 @@ static void appFrame(float dt, int width, int height) {
 
     if (app.screen == SCREEN_LOADING) appDoLoading();
 
+    netPoll(now);
+    if (app.online && app.dataModel && net.stage != NET_PLAYING) {
+        std::string why = net.error.empty() ? "Disconnected" : net.error;
+        appLeavePlace();
+        app.message = why;
+        browse.online = true;
+    }
+    if (app.screen == SCREEN_CONNECTING && net.stage == NET_FAILED) {
+        app.message = net.error;
+        netClose();                     // the home screen connects again
+        app.screen = SCREEN_PICKER;
+    }
+    // The chosen server tells us its name
+    if (net.stage == NET_LOBBY && browse.direct.empty() && browse.server >= 0 &&
+        browse.servers[browse.server].name != net.serverName) {
+        browse.servers[browse.server].name = net.serverName;
+        browseSaveServers();
+    }
+    browsePictures();
+
     bool inPlace = app.dataModel && (app.screen == SCREEN_GAME || app.screen == SCREEN_MENU ||
                                      (app.screen == SCREEN_SETTINGS && app.settingsReturn == SCREEN_MENU));
     if (inPlace) {
@@ -915,8 +877,18 @@ static void appFrame(float dt, int width, int height) {
         bool jump = app.keys[KEY_JUMP] || app.jumpTouch || app.stickJump;
         app.dragYaw = app.dragPitch = 0;
         if (!playing) { moveX = moveZ = yaw = pitch = zoom = 0; jump = false; }
-        if (app.screen == SCREEN_GAME || app.screen == SCREEN_MENU)
-            gameUpdate(app.dataModel, moveX, moveZ, jump, yaw, pitch, zoom, playing ? dt : 0);
+        if (app.online && !syncApply()) netFail("The server sent a world this game can't read");
+        // Online the world never pauses: others are playing in it
+        if (app.screen == SCREEN_GAME || app.screen == SCREEN_MENU || app.online)
+            gameUpdate(app.dataModel, moveX, moveZ, jump, yaw, pitch, zoom, playing || app.online ? dt : 0);
+        if (app.online) {
+            bool dead = false;
+#ifdef OB_SCRIPTS
+            dead = gameHumanoid && gameHumanoid->health <= 0;
+#endif
+            onlineUpdate(app.characterModel, dead);
+            if (app.screen == SCREEN_GAME) onlineDrawNames(APP_FOV);
+        }
 #ifdef OB_SCRIPTS
         if (app.tapPending && playing && app.tool) {
             // The ray from the camera through the tapped pixel
@@ -924,7 +896,13 @@ static void appFrame(float dt, int width, int height) {
             V3 right = v3norm(v3cross(fwd, v3(0, 1, 0))), up = v3cross(right, fwd);
             float t = tanf(APP_FOV * 0.5f * (float)M_PI / 180.0f);
             float sx = (app.tapX / width * 2 - 1) * t * width / height, sy = (1 - app.tapY / height * 2) * t;
-            gameUseTool(app.tool, player.camEye, v3norm(v3add(fwd, v3add(v3mul(right, sx), v3mul(up, sy)))));
+            V3 dir = v3norm(v3add(fwd, v3add(v3mul(right, sx), v3mul(up, sy))));
+            if (app.online) {
+                float o[3] = {player.camEye.x, player.camEye.y, player.camEye.z}, d[3] = {dir.x, dir.y, dir.z};
+                netSendTool(app.tool, o, d);
+            } else {
+                gameUseTool(app.tool, player.camEye, dir);
+            }
         }
         app.tapPending = false;
 #endif
@@ -948,12 +926,17 @@ static void appFrame(float dt, int width, int height) {
     appBackground();
     uiBegin(width, height);
     switch (app.screen) {
-        case SCREEN_PICKER:   appPicker(); break;
+        case SCREEN_PICKER:   browseHome(); break;
+        case SCREEN_SERVERS:  browseServersScreen(); break;
+        case SCREEN_ADD_SERVER: browseAddScreen(); break;
+        case SCREEN_PLACE:    browsePlacePage(); break;
         case SCREEN_LOADING:  appLoading(); break;
         case SCREEN_SETTINGS: appSettings(); break;
         case SCREEN_AVATAR:   appAvatarEditor(); break;
+        case SCREEN_CONNECTING: appConnecting(); break;
         default: break;
     }
+    browse.lastY = ui.py;
     bool preview = app.screen == SCREEN_AVATAR;     // not on the frame the editor closes
     uiEnd();
     if (preview) avatarRenderPreview(width, height);

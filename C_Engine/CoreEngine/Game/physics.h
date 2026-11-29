@@ -26,7 +26,11 @@
 #include <algorithm>
 
 #define PHYS_GRAVITY        196.2f
-#ifdef OB_GLES
+#if defined(OB_SERVER)   // fewer, longer steps than the desktop: the server only needs to be as good as a client
+#define PHYS_STEP           (1.0f / 60.0f)
+#define PHYS_MAX_STEPS      8
+#define PHYS_ITERATIONS     8
+#elif defined(OB_GLES)
 // N900: a 600 MHz CPU. Fewer, larger steps and fewer solver passes.
 #define PHYS_STEP           (1.0f / 60.0f)
 #define PHYS_MAX_STEPS      2
@@ -205,6 +209,17 @@ static bool partsJoin(const Part *a, const Part *b) {
     return false;
 }
 
+// The axis-aligned box around a part (a little larger).
+static void partBounds(Part *p, float lo[3], float hi[3]) {
+    float c[3] = {p->cf.X, p->cf.Y, p->cf.Z}, e[3] = {0, 0, 0};
+    for (int k = 0; k < 3; k++) {
+        V3 a = partAxis(p, k);
+        float h = partHalf(p, k);
+        e[0] += fabsf(a.x) * h; e[1] += fabsf(a.y) * h; e[2] += fabsf(a.z) * h;
+    }
+    for (int i = 0; i < 3; i++) { lo[i] = c[i] - e[i] - 0.05f; hi[i] = c[i] + e[i] + 0.05f; }
+}
+
 // ---------------------------------------------------------------------------
 // Bodies
 
@@ -251,6 +266,13 @@ struct PhysicsWorld {
 };
 
 static PhysicsWorld physics;
+#define PHYS_FOLLOW_PARTS 24    // online handhelds: parts simulated at once
+// At most this many assemblies are simulated at once (0 = no limit); the rest
+// pause. Online they follow the server instead: carried along at the velocity
+// it last sent, with no collisions.
+static int physicsMaxAwake = PHYS_MAX_AWAKE;
+static bool physicsFollow = false;
+static double physicsSeconds = 0;       // time spent, for OB_PROFILE
 static V3 physicsFocus = {0, 0, 0};     // the player: bodies near it are simulated
 
 static inline bool bodyIdle(const Body &b) { return b.asleep || b.frozen; }
@@ -646,9 +668,9 @@ static void physicsSolve(float dt) {
 static void physicsIntegrate(float dt) {
     for (size_t i = 0; i < physics.bodies.size(); i++) {
         Body &b = physics.bodies[i];
-        if (b.removed || bodyIdle(b)) continue;
-        b.vel = v3mul(b.vel, 1.0f / (1.0f + PHYS_LIN_DAMPING * dt));
-        b.angVel = v3mul(b.angVel, 1.0f / (1.0f + PHYS_ANG_DAMPING * dt));
+        if (b.removed || b.asleep || (b.frozen && !physicsFollow)) continue;
+        if (!b.frozen) b.vel = v3mul(b.vel, 1.0f / (1.0f + PHYS_LIN_DAMPING * dt));
+        if (!b.frozen) b.angVel = v3mul(b.angVel, 1.0f / (1.0f + PHYS_ANG_DAMPING * dt));
         b.pos = v3add(b.pos, v3mul(b.vel, dt));
         // R += [w]x R dt
         V3 w = b.angVel;
@@ -660,6 +682,8 @@ static void physicsIntegrate(float dt) {
         for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) b.R.m[r][c] += dR.m[r][c] * dt;
         m3orthonormalize(b.R);
         bodyUpdateWorldInertia(b);
+
+        if (b.frozen) continue;     // following: the server says when it stops
 
         // Sleep when resting
         if (v3len(b.vel) < PHYS_SLEEP_SPEED && v3len(b.angVel) < PHYS_SLEEP_SPEED) {
@@ -701,7 +725,7 @@ static void physicsStep(float dt) {
             b.frozen = v3dot(d, d) > r * r;
         }
     }
-    if (PHYS_MAX_AWAKE > 0) {
+    if (physicsMaxAwake > 0) {
         // Falling maps (disasters) can wake hundreds of bodies: keep the nearest
         static std::vector<std::pair<float, int> > awake;
         awake.clear();
@@ -711,9 +735,19 @@ static void physicsStep(float dt) {
             V3 d = v3sub(b.pos, physicsFocus);
             awake.push_back(std::make_pair(v3dot(d, d) / (float)(b.parts.size() * b.parts.size()), (int)i));   // big assemblies first
         }
-        if ((int)awake.size() > PHYS_MAX_AWAKE) {
-            std::nth_element(awake.begin(), awake.begin() + PHYS_MAX_AWAKE, awake.end());
-            for (size_t i = PHYS_MAX_AWAKE; i < awake.size(); i++) physics.bodies[awake[i].second].frozen = true;
+        if (physicsFollow) {
+            // Online: large assemblies cost the most and the server has them anyway
+            std::sort(awake.begin(), awake.end());
+            int bodies = 0, parts = 0;
+            for (size_t i = 0; i < awake.size(); i++) {
+                Body &b = physics.bodies[awake[i].second];
+                int n = (int)b.parts.size();
+                if (bodies < physicsMaxAwake && parts + n <= PHYS_FOLLOW_PARTS) { bodies++; parts += n; }
+                else b.frozen = true;
+            }
+        } else if ((int)awake.size() > physicsMaxAwake) {
+            std::nth_element(awake.begin(), awake.begin() + physicsMaxAwake, awake.end());
+            for (size_t i = physicsMaxAwake; i < awake.size(); i++) physics.bodies[awake[i].second].frozen = true;
         }
     }
     for (size_t i = 0; i < physics.bodies.size(); i++) {
@@ -862,6 +896,7 @@ static void physicsRestructure(const std::vector<Part*> &all, const std::vector<
 // Advance by frame time dt with a fixed step.
 static void physicsUpdate(float dt) {
     if (physics.bodies.empty()) return;
+    double started = platformTime();
     physics.accumulator += dt;
     int steps = 0;
     while (physics.accumulator >= PHYS_STEP && steps < PHYS_MAX_STEPS) {
@@ -870,6 +905,7 @@ static void physicsUpdate(float dt) {
         steps++;
     }
     if (steps == PHYS_MAX_STEPS) physics.accumulator = 0;   // too slow: drop time rather than spiral
+    physicsSeconds += platformTime() - started;
 }
 
 // The character pushes a body: impulse j at world point p.

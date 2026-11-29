@@ -3,6 +3,43 @@
 Status: plan (November 2026). Replaces the server half of `PLAN-lua-and-server.md`.
 Scripting is in `LUA.md`; the game server builds on its change tracking.
 
+## 0. Agreed design (November 2026)
+
+These decisions replace anything below that disagrees with them.
+
+- **Anyone can play.** The live game server is **C++**, built from the engine. **PHP** handles
+  the slower things: accounts, friends, avatars, place downloads, the server list and offline
+  messages. PHP gives a joining player a short-lived signed ticket that the C++ server checks.
+- **Every device simulates the world** and receives periodic sync packets. One **source** at a
+  time is the reference:
+  - the source runs the place's Scripts and sends parts being created, destroyed or changed;
+  - each player always controls their own character and sends its movement 10-15 times a second.
+- **Choosing the source.** By default the server is the source. It sends moving parts about 5
+  times a second; its simulation runs at 30 steps a second (measured at under 5% of a PC core for
+  the test places when quiet, about 25% in a heavy disaster; `--sim-rate` lowers it). As a server setting (weak hosts, trusted
+  players), a client can be the source:
+  - choose by simulation speed and connection quality, not rendering FPS alone;
+  - a source must run without the handheld limit on moving assemblies;
+  - if every client is under 10 FPS, the server takes over;
+  - switch only when another source is clearly better for several seconds, or the current one
+    drops below 10 FPS or disconnects.
+- **Sync rate.** A faster source means fewer full syncs. A device that has drifted gets extra
+  corrections of its own. Clients smooth corrections instead of jumping.
+- **Cheating.** Reported FPS can be faked, so the server also measures each device's response
+  time. Acting on odd values is left for later.
+- **Transport:** TCP for what must arrive (joining, the place file, roster, chat, world events),
+  UDP on the same port for positions. This replaces the custom reliability layer in section 7.
+
+Build order:
+
+| Step | Work | State |
+|---|---|---|
+| 1 | Server, joining by address, players see each other move | built (`SERVER.md`) |
+| 2 | World events and physics sync, with the server as source | built (`SERVER.md`) |
+| 3 | Client sources and speed-based switching | |
+| 4 | PHP accounts, friends, avatars, places, tickets | places and instances: a C++ lobby for now (`SERVER.md`) |
+| 5 | UI: 2016-style top bar and player list, health, sounds, chat, pause menu, particles, GUI objects, touch zoom (in-game chat needs step 1 only) | |
+
 ## 1. What it has to do
 
 - **Accounts:**

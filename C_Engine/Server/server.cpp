@@ -1,0 +1,621 @@
+/*
+    LegacyBLOX game server.
+
+    Usage: openblox-server [options] folder | place.rbxl ...
+        --name TEXT       what players see the server called
+        --port N          TCP and UDP port (default 53640); a lobby's instances
+                          use the ports after it
+        --max-players N   per server, default 12
+        --max-instances N a lobby runs at most this many servers (default 8)
+        --empty-close N   a lobby closes a server left empty this many seconds (60)
+        --bind ADDRESS    listen on one address only (default: all)
+        --sync-rate N     times a second the moving parts are sent (default 5)
+        --sim-rate N      times a second the world is simulated (default 30)
+
+    Players join by address. The server gives them the place file, runs the
+    place (physics and Scripts), and keeps every game's world in step with its
+    own. Each device moves its own character. There are no accounts: anyone who
+    can reach the port can join.
+*/
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <strings.h>
+#include <unistd.h>
+
+#define OB_SERVER 1
+#define OB_SCRIPTS 1
+
+// What the engine expects from the program it is part of
+float camera_x = 0, camera_y = 0, camera_z = 0;
+float maxPartDist = 256;
+static bool quietEngine = false;
+void print_message(const char *text, ...) {
+    if (quietEngine) return;
+    va_list ap;
+    va_start(ap, text);
+    vprintf(text, ap);
+    va_end(ap);
+    fflush(stdout);
+}
+static double platformTime() {
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    return tv.tv_sec + tv.tv_usec / 1e6;
+}
+
+#include "sim.h"
+
+void render_cf(CFrame, vec3, int, float, int) {}      // nothing is drawn
+void levelLoaderMenu(Node **, Node **, int, char **) {}
+
+#define MAX_CONNECTIONS   64
+#define MAX_PER_ADDRESS   8
+#define HELLO_TIMEOUT     10.0
+#define LOADING_TIMEOUT   180.0     // old phones take a while to load a large place
+#define PLAYING_TIMEOUT   15.0
+#define OUT_LIMIT         (16 * 1024 * 1024)   // a large world's changes, queued for a slow device
+#define CHANGE_RATE       10                     // times a second objects are checked for changes
+
+static double now() { return platformTime(); }
+
+static void logLine(const char *fmt, const char *a = "", const char *b = "") {
+    char when[32];
+    time_t t = time(nullptr);
+    strftime(when, sizeof(when), "%H:%M:%S", localtime(&t));
+    printf("%s  ", when);
+    printf(fmt, a, b);
+    printf("\n");
+    fflush(stdout);
+}
+
+enum ClientStage { STAGE_HELLO, STAGE_LOADING, STAGE_PLAYING };
+
+struct Client {
+    int fd = -1;
+    ClientStage stage = STAGE_HELLO;
+    in_addr address;
+    std::vector<unsigned char> in, out;
+    size_t placeSent = 0;           // place bytes queued so far
+    bool sendingPlace = false, placeAsked = false;
+    double connected = 0, heard = 0, nextPing = 0;
+    float ping = -1;                // seconds, smoothed
+
+    int id = 0;
+    uint64_t token = 0;
+    std::string name, face;
+    int colors[NET_COLORS];
+
+    bool hasUdp = false, hasState = false;
+    sockaddr_in udp;
+    uint32_t stateSeq = 0;
+    NetCharState state;
+
+    const char *drop = nullptr;     // why this client is being removed
+};
+
+static std::vector<Client*> clients;
+static std::vector<unsigned char> place;
+static std::string placeName;
+static uint64_t placeHash;
+static int maxPlayers = 12;
+static int randomFd = -1;
+static volatile sig_atomic_t stopping = 0;
+
+static void onSignal(int) { stopping = 1; }
+
+static void setNonBlocking(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK); }
+
+static void send(Client *c, int type, const NetWriter &w) { netFrame(c->out, type, w); }
+
+static void writeJoin(NetWriter &w, const Client *c) {
+    w.u8(c->id);
+    w.str(c->name);
+    for (int i = 0; i < NET_COLORS; i++) w.u16(c->colors[i]);
+    w.str(c->face);
+}
+
+static void reject(Client *c, const char *why) {
+    NetWriter w;
+    w.str(why);
+    send(c, NET_REJECT, w);
+    c->drop = why;
+}
+
+static void handleHello(Client *c, NetReader &r) {
+    uint32_t magic = r.u32();
+    unsigned version = r.u16();
+    if (!r.ok || magic != NET_MAGIC) { c->drop = "not a LegacyBLOX client"; return; }
+    if (version != NET_VERSION) { reject(c, "The server runs a different version"); return; }
+    std::string name = netCleanName(r.str());
+    for (int i = 0; i < NET_COLORS; i++) c->colors[i] = (int)r.u16();
+    c->face = netCleanFace(r.str());
+    if (!r.ok) { c->drop = "bad hello"; return; }
+
+    bool used[NET_MAX_PLAYERS + 1] = {false};
+    int count = 0;
+    for (size_t i = 0; i < clients.size(); i++)
+        if (clients[i]->id && !clients[i]->drop) { used[clients[i]->id] = true; count++; }
+    if (count >= maxPlayers) { reject(c, "The server is full"); return; }
+
+    // Names are unique: Player, Player2, ...
+    c->name = name;
+    for (int n = 2;; n++) {
+        bool taken = false;
+        for (size_t i = 0; i < clients.size(); i++)
+            if (clients[i] != c && clients[i]->id && !strcasecmp(clients[i]->name.c_str(), c->name.c_str())) taken = true;
+        if (!taken) break;
+        char suffix[16];
+        snprintf(suffix, sizeof(suffix), "%d", n);
+        c->name = name.substr(0, NET_NAME_MAX - strlen(suffix)) + suffix;
+    }
+    for (c->id = 1; used[c->id]; c->id++) {}
+    if (read(randomFd, &c->token, 8) != 8) { c->drop = "no random numbers"; return; }
+    c->stage = STAGE_LOADING;
+
+    NetWriter w;
+    w.u8(c->id);
+    w.u64(c->token);
+    w.str(c->name);
+    w.str(placeName);
+    w.u32((uint32_t)place.size());
+    w.u64(placeHash);
+    send(c, NET_WELCOME, w);
+    logLine("%s is joining from %s", c->name.c_str(), inet_ntoa(c->address));
+}
+
+static void broadcastWorld() {
+    std::vector<unsigned char> changes;
+    simChanges(changes);
+    if (changes.empty()) return;
+    for (size_t i = 0; i < clients.size(); i++)
+        if (clients[i]->stage == STAGE_PLAYING && !clients[i]->drop)
+            clients[i]->out.insert(clients[i]->out.end(), changes.begin(), changes.end());
+}
+
+static void handleReady(Client *c) {
+    // A character for the newcomer, everyone else up to date, then the whole
+    // difference from the place file for the newcomer.
+    simAddPlayer(c->id, c->name);
+    broadcastWorld();
+    c->stage = STAGE_PLAYING;
+    simSnapshot(c->out);
+    // Tell the newcomer who is here, and everyone about the newcomer.
+    for (size_t i = 0; i < clients.size(); i++) {
+        Client *o = clients[i];
+        if (o == c || o->stage != STAGE_PLAYING || o->drop) continue;
+        NetWriter there, joined;
+        writeJoin(there, o);
+        send(c, NET_JOIN, there);
+        writeJoin(joined, c);
+        send(o, NET_JOIN, joined);
+    }
+    logLine("%s is in the game", c->name.c_str());
+}
+
+static void handleFrame(Client *c, int type, const unsigned char *p, size_t n) {
+    NetReader r(p, n);
+    if (c->stage == STAGE_HELLO) {
+        if (type == NET_HELLO) handleHello(c, r);
+        else c->drop = "no hello";
+        return;
+    }
+    switch (type) {
+        case NET_WANT_PLACE:
+            if (c->stage == STAGE_LOADING && !c->placeAsked) c->placeAsked = c->sendingPlace = true;
+            break;
+        case NET_READY:
+            if (c->stage == STAGE_LOADING) handleReady(c);
+            break;
+        case NET_PONG: {
+            uint32_t sent = r.u32();
+            float rtt = (float)(((uint32_t)(uint64_t)(now() * 1000) - sent) / 1000.0);
+            if (r.ok && rtt >= 0 && rtt < 60) c->ping = c->ping < 0 ? rtt : c->ping * 0.8f + rtt * 0.2f;
+            break;
+        }
+        case NET_TOOL: {
+            int tool = r.u8();
+            float v[6];
+            for (int i = 0; i < 6; i++) v[i] = repFloat(r);
+            if (r.ok && c->stage == STAGE_PLAYING) simTool(c->id, tool, v3(v[0], v[1], v[2]), v3(v[3], v[4], v[5]));
+            break;
+        }
+        case NET_RESET:
+            if (c->stage == STAGE_PLAYING) simReset(c->id);
+            break;
+        default:
+            c->drop = "unknown message";
+    }
+}
+
+static void readClient(Client *c) {
+    unsigned char buf[4096];
+    for (int reads = 0; reads < 4; reads++) {
+        ssize_t n = recv(c->fd, buf, sizeof(buf), 0);
+        if (n == 0) { c->drop = "left"; break; }
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) c->drop = "connection lost";
+            break;
+        }
+        c->in.insert(c->in.end(), buf, buf + n);
+        c->heard = now();
+    }
+    size_t pos = 0;
+    int type;
+    const unsigned char *p;
+    size_t len;
+    while (c->drop == nullptr || !strcmp(c->drop, "left")) {
+        int got = netNextFrame(c->in, &pos, &type, &p, &len);
+        if (got < 0) { c->drop = "bad data"; break; }
+        if (!got) break;
+        handleFrame(c, type, p, len);
+    }
+    c->in.erase(c->in.begin(), c->in.begin() + pos);
+}
+
+static void writeClient(Client *c) {
+    // Feed the place file in as the connection takes it
+    while (c->sendingPlace && c->out.size() < 32 * 1024) {
+        size_t n = place.size() - c->placeSent;
+        if (n > NET_CHUNK) n = NET_CHUNK;
+        NetWriter w;
+        w.bytes(place.data() + c->placeSent, n);
+        send(c, NET_PLACE, w);
+        c->placeSent += n;
+        if (c->placeSent >= place.size()) c->sendingPlace = false;
+    }
+    if (c->out.empty()) return;
+    ssize_t n = ::send(c->fd, c->out.data(), c->out.size(), MSG_NOSIGNAL);
+    if (n > 0) {
+        c->out.erase(c->out.begin(), c->out.begin() + n);
+        c->heard = c->stage == STAGE_LOADING ? now() : c->heard;     // a slow download is not idle
+    } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        c->drop = "connection lost";
+    }
+}
+
+static void acceptClient(int listener) {
+    sockaddr_in from;
+    socklen_t len = sizeof(from);
+    int fd = accept(listener, (sockaddr *)&from, &len);
+    if (fd < 0) return;
+    int same = 0;
+    for (size_t i = 0; i < clients.size(); i++)
+        if (clients[i]->address.s_addr == from.sin_addr.s_addr) same++;
+    if (clients.size() >= MAX_CONNECTIONS || same >= MAX_PER_ADDRESS) { close(fd); return; }
+    setNonBlocking(fd);
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    Client *c = new Client;
+    c->fd = fd;
+    c->address = from.sin_addr;
+    c->connected = c->heard = now();
+    clients.push_back(c);
+}
+
+static void readUdp(int udp) {
+    unsigned char buf[256];
+    for (int i = 0; i < 256; i++) {
+        sockaddr_in from;
+        socklen_t len = sizeof(from);
+        ssize_t n = recvfrom(udp, buf, sizeof(buf), 0, (sockaddr *)&from, &len);
+        if (n < 0) return;
+        NetReader r(buf, n);
+        if (r.u8() != NET_STATE) continue;
+        uint64_t token = r.u64();
+        uint32_t seq = r.u32();
+        NetCharState s;
+        if (!netReadState(r, s)) continue;
+        for (size_t k = 0; k < clients.size(); k++) {
+            Client *c = clients[k];
+            // The secret token (given over TCP) says who this is. Not the address:
+            // some mobile networks send TCP and UDP from different ones.
+            if (c->stage == STAGE_HELLO || c->token != token) continue;
+            if (c->hasState && (int32_t)(seq - c->stateSeq) <= 0) break;        // late or repeated
+            c->udp = from;
+            c->hasUdp = c->hasState = true;
+            c->stateSeq = seq;
+            c->state = s;
+            c->heard = now();
+            if (c->stage == STAGE_PLAYING) simPlayerState(c->id, s);
+            break;
+        }
+    }
+}
+
+static void sendSnapshots(int udp, double start) {
+    for (size_t i = 0; i < clients.size(); i++) {
+        Client *to = clients[i];
+        if (to->stage != STAGE_PLAYING || !to->hasUdp) continue;
+        NetWriter w;
+        w.u8(NET_SNAPSHOT);
+        w.u32((uint32_t)((now() - start) * 1000));
+        w.u16(to->ping < 0 ? 0 : (unsigned)(to->ping * 1000));
+        size_t countAt = w.data.size();
+        w.u8(0);
+        int count = 0;
+        for (size_t k = 0; k < clients.size(); k++) {
+            Client *c = clients[k];
+            if (c == to || c->stage != STAGE_PLAYING || !c->hasState) continue;
+            w.u8(c->id);
+            netWriteState(w, c->state);
+            count++;
+        }
+        w.data[countAt] = (unsigned char)count;
+        sendto(udp, w.data.data(), w.data.size(), 0, (sockaddr *)&to->udp, sizeof(to->udp));
+    }
+}
+
+// Health, walk speed and being moved by a script, to the players concerned.
+static void sendSelf() {
+    for (size_t i = 0; i < clients.size(); i++) {
+        Client *c = clients[i];
+        SimPlayer *p = c->stage == STAGE_PLAYING && !c->drop ? simFindPlayer(c->id) : nullptr;
+        if (!p) continue;
+        if (p->selfDirty && p->humanoid) {
+            NetWriter w;
+            w.f32(p->humanoid->health); w.f32(p->humanoid->maxHealth); w.f32(p->humanoid->walkSpeed);
+            w.u8(p->held ? NET_SELF_HOLDING : 0);
+            send(c, NET_SELF, w);
+            p->selfDirty = false;
+        }
+        if (p->teleported) {
+            NetWriter w;
+            w.f32(p->teleportTo.x); w.f32(p->teleportTo.y); w.f32(p->teleportTo.z);
+            send(c, NET_TELEPORT, w);
+            p->teleported = false;
+        }
+    }
+}
+
+static void sendBodies(int udp, double start) {
+    static std::vector<RepBody> bodies;
+    simBodies(bodies);
+    const size_t each = 32;         // keeps a packet under a safe size
+    for (size_t at = 0; at < bodies.size(); at += each) {
+        size_t n = bodies.size() - at < each ? bodies.size() - at : each;
+        NetWriter w;
+        w.u8(NET_BODIES);
+        w.u32((uint32_t)((now() - start) * 1000));
+        w.u8((unsigned)n);
+        for (size_t i = 0; i < n; i++) repWriteBody(w, bodies[at + i]);
+        for (size_t i = 0; i < clients.size(); i++) {
+            Client *c = clients[i];
+            if (c->stage == STAGE_PLAYING && c->hasUdp)
+                sendto(udp, w.data.data(), w.data.size(), 0, (sockaddr *)&c->udp, sizeof(c->udp));
+        }
+    }
+}
+
+static void removeDropped() {
+    for (size_t i = 0; i < clients.size();) {
+        Client *c = clients[i];
+        if (!c->drop) { i++; continue; }
+        writeClient(c);                 // a last chance for a rejection to arrive
+        close(c->fd);
+        if (c->id) logLine("%s: %s", c->name.c_str(), c->drop);
+        clients.erase(clients.begin() + i);
+        if (c->stage == STAGE_PLAYING) {
+            simRemovePlayer(c->id);
+            NetWriter w;
+            w.u8(c->id);
+            for (size_t k = 0; k < clients.size(); k++)
+                if (clients[k]->stage == STAGE_PLAYING) send(clients[k], NET_LEAVE, w);
+        }
+        delete c;
+    }
+}
+
+#include "lobby.h"
+
+static bool loadPlace(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "Can't open %s\n", path); return false; }
+    unsigned char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && place.size() <= NET_MAX_PLACE) place.insert(place.end(), buf, buf + n);
+    fclose(f);
+    if (place.size() > NET_MAX_PLACE) { fprintf(stderr, "%s is over %u MB\n", path, NET_MAX_PLACE >> 20); return false; }
+    if (place.size() < 8 || memcmp(place.data(), "<roblox", 7) || place[7] == '!') {
+        fprintf(stderr, "%s is not an XML place file\n", path);
+        return false;
+    }
+    std::string name = path;
+    name = name.substr(name.find_last_of('/') + 1);
+    name = name.substr(0, name.rfind('.'));
+    placeName = netCleanText(name, 64);
+    if (placeName.empty()) placeName = "Place";
+    placeHash = netHash(place.data(), place.size());
+    return true;
+}
+
+static int usage() {
+    fprintf(stderr, "Usage: openblox-server [--name TEXT] [--port N] [--max-players N] [--max-instances N] [--empty-close SECONDS]\n"
+                    "                       [--bind ADDRESS] [--sync-rate N] [--sim-rate N] place.rbxl | folder ...\n");
+    return 2;
+}
+
+int main(int argc, char **argv) {
+    int port = NET_PORT, syncRate = 5, simRate = 30;
+    const char *bindTo = nullptr, *path = nullptr;
+    std::vector<const char*> paths;
+    bool instance = false;
+    const char *serverName = nullptr;
+    int maxInstances = 8;
+    double emptyClose = LOBBY_EMPTY_CLOSE;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--name") && i + 1 < argc) serverName = argv[++i];
+        else if (!strcmp(argv[i], "--max-players") && i + 1 < argc) maxPlayers = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--bind") && i + 1 < argc) bindTo = argv[++i];
+        else if (!strcmp(argv[i], "--sync-rate") && i + 1 < argc) syncRate = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--sim-rate") && i + 1 < argc) simRate = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--max-instances") && i + 1 < argc) maxInstances = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--empty-close") && i + 1 < argc) emptyClose = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--instance")) instance = true;       // started by a lobby
+        else if (argv[i][0] != '-') paths.push_back(argv[i]);
+        else return usage();
+    }
+    if (paths.empty() || port <= 0 || port > 65535 || maxPlayers < 1 || maxPlayers > NET_MAX_PLAYERS ||
+        syncRate < 1 || syncRate > 30 || simRate < 5 || simRate > 60 || maxInstances < 1 || maxInstances > 64) return usage();
+    DIR *folder = opendir(paths[0]);
+    bool lobby = !instance;                 // instances are started by the lobby
+    if (folder) closedir(folder);
+    if (!lobby) {
+        path = paths[0];
+        if (!loadPlace(path)) return 1;
+        srand((unsigned)(time(nullptr) ^ getpid()));
+        if (!simLoad(path)) { fprintf(stderr, "Can't load %s\n", path); return 1; }
+        randomFd = open("/dev/urandom", O_RDONLY);
+        if (randomFd < 0) { perror("/dev/urandom"); return 1; }
+    }
+
+    sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bindTo && inet_pton(AF_INET, bindTo, &addr.sin_addr) != 1) return usage();
+
+    int listener = socket(AF_INET, SOCK_STREAM, 0), udp = socket(AF_INET, SOCK_DGRAM, 0), one = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (listener < 0 || udp < 0 || bind(listener, (sockaddr *)&addr, sizeof(addr)) || listen(listener, 8) ||
+        (!lobby && bind(udp, (sockaddr *)&addr, sizeof(addr)))) {
+        perror("Can't listen");
+        return 1;
+    }
+    setNonBlocking(listener);
+    setNonBlocking(udp);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, onSignal);
+    signal(SIGTERM, onSignal);
+
+    if (lobby) {
+        close(udp);
+        static Lobby l;
+        for (size_t i = 0; i < paths.size(); i++) lobbyAddPlaces(l, paths[i]);
+        if (l.places.empty()) { fprintf(stderr, "No XML place files found\n"); return 1; }
+        l.port = port; l.maxPlayers = maxPlayers; l.maxInstances = maxInstances; l.emptyClose = emptyClose;
+        l.syncRate = syncRate; l.simRate = simRate; l.bind = bindTo; l.self = "/proc/self/exe";
+        if (serverName) l.name = netCleanText(serverName, 40);
+        char info[160];
+        snprintf(info, sizeof(info), "%d place%s on port %d, up to %d servers of %d players", (int)l.places.size(),
+                 l.places.size() == 1 ? "" : "s", port, maxInstances, maxPlayers);
+        logLine("Lobby: %s", info);
+        for (size_t i = 0; i < l.places.size(); i++) logLine("  %s", l.places[i].name.c_str());
+        return lobbyRun(l, listener);
+    }
+    // For the lobby that started us: ready, and later how many are playing
+    int reported = -1;
+    if (instance && write(LOBBY_REPORT_FD, "ready\n", 6) != 6) return 1;
+
+    char info[160];
+    snprintf(info, sizeof(info), "\"%s\" (%.1f MB) on port %d, up to %d players", placeName.c_str(),
+             place.size() / 1048576.0, port, maxPlayers);
+    logLine("Serving %s", info);
+
+    double start = now(), nextSnapshot = start, nextSim = start, nextChanges = start, nextBodies = start;
+    bool profile = getenv("OB_PROFILE") != nullptr;
+    double busy = 0, worst = 0, reportAt = start + 5;
+    int steps = 0;
+    while (!stopping) {
+        std::vector<pollfd> fds;
+        pollfd l = {listener, POLLIN, 0}, u = {udp, POLLIN, 0};
+        fds.push_back(l);
+        fds.push_back(u);
+        for (size_t i = 0; i < clients.size(); i++) {
+            pollfd p = {clients[i]->fd, (short)(POLLIN | ((clients[i]->out.empty() && !clients[i]->sendingPlace) ? 0 : POLLOUT)), 0};
+            fds.push_back(p);
+        }
+        double due = nextSnapshot < nextSim ? nextSnapshot : nextSim;
+        int wait = (int)((due - now()) * 1000);
+        if (poll(fds.data(), fds.size(), wait < 0 ? 0 : wait + 1) < 0 && errno != EINTR) break;
+
+        // Clients first: the list matches fds until someone new is accepted
+        for (size_t i = 0; i < clients.size(); i++) {
+            if (fds[i + 2].revents & (POLLIN | POLLERR | POLLHUP)) readClient(clients[i]);
+            if (!clients[i]->drop && (fds[i + 2].revents & POLLOUT)) writeClient(clients[i]);
+        }
+        if (fds[1].revents & POLLIN) readUdp(udp);
+        if (fds[0].revents & POLLIN) acceptClient(listener);
+
+        double t = now();
+        if (t >= nextSim) {
+            double work = now();
+            simStep(1.0f / simRate);
+            sendSelf();
+            if (t >= nextChanges) {
+                nextChanges += 1.0 / CHANGE_RATE;
+                if (nextChanges < t) nextChanges = t + 1.0 / CHANGE_RATE;
+                broadcastWorld();
+            }
+            if (t >= nextBodies) {
+                nextBodies += 1.0 / syncRate;
+                if (nextBodies < t) nextBodies = t + 1.0 / syncRate;
+                sendBodies(udp, start);
+            }
+            work = now() - work;
+            busy += work;
+            if (work > worst) worst = work;
+            steps++;
+            nextSim += 1.0 / simRate;
+            if (nextSim < now() - 0.25) nextSim = now();     // too slow: drop time rather than spiral
+        }
+        if (profile && t >= reportAt) {
+            printf("sim: %.1f steps/s, %.1f%% of a core, worst step %.1f ms, %d bodies awake, %d players\n",
+                   steps / 5.0, busy * 20, worst * 1000, physicsAwakeCount(), (int)simPlayers.size());
+            fflush(stdout);
+            busy = worst = 0;
+            steps = 0;
+            reportAt = t + 5;
+        }
+        if (t >= nextSnapshot) {
+            nextSnapshot += 1.0 / NET_SEND_RATE;
+            if (nextSnapshot < t) nextSnapshot = t + 1.0 / NET_SEND_RATE;
+            sendSnapshots(udp, start);
+        }
+        for (size_t i = 0; i < clients.size(); i++) {
+            Client *c = clients[i];
+            if (c->drop) continue;
+            double quiet = t - c->heard;
+            if (c->stage == STAGE_HELLO && t - c->connected > HELLO_TIMEOUT) c->drop = "no hello";
+            else if (c->stage == STAGE_LOADING && quiet > LOADING_TIMEOUT) c->drop = "timed out while loading";
+            else if (c->stage == STAGE_PLAYING && quiet > PLAYING_TIMEOUT) c->drop = "timed out";
+            else if (c->out.size() > OUT_LIMIT) c->drop = "not receiving";
+            else if (c->stage == STAGE_PLAYING && t >= c->nextPing) {
+                c->nextPing = t + 2;
+                NetWriter w;
+                w.u32((uint32_t)(uint64_t)(t * 1000));
+                send(c, NET_PING, w);
+            }
+        }
+        removeDropped();
+        if (instance) {
+            int players = 0;
+            for (size_t i = 0; i < clients.size(); i++) players += clients[i]->id != 0;
+            if (players != reported) {
+                char line[32];
+                int n = snprintf(line, sizeof(line), "players %d\n", players);
+                if (write(LOBBY_REPORT_FD, line, n) != n) break;        // the lobby is gone
+                reported = players;
+            }
+        }
+    }
+    logLine("Stopping");
+    for (size_t i = 0; i < clients.size(); i++) { close(clients[i]->fd); delete clients[i]; }
+    return 0;
+}

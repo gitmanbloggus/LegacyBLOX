@@ -38,7 +38,11 @@ extern "C" {
 #include <unordered_map>
 
 #define SCRIPT_MIN_WAIT     (1.0 / 30.0)    // wait() with no time: one 2007 heartbeat
+#ifdef OB_SERVER
+#define SCRIPT_TIME_BUDGET  0.015
+#else
 #define SCRIPT_TIME_BUDGET  0.004           // seconds of script time per frame before resuming waits next frame
+#endif
 
 // ---------------------------------------------------------------------------
 // State
@@ -1175,7 +1179,11 @@ static void scriptStart(ScriptNode *s) {
     lua_setfield(th, LUA_GLOBALSINDEX, "script");
 
     std::string chunk = "=" + std::string(s->parent ? s->parent->name : "") + "." + s->name;
-    if (luaL_loadbuffer(th, s->source.data(), s->source.size(), chunk.c_str())) {
+    // Source text only: precompiled Lua can break out of the interpreter, and
+    // places arrive from servers.
+    bool compiled = !s->source.empty() && s->source[0] == LUA_SIGNATURE[0];
+    if (compiled) lua_pushstring(th, "precompiled scripts are not run");
+    if (compiled || luaL_loadbuffer(th, s->source.data(), s->source.size(), chunk.c_str())) {
         scriptError(th, s->name);
     } else {
         scripts.scriptsRun++;

@@ -157,16 +157,6 @@ static bool isPlainOpaqueBox(Part *p) {
            v.size[0] == fabsf(p->scale.x) && v.size[1] == fabsf(p->scale.y) && v.size[2] == fabsf(p->scale.z);
 }
 
-static void partBounds(Part *p, float lo[3], float hi[3]) {
-    float c[3] = {p->cf.X, p->cf.Y, p->cf.Z}, e[3] = {0, 0, 0};
-    for (int k = 0; k < 3; k++) {
-        V3 a = partAxis(p, k);
-        float h = partHalf(p, k);
-        e[0] += fabsf(a.x) * h; e[1] += fabsf(a.y) * h; e[2] += fabsf(a.z) * h;
-    }
-    for (int i = 0; i < 3; i++) { lo[i] = c[i] - e[i] - 0.05f; hi[i] = c[i] + e[i] + 0.05f; }
-}
-
 static void occlusionCollect(Node *n) {
     Part *p = dynamic_cast<Part*>(n);
     if (p && isPlainOpaqueBox(p)) {

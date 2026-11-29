@@ -1,0 +1,210 @@
+/*
+    LegacyBLOX network protocol, shared by the game and the server.
+
+    TCP carries what must arrive: joining, the place file, who is in the game.
+    UDP, on the same port, carries character positions: only the newest matters.
+
+    TCP frames: u16 length of the payload, u8 type, payload. All numbers are
+    little-endian; strings are a u8 length and that many bytes.
+
+    client                              server
+      HELLO name, colours, face   -->
+                                  <--   WELCOME id, token, place name/size/hash
+      WANT_PLACE (if not cached)  -->
+                                  <--   PLACE chunks
+      READY (place loaded)        -->
+                                  <--   JOIN for everyone there (and to them)
+      UDP STATE                   -->
+                                  <--   UDP SNAPSHOT of everyone
+                                  <--   PING          (answered with PONG)
+                                  <--   WORLD         what differs from the place file, then changes
+                                  <--   UDP BODIES    where the moving parts are
+                                  <--   SELF, TELEPORT
+      TOOL, RESET                 -->
+
+    The server's port is a lobby: it answers HELLO with PLACES (again every few
+    seconds). VIEW and WANT_PICTURE ask about a place; PICK is answered with
+    REDIRECT to the port of an instance running it, which the game then joins as
+    above (starting one first if need be), or with SORRY.
+*/
+
+#ifndef _NET_PROTOCOL_H_
+#define _NET_PROTOCOL_H_
+
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+#include <string>
+#include <vector>
+
+#define NET_MAGIC        0x584C424Cu    // "LBLX"
+#define NET_VERSION      4
+#define NET_PORT         53640          // the classic Roblox port
+#define NET_MAX_PLAYERS  32
+#define NET_NAME_MAX     20
+#define NET_FACE_MAX     48
+#define NET_COLORS       6
+#define NET_MAX_PLACE    (32u * 1024 * 1024)
+#define NET_CHUNK        8192           // place file bytes per frame
+#define NET_MAX_FRAME    16384
+#define NET_MAX_PLACES   64             // listed by a lobby
+#define NET_MAX_PICTURE  (1024u * 1024)
+#define NET_MAX_DESCRIPTION 2000
+#define NET_MAX_LISTED_INSTANCES 64
+#define NET_ANY_INSTANCE 0              // PICK: the fullest with room
+#define NET_NEW_INSTANCE 0xFFFF         // PICK: start another
+#define NET_SEND_RATE    15             // character updates and snapshots per second
+
+enum NetMessage {
+    // client to server
+    NET_HELLO = 1, NET_WANT_PLACE, NET_READY, NET_PONG,
+    NET_TOOL,       // u8 tool, ray origin and direction (6 f32)
+    NET_RESET,      // reset my character
+    NET_PICK,       // u8 place, u16 instance: join it (lobby)
+    NET_VIEW,       // u8 place (255: none): send its DETAILS, and again as they change (lobby)
+    NET_WANT_PICTURE, // u8 place (lobby)
+    // server to client
+    NET_WELCOME = 32, NET_REJECT, NET_PLACE, NET_JOIN, NET_LEAVE, NET_PING,
+    NET_WORLD,      // changes to the world (replicate.h)
+    NET_SELF,       // my health, max health, walk speed (f32), u8 flags
+    NET_TELEPORT,   // a script moved me: feet position (3 f32)
+    NET_PLACES,     // server name, u8 count, then per place: name, u32 file time, u16 players,
+                    // u8 servers, u8 max players, u64 picture hash (0: none) (lobby)
+    NET_REDIRECT,   // u16 port: join the server there (lobby)
+    NET_DETAILS,    // u8 place, u16-length description, u8 count, then per instance:
+                    // u16 id, u16 number, u8 players, u8 flags (lobby)
+    NET_PICTURE,    // u8 place, u32 size, u32 offset, bytes (lobby)
+    NET_SORRY,      // why a PICK failed; the lobby connection stays (lobby)
+    // UDP
+    NET_STATE = 64, NET_SNAPSHOT, NET_BODIES,
+};
+
+struct NetWriter {
+    std::vector<unsigned char> data;
+    void u8(unsigned v) { data.push_back((unsigned char)v); }
+    void u16(unsigned v) { u8(v & 255); u8((v >> 8) & 255); }
+    void u32(uint32_t v) { u16(v & 65535); u16(v >> 16); }
+    void u64(uint64_t v) { u32((uint32_t)v); u32((uint32_t)(v >> 32)); }
+    void f32(float v) { uint32_t u; memcpy(&u, &v, 4); u32(u); }
+    void bytes(const void *p, size_t n) { const unsigned char *c = (const unsigned char *)p; data.insert(data.end(), c, c + n); }
+    void str(const std::string &s) { size_t n = s.size() > 255 ? 255 : s.size(); u8((unsigned)n); bytes(s.data(), n); }
+};
+
+// Reading past the end gives zeros and clears ok: check it once at the end.
+struct NetReader {
+    const unsigned char *p, *end;
+    bool ok = true;
+    NetReader(const void *d, size_t n) : p((const unsigned char *)d), end((const unsigned char *)d + n) {}
+    unsigned u8() { if (p >= end) { ok = false; return 0; } return *p++; }
+    unsigned u16() { unsigned a = u8(); return a | (u8() << 8); }
+    uint32_t u32() { uint32_t a = u16(); return a | ((uint32_t)u16() << 16); }
+    uint64_t u64() { uint64_t a = u32(); return a | ((uint64_t)u32() << 32); }
+    float f32() { uint32_t u = u32(); float v; memcpy(&v, &u, 4); return v; }
+    std::string str() {
+        size_t n = u8();
+        if ((size_t)(end - p) < n) { ok = false; p = end; return std::string(); }
+        std::string s((const char *)p, n);
+        p += n;
+        return s;
+    }
+    size_t left() const { return (size_t)(end - p); }
+};
+
+// Append one TCP frame to a send buffer.
+static void netFrame(std::vector<unsigned char> &out, int type, const NetWriter &w) {
+    out.push_back((unsigned char)(w.data.size() & 255));
+    out.push_back((unsigned char)(w.data.size() >> 8));
+    out.push_back((unsigned char)type);
+    out.insert(out.end(), w.data.begin(), w.data.end());
+}
+
+// Take the next whole frame from a receive buffer, starting at *pos.
+// Returns 1 with a frame, 0 if more bytes are needed, -1 if the data is bad.
+static int netNextFrame(const std::vector<unsigned char> &in, size_t *pos, int *type,
+                        const unsigned char **payload, size_t *len) {
+    if (in.size() - *pos < 3) return 0;
+    size_t n = in[*pos] | (in[*pos + 1] << 8);
+    if (n > NET_MAX_FRAME) return -1;
+    if (in.size() - *pos < 3 + n) return 0;
+    *type = in[*pos + 2];
+    *payload = in.data() + *pos + 3;
+    *len = n;
+    *pos += 3 + n;
+    return 1;
+}
+
+// ---- values from the other side are never trusted ------------------------------
+
+// Player names: letters, digits and _.
+static std::string netCleanName(const std::string &s) {
+    std::string r;
+    for (size_t i = 0; i < s.size() && r.size() < NET_NAME_MAX; i++) {
+        char c = s[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') r += c;
+    }
+    return r.empty() ? "Player" : r;
+}
+
+// A face is "classic", "none" or a plain file name: it becomes part of a path.
+static std::string netCleanFace(const std::string &s) {
+    if (s.empty() || s.size() > NET_FACE_MAX || s[0] == '.') return "classic";
+    for (size_t i = 0; i < s.size(); i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '_' || c == '-' || c == '.' || c == ' ')) return "classic";
+    }
+    return s;
+}
+
+// Text shown on screen (place names, reasons): printable characters only.
+static std::string netCleanText(const std::string &s, size_t max) {
+    std::string r;
+    for (size_t i = 0; i < s.size() && r.size() < max; i++)
+        if (s[i] >= 32 && s[i] < 127 && s[i] != '/' && s[i] != '\\') r += s[i];
+    return r;
+}
+
+// FNV-1a, to tell whether a cached place file is the server's (not a security check).
+static uint64_t netHash(const unsigned char *p, size_t n) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+// ---- a character, as sent over UDP ---------------------------------------------
+
+#define NET_FLAG_FORCEFIELD 1
+#define NET_FLAG_DEAD       2
+
+#define NET_SELF_HOLDING    1       // the move tool is holding a part
+#define NET_INSTANCE_STARTING 1
+
+struct NetCharState {
+    float x = 0, y = 0, z = 0;      // feet
+    float yaw = 0;                  // degrees
+    float walkPhase = 0, walkAmount = 0, airAmount = 0;
+    unsigned flags = 0;
+};
+
+static void netWriteState(NetWriter &w, const NetCharState &s) {
+    w.f32(s.x); w.f32(s.y); w.f32(s.z); w.f32(s.yaw);
+    w.f32(s.walkPhase); w.f32(s.walkAmount); w.f32(s.airAmount);
+    w.u8(s.flags);
+}
+
+// False if the data is short or holds impossible numbers.
+static bool netReadState(NetReader &r, NetCharState &s) {
+    s.x = r.f32(); s.y = r.f32(); s.z = r.f32(); s.yaw = r.f32();
+    s.walkPhase = r.f32(); s.walkAmount = r.f32(); s.airAmount = r.f32();
+    s.flags = r.u8();
+    const float v[7] = {s.x, s.y, s.z, s.yaw, s.walkPhase, s.walkAmount, s.airAmount};
+    for (int i = 0; i < 7; i++) {
+        uint32_t bits;
+        memcpy(&bits, &v[i], 4);
+        if ((bits & 0x7f800000u) == 0x7f800000u) return false;     // inf or NaN (works with -ffast-math)
+        if (v[i] > 1e6f || v[i] < -1e6f) return false;
+    }
+    return r.ok;
+}
+
+#endif // _NET_PROTOCOL_H_
