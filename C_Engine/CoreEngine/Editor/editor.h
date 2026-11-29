@@ -16,7 +16,7 @@
 #include "classes.h"
 
 enum EditorTool { EDIT_SELECT, EDIT_MOVE, EDIT_SIZE, EDIT_ROTATE };
-enum EditorPopup { POPUP_NONE, POPUP_COLOUR, POPUP_SURFACE, POPUP_INSERT, POPUP_LEAVE };
+enum EditorPopup { POPUP_NONE, POPUP_COLOUR, POPUP_SURFACE, POPUP_INSERT, POPUP_LEAVE, POPUP_BLOCKS };
 
 #define EDIT_TOOLBAR 52.0f      // at 600 lines
 #define EDIT_PANEL   270.0f
@@ -274,6 +274,8 @@ static void editorNudge(int axis, int way) {
     }
 }
 
+static void blocksOpen(Node *script);                 // blockui.h
+
 // A new object that isn't a part, inside the selected object (GUI objects go to
 // StarterGui unless something that holds them is selected).
 static void editorInsertObject(const char *type) {
@@ -297,6 +299,10 @@ static void editorInsertObject(const char *type) {
     editor.propScroll = 0;
     editor.dirty = true;
     editor.status.clear();
+    if (dynamic_cast<ScriptNode*>(n)) {
+        blocksOpen(n);
+        editor.popup = POPUP_BLOCKS;
+    }
 }
 
 // The direction into the world through a point of the screen.
@@ -478,6 +484,8 @@ static bool editorButton(float &x, float w, const char *label, bool on = false) 
     return tapped;
 }
 
+#include "blockui.h"
+
 static void editorExplorer(float x, float y, float w, float h) {
     float s = editorScale(), row = 30 * s;
     std::vector<std::pair<Node*, int> > rows;
@@ -527,7 +535,7 @@ static void editorProperties(float x, float y, float w, float h) {
     std::vector<EditorRow> rows;
     if (!p) editorRows(n, rows);
     ScriptNode *script = dynamic_cast<ScriptNode*>(n);
-    int count = p ? 9 : 2 + (int)rows.size() + (script ? 1 : 0);
+    int count = p ? 9 : 2 + (int)rows.size() + (script ? 2 : 0);
     browseScroll(x, y, w, h, count * row, editor.propScroll);
     float ry = y - editor.propScroll;
     int i = 0;
@@ -581,6 +589,12 @@ static void editorProperties(float x, float y, float w, float h) {
                 editor.dirty = true;
                 editor.status.clear();
             }
+        }
+        if (script && (at = line("Script")) >= 0 &&
+            uiButton(vx, at + 2 * s, vw, row - 4 * s, script->source.empty() || blockIsBlocks(script->source) ? "Edit blocks" : "View code", true) &&
+            editor.popup == POPUP_NONE) {
+            blocksOpen(n);
+            editor.popup = POPUP_BLOCKS;
         }
         if (script && (at = line("Lines")) >= 0) {
             snprintf(text, sizeof(text), "%d", script->source.empty() ? 0 :
@@ -638,8 +652,9 @@ static void editorPopups() {
         uiText(x + 12 * s, y + 208 * s, 17 * s, "Objects go inside what is selected", UI_TEXT_DIM);
         for (int i = 0; i < 10; i++)
             if (uiButton(x + 12 * s + (i % 4) * 124 * s, y + 236 * s + (i / 4) * 54 * s, 118 * s, 48 * s, editorObjectNames[i], false, true)) {
+                editor.popup = POPUP_NONE;
                 editorInsertObject(editorObjects[i]);
-                done = true;
+                return;
             }
     } else if (!p) {
         uiText(x + 12 * s, y + 12 * s, 22 * s, "Select a part first", UI_TEXT);
@@ -677,6 +692,13 @@ static void editorPopups() {
 // The whole editor interface. Returns 1 to leave, 2 to play-test.
 static int editorUi() {
     float s = editorScale(), w = (float)ui.width, h = (float)ui.height;
+    if (editor.popup == POPUP_BLOCKS) {
+        if (!blocksScreen()) {
+            appStopTyping();
+            editor.popup = POPUP_NONE;
+        }
+        return 0;
+    }
     float vx, vy, vw, vh;
     editorView(&vx, &vy, &vw, &vh);
     // While a GUI object is selected, the screen GUI as players will see it

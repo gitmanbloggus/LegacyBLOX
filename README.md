@@ -17,7 +17,8 @@ LegacyBLOX is a fan project. It is not made or endorsed by Roblox.
 - Runs place scripts with Lua 5.1.5 (a basic framework, see [docs/LUA.md](docs/LUA.md)).
 - Home screen with local and online places, saved servers, settings and touch controls.
 - A top bar with menu, chat and tools, health, a player list, and a pause menu.
-- LegacyBLOX Editor, an early place editor app for tablets of 7" and up ([docs/EDITOR.md](docs/EDITOR.md)).
+- LegacyBLOX Editor, an early place editor app for tablets of 7" and up, with block-based scripting
+  ([docs/EDITOR.md](docs/EDITOR.md)).
 - Accounts on each server, with profiles, friends and blocking; guests can play too
   ([docs/SERVER.md](docs/SERVER.md)).
 - Sound, chat, explosions, fire, smoke and sparkles, and characters that fall apart.

@@ -59,14 +59,32 @@ near the minimum. Smaller or weaker devices are told so when the app starts.
 - Save, and Play to try the saved place, returning to the editor afterwards.
 - Saving keeps every property and script in the file, including those the engine doesn't use.
 
+## Block scripts
+
+Insert a **Script** (it goes inside what is selected) and the block screen opens; **Edit blocks** in
+Properties opens it again. Categories and their blocks are on the left, the script on the right.
+
+- Drag a block across, or tap it to add it after the selected block. Drag blocks to reorder them;
+  drag one back to the left to delete it. Drag empty space to scroll.
+- Tap a white value to change it: a number or text, a colour, an object, or the next choice.
+- A script starts with **events**: when the game starts, when a player touches a part, when a
+  screen button is clicked, or every few seconds.
+- Other blocks cover waiting, repeating, chance and value tests; colour, transparency, copying and
+  removing; moving, gliding, turning, anchoring, pushing and breaking; the player's health, speed
+  and place; messages, sounds, explosions, values and printing.
+- **Code** shows the Lua the blocks become. Scripts written by hand can be read, or replaced with
+  blocks.
+
+A block script's `Source` holds the blocks in a comment followed by the Lua made from them
+(`CoreEngine/Editor/blocks.h`), so it saves, copies and runs like any other script.
+
 ## Next
 
 1. Drag handles for resize and rotate, and along one axis when moving (the buttons stay for precision), with a stylus in mind.
 2. Undo and redo.
 3. Multiple selection, grouping, and dragging parts in the Explorer.
 4. Publishing a place to a server under your account.
-5. **Block-based scripting** (no Lua editor): blocks that produce Lua, saved in the place beside
-   the blocks themselves; a read-only code view, editable later if wanted.
+5. More blocks, editing the code by hand, variables and moving several blocks at once.
 6. An assets download, required on first start, for the editor's icons, meshes and textures.
 
 ## Open questions

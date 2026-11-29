@@ -88,7 +88,8 @@ static std::string placeCurrent(Node *n, const std::string &name) {
     std::string other = placeOther(n, name);
     if (!other.empty()) return other;
     if (ScriptNode *s = dynamic_cast<ScriptNode*>(n))
-        if (name == "Source" && !n->raw) return placeProp("ProtectedString", name, placeText(s->source));
+        if (name == "Source" && (!n->raw || placeEdited.count(std::make_pair((const Node*)n, name))))
+            return placeProp("ProtectedString", name, placeText(s->source));
     return std::string();
 }
 
