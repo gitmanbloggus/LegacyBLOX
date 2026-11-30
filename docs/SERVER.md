@@ -26,6 +26,9 @@ Makefiles/build_server/legacyblox-server MyPlace.rbxl        # or just some file
 | `--web-bind ADDRESS` | where those are taken (default `127.0.0.1`) |
 | `--sync-rate N` | times a second moving parts are sent (default 5) |
 | `--sim-rate N` | times a second the world is simulated (default 30) |
+| `--threads N` | threads each instance uses for physics (default: one fewer than the cores, at most 4) |
+| `--device-physics` | let a faster signed-in player's device do the physics ([below](#device-physics)) |
+| `--web-requests` | let place scripts make web requests ([below](#web-requests-and-saved-data)) |
 
 Building it needs a C++ compiler (Linux) and the mbedTLS 3 source tarball (see the README).
 Accounts also need PHP 8 on the server:
@@ -130,6 +133,43 @@ LB_DATA=legacyblox-data php C_Engine/Server/php/admin.php ban NAME     # also un
 Back up the data folder. If you open a server to the public, the law may require more of you
 (for example about children): check before you do.
 
+## Physics on several cores
+
+Each instance is one process. Its physics shares the work of finding what touches what, and of
+resolving it, among `--threads` threads; scripts and networking stay on one. It helps when hundreds
+of parts are moving. On a Raspberry Pi 4, memory speed limits the gain: 1175 piled parts went from
+9.5 to 16 steps a second (30 wanted); a desktop PC held 30.
+
+## Device physics
+
+With `--device-physics`, an instance may hand its physics to a player's device (the **source**):
+
+- the game measures itself when it joins; the fastest player that is signed in, and clearly faster
+  than the server, is chosen;
+- the source simulates every loose part and sends back where they are, about 12 times a second; the
+  server takes those places and passes them on to everyone else at `--sync-rate`;
+- the server still runs the scripts, and tells the source what it did to parts (pushes, teleports,
+  explosions, new parts);
+- if the source goes quiet (its game is in the background, say), falls behind or leaves, the server
+  takes over again, and doesn't ask that device again for a minute.
+
+The server believes what the source says about where parts are, so a modified game could cheat:
+leave this off for players you don't trust. A source uses more battery and upload (up to about
+1 Mbit/s with hundreds of parts moving), and its parts reach other players a little later. A
+Raspberry Pi 4 is faster than most old phones and tablets, so with only those playing it keeps the
+physics.
+
+## Web requests and saved data
+
+With `--web-requests`, place scripts can fetch and send text over http and https (ports 80 and 443,
+64 KB answers, 60 a minute for each running place). Addresses on the server itself and private
+networks are refused. The requests come from your server's internet address, and anyone who can
+publish a place can make them.
+
+What scripts save for a signed-in player (`SaveNumber` and the like, or the editor's storage blocks)
+is kept in `Name.rbxl.saves/` beside the place, one file for each account, and is there on their
+next visit. Guests' data isn't kept.
+
 ## Publishing places
 
 Accounts you allow can send places from the editor straight to the server. There are two roles:
@@ -181,7 +221,7 @@ On a phone, large moving assemblies are not simulated while online: they follow 
 - No reporting or moderation tools in the game yet; guests can join and chat.
 - Join only servers you trust: their places run on your device. Scripts from a server are not run
   there, but the place loader has not been hardened against hostile files.
-- The server as source only: letting a fast player's device be the source (step 3) is not built.
+- A device doing the physics doesn't run the scripts: those stay on the server.
 
 ## Protocol
 

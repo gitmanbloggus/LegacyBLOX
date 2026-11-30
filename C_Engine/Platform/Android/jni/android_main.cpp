@@ -7,9 +7,10 @@
     Touches and keys are queued onto the same thread, so the engine is only
     ever used from one thread.
 
-    Files live on the SD card: <base>/content (the client content: textures,
-    sky, fonts) and places in <base> or <base>/places, with <base> =
-    /sdcard/legacyblox. Settings go to the app's private files folder.
+    Places live on the SD card, in <base> or <base>/places, with <base> =
+    /sdcard/legacyblox. The client content (textures, sky, fonts, sounds) is the
+    app's own if it was built with it (Content.java), else <base>/content.
+    Settings go to the app's private files folder.
 */
 
 #include <jni.h>
@@ -101,7 +102,8 @@ extern "C" {
 
 // First surface: set everything up. Later surfaces (after the app was paused,
 // which loses the GL context on Android 1.6): upload textures and the world again.
-JNIEXPORT void JNICALL Java_org_legacyblox_LegacyBlox_nativeSurfaceCreated(JNIEnv *env, jclass, jstring base, jstring files) {
+JNIEXPORT void JNICALL Java_org_legacyblox_LegacyBlox_nativeSurfaceCreated(JNIEnv *env, jclass, jstring base, jstring files,
+                                                                              jstring content) {
     if (started) {
         print_message("GL context recreated: uploading textures and the world again\n");
         gameReloadGL();
@@ -112,7 +114,7 @@ JNIEXPORT void JNICALL Java_org_legacyblox_LegacyBlox_nativeSurfaceCreated(JNIEn
     }
     std::string baseDir = jstr(env, base), filesDir = jstr(env, files);
     setenv("HOME", filesDir.c_str(), 1);
-    if (!getenv("OB_CONTENT")) setenv("OB_CONTENT", (baseDir + "/content").c_str(), 1);
+    if (!getenv("OB_CONTENT")) setenv("OB_CONTENT", jstr(env, content).c_str(), 1);
     print_message("LegacyBLOX: %s / %s\n", glGetString(GL_VENDOR), glGetString(GL_RENDERER));
 
     gameInitContent();

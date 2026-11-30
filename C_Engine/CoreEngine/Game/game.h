@@ -20,6 +20,9 @@
 #ifdef OB_SCRIPTS
 #include "../Script/script.h"
 #include "../Net/guiwire.h"
+#if !defined(OB_SERVER)
+#include "../Render/lights.h"
+#endif
 #endif
 
 static std::vector<Part*> gameMovingParts;
@@ -132,6 +135,9 @@ static void gameStartScripts(Node *dataModel, Node *characterModel);
 #define REMOTE_MAX_AWAKE 12     // handhelds online: the server's corrections carry the rest
 
 static void gameInit(Node *dataModel, Node *characterModel) {
+#if defined(OB_SCRIPTS) && !defined(OB_SERVER)
+    lightsForget();
+#endif
     physicsFollow = gameRemote;
     physicsMaxAwake = gameRemote && PHYS_MAX_AWAKE ? REMOTE_MAX_AWAKE : PHYS_MAX_AWAKE;
 #ifndef OB_SERVER
@@ -826,6 +832,9 @@ static void gameUpdate(Node *dataModel, float moveX, float moveZ, bool jumpHeld,
 static void gameRender() {
     float eye[3] = {player.camEye.x, player.camEye.y, player.camEye.z};
     gameApplyLights();
+#ifdef OB_SCRIPTS
+    lightsApply(gameWorld, player.camEye);
+#endif
     batchDrawOpaque(eye);
     drawPartsBatched(gameMovingParts);
 #ifdef OB_SCRIPTS
@@ -834,6 +843,9 @@ static void gameRender() {
     if (renderSky) skyDraw(eye);    // only where nothing opaque was drawn
     if (!gameHideCharacter) characterRender();
     if (gameDrawOthers) gameDrawOthers();
+#ifdef OB_SCRIPTS
+    lightsPools();
+#endif
     batchDrawTransparent();
     if (gameDrawEffects) gameDrawEffects();
 }

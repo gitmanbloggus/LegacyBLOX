@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <sys/stat.h>
 
 #include "../CoreEngine/mathHelper.h"
 #include "../CoreEngine/Node/nodes.h"
@@ -18,12 +19,15 @@
 #include "../CoreEngine/Net/replicate.h"
 #include "../CoreEngine/Net/guiwire.h"
 
+#include "source.h"
+
 // ---- players ---------------------------------------------------------------------
 
 struct SimPlayer {
     bool under = false;         // below the world
     int id = 0;
-    std::string name;
+    int user = 0;               // the account (0: a guest)
+    std::string name, saved;    // saved: their data as last written
     PlayerNode *player = nullptr;
     Node *model = nullptr;
     HumanoidNode *humanoid = nullptr;
@@ -98,7 +102,59 @@ static SimPlayer *simFindPlayer(int id) {
     return nullptr;
 }
 
-static void simAddPlayer(int id, const std::string &name) {
+// What scripts save for a signed-in player (SaveNumber and the like) is kept
+// in a file beside the place, so it is there on the next visit.
+static std::string simSaves;                    // the folder
+
+static std::string simSaveEscape(const std::string &s) {
+    std::string r;
+    for (size_t i = 0; i < s.size(); i++)
+        if (s[i] == '\\') r += "\\\\";
+        else if (s[i] == '\t') r += "\\t";
+        else if (s[i] == '\n') r += "\\n";
+        else r += s[i];
+    return r;
+}
+
+static std::string simSaveFile(int user) {
+    char name[32];
+    snprintf(name, sizeof(name), "/%d.txt", user);
+    return simSaves + name;
+}
+
+static void simLoadData(PlayerNode *p, int user) {
+    FILE *f = user && !simSaves.empty() ? fopen(simSaveFile(user).c_str(), "rb") : nullptr;
+    if (!f) return;
+    std::string key, part;
+    for (int c; (c = fgetc(f)) != EOF && p->data.size() < 64;) {
+        if (c == '\t') { key = part; part.clear(); }
+        else if (c == '\n') { if (!key.empty()) p->data[key] = part; key.clear(); part.clear(); }
+        else if (part.size() < 1100) {
+            if (c == '\\') {
+                c = fgetc(f);
+                c = c == 't' ? '\t' : c == 'n' ? '\n' : '\\';
+            }
+            part += (char)c;
+        }
+    }
+    fclose(f);
+}
+
+static void simSaveData(SimPlayer &p) {
+    if (!p.user || simSaves.empty() || !p.player) return;
+    std::string text;
+    for (std::map<std::string, std::string>::iterator it = p.player->data.begin(); it != p.player->data.end(); ++it)
+        text += simSaveEscape(it->first) + "\t" + simSaveEscape(it->second) + "\n";
+    if (text == p.saved) return;
+    mkdir(simSaves.c_str(), 0700);
+    std::string path = simSaveFile(p.user), beside = path + ".new";
+    FILE *f = fopen(beside.c_str(), "wb");
+    bool ok = f && fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (f) ok = fclose(f) == 0 && ok;
+    if (ok && !rename(beside.c_str(), path.c_str())) p.saved = text;
+}
+
+static void simAddPlayer(int id, const std::string &name, int user) {
     Node *players = scripts.players;
     SimPlayer *p = new SimPlayer;
     p->id = id;
@@ -118,6 +174,8 @@ static void simAddPlayer(int id, const std::string &name) {
         h->SetParent(pl);
     }
     p->player = pl;
+    p->user = user;
+    simLoadData(pl, user);
     simPlayers.push_back(p);
     simNewCharacter(*p);
     pl->SetParent(players);
@@ -143,6 +201,7 @@ static void simRemovePlayer(int id) {
     for (size_t i = 0; i < simPlayers.size(); i++) {
         if (simPlayers[i]->id != id) continue;
         SimPlayer *p = simPlayers[i];
+        simSaveData(*p);
         gameUnequip(p->player);
         simForgetCharacter(*p);
         setParent(p->player, nullptr);
@@ -222,7 +281,8 @@ static void simContacts(SimPlayer &p, V3 from, V3 to, float dt) {
                     limb.push_back(s == 0 ? 4 : 0);             // the left leg, else the torso
                 }
                 float into = v3dot(vel, n);
-                if (k == steps && shape.body >= 0 && into < -0.5f && depth > 0.15f)
+                // (the physics source's own device pushes what it walks into)
+                if (k == steps && shape.body >= 0 && into < -0.5f && depth > 0.15f && p.id != simSource.player)
                     physicsPush(shape.body, v3sub(c, v3mul(n, CHAR_SPHERE_RADIUS)), v3mul(n, into * CHAR_MASS * CHAR_PUSH * 0.5f));
             });
         }
@@ -233,6 +293,16 @@ static void simContacts(SimPlayer &p, V3 from, V3 to, float dt) {
             fireEvent(now[i], EV_TOUCHED, p.parts[limb[i]]);
     p.touching.swap(now);
 }
+
+struct SimTrack {
+    uint32_t id = 0;
+    bool world = false, pristineWorld = false;
+    Node *parent = nullptr, *pristineParent = nullptr;
+    uint64_t hash = 0, pristineHash = 0, joints = 0, pristineJoints = 0;
+    uint32_t seen = 0;
+};
+
+static std::unordered_map<Node*, SimTrack> simTracks;
 
 static double simLastStructure = -1e9;
 
@@ -311,20 +381,22 @@ static void simStep(float dt) {
 
     gameUpdateWalkers(dt);
     gameUpdateScriptedParts();
-    physicsUpdate(dt);
+    if (!simSource.player) { physicsUpdate(dt); return; }
+    simSourceDetect();
+    if (!simSource.arrived.empty()) {
+        // The assemblies, by the number any of their parts goes by
+        std::unordered_map<uint32_t, std::pair<int, int> > where;
+        for (size_t i = 0; i < physics.bodies.size(); i++)
+            for (size_t k = 0; k < physics.bodies[i].parts.size(); k++) {
+                std::unordered_map<Node*, SimTrack>::iterator it = simTracks.find(physics.bodies[i].parts[k].part);
+                if (it != simTracks.end()) where[it->second.id] = std::make_pair((int)i, (int)k);
+            }
+        simSourceApply(where);
+    }
 }
 
 // ---- what changed ----------------------------------------------------------------
 
-struct SimTrack {
-    uint32_t id = 0;
-    bool world = false, pristineWorld = false;
-    Node *parent = nullptr, *pristineParent = nullptr;
-    uint64_t hash = 0, pristineHash = 0, joints = 0, pristineJoints = 0;
-    uint32_t seen = 0;
-};
-
-static std::unordered_map<Node*, SimTrack> simTracks;
 static uint32_t simNextId = 1, simPass = 0;
 static Node *simDataModel = nullptr;
 
@@ -603,6 +675,7 @@ static bool simLoad(const char *path) {
     fclose(f);
     if (!dm) return false;
     simDataModel = dm;
+    simSaves = std::string(path) + ".saves";
     simNumber(dm);              // the same numbering every game does after loading
 
     // The world as the file has it: what a joining game starts from

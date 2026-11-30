@@ -204,7 +204,8 @@ static void blocksRows(std::vector<Block> &list, int parent, float x, float &y, 
 static UiColor blockColour(int kind, int alpha = 255) {
     static const unsigned char c[BG_COUNT][3] = {{196, 140, 20}, {200, 100, 30}, {120, 80, 190}, {50, 110, 200}, {40, 150, 90},
                                                  {170, 60, 100}, {30, 140, 150}, {190, 60, 50}, {215, 115, 0},
-                                                 {80, 90, 175}, {95, 135, 40}, {120, 105, 90}};
+                                                 {80, 90, 175}, {95, 135, 40}, {120, 105, 90}, {205, 70, 140},
+                                                 {85, 100, 115}};
     const unsigned char *k = c[blockKinds[kind].group];
     return uiRGBA(k[0], k[1], k[2], alpha);
 }
@@ -345,7 +346,8 @@ static void blocksTargets(Node *n, const std::string &path, int depth, int want,
         GuiNode *g = dynamic_cast<GuiNode*>(c);
         bool fits = want == 1 ? dynamic_cast<ValueNode*>(c) != nullptr :
                     want == 2 ? g && (g->kind == GUI_BUTTON || g->kind == GUI_IMAGEBUTTON) :
-                    dynamic_cast<Part*>(c) || !strcmp(c->type, "Model");
+                    want == 3 ? dynamic_cast<ScriptNode*>(c) != nullptr :
+                    dynamic_cast<Part*>(c) || !strcmp(c->type, "Model") || gameIsTool(c);
         size_t before = out.size();
         BlockTarget t = {at, c->name, depth};
         out.push_back(t);
@@ -489,13 +491,17 @@ static void blocksEditValue() {
     }
     // An object: the script's own parent, or anything found by its name
     const char *id = blockKinds[b->kind].id;
-    int want = strstr(id, "value") ? 1 : !strcmp(id, "clicked") ? 2 : 0;
+    int want = !strcmp(id, "setvalue") || !strcmp(id, "addvalue") || !strcmp(id, "ifvalue") ? 1 :
+               !strcmp(id, "clicked") ? 2 : !strcmp(id, "givescript") ? 3 : 0;
     std::vector<BlockTarget> targets;
-    static const char *const places[2] = {"Workspace", "StarterGui"};
-    for (int i = 0; i < 2; i++) {
+    static const char *const places[4] = {"Workspace", "ServerStorage", "StarterPack", "StarterGui"};
+    for (int i = 0; i < 4; i++) {
         Node *n = findChildOfType(editor.dataModel, places[i]);
-        if (!n || (want == 2) != (i == 1)) continue;
-        blocksTargets(n, places[i], 0, want, targets);
+        if (!n || (want == 2) != (i == 3)) continue;
+        // the place itself can be chosen too
+        BlockTarget root = {want == 2 ? std::string() : std::string(places[i]), places[i], 0};
+        targets.push_back(root);
+        blocksTargets(n, places[i], 1, want, targets);
     }
     Node *parent = blocks.node->parent;
     float side = fit.empty() ? 0 : 330 * s;

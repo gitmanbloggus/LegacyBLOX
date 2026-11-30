@@ -28,7 +28,7 @@
 #define REP_FRAME_FILL   12000      // start a new NET_WORLD frame past this size
 
 enum RepOp { REP_CREATE = 1, REP_UPDATE, REP_MOVE, REP_REMOVE, REP_JOINTS, REP_BODY };
-enum RepClass { REP_NODE = 1, REP_PART, REP_SPAWN, REP_DECAL, REP_MESH, REP_TEXT, REP_HUMANOID };
+enum RepClass { REP_NODE = 1, REP_PART, REP_SPAWN, REP_DECAL, REP_MESH, REP_TEXT, REP_HUMANOID, REP_LIGHT };
 
 // Write an object's properties. Returns where its CFrame is in the data (or -1):
 // the server leaves that out when comparing moving parts.
@@ -39,7 +39,9 @@ static int repWriteObject(NetWriter &w, Node *n) {
     Mesh *m = p || d ? nullptr : dynamic_cast<Mesh*>(n);
     TextNode *t = p || d || m ? nullptr : dynamic_cast<TextNode*>(n);
     HumanoidNode *h = p || d || m || t ? nullptr : dynamic_cast<HumanoidNode*>(n);
-    int cls = sp ? REP_SPAWN : p ? REP_PART : d ? REP_DECAL : m ? REP_MESH : t ? REP_TEXT : h ? REP_HUMANOID : REP_NODE;
+    LightNode *lamp = p || d || m || t || h ? nullptr : dynamic_cast<LightNode*>(n);
+    int cls = sp ? REP_SPAWN : p ? REP_PART : d ? REP_DECAL : m ? REP_MESH : t ? REP_TEXT : h ? REP_HUMANOID :
+              lamp ? REP_LIGHT : REP_NODE;
     w.u8(cls);
     w.str(n->name);
     w.str(n->type);
@@ -69,6 +71,11 @@ static int repWriteObject(NetWriter &w, Node *n) {
         w.str(t->text);             // at most 255 characters
     } else if (h) {
         w.f32(h->health); w.f32(h->maxHealth); w.f32(h->walkSpeed);
+    } else if (lamp) {
+        w.u8(lamp->kind);
+        for (int i = 0; i < 3; i++) w.f32(lamp->color[i]);
+        w.f32(lamp->brightness); w.f32(lamp->range); w.f32(lamp->angle);
+        w.u8(lamp->face); w.u8(lamp->enabled);
     }
     return cfAt;
 }
@@ -94,7 +101,7 @@ static std::string repCleanTexture(const std::string &s) {
 static Node *repReadObject(NetReader &r, Node *n) {
     int cls = r.u8();
     std::string name = r.str(), type = r.str();
-    if (!r.ok || cls < REP_NODE || cls > REP_HUMANOID) return nullptr;
+    if (!r.ok || cls < REP_NODE || cls > REP_LIGHT) return nullptr;
     bool fresh = !n;
     if (fresh) {
         switch (cls) {
@@ -104,6 +111,7 @@ static Node *repReadObject(NetReader &r, Node *n) {
             case REP_MESH:     n = new Mesh; break;
             case REP_TEXT:     n = new TextNode; break;
             case REP_HUMANOID: n = new HumanoidNode; break;
+            case REP_LIGHT:    n = new LightNode; break;
             default:           n = new Node; break;
         }
         n->parent = nullptr;
@@ -153,6 +161,14 @@ static Node *repReadObject(NetReader &r, Node *n) {
         HumanoidNode *h = dynamic_cast<HumanoidNode*>(n);
         if (!h) return nullptr;
         h->health = repFloat(r); h->maxHealth = repFloat(r); h->walkSpeed = repFloat(r);
+    } else if (cls == REP_LIGHT) {
+        LightNode *l = dynamic_cast<LightNode*>(n);
+        if (!l) return nullptr;
+        l->kind = r.u8() % 3;
+        for (int i = 0; i < 3; i++) l->color[i] = repFloat(r);
+        l->brightness = repFloat(r); l->range = repFloat(r); l->angle = repFloat(r);
+        l->face = r.u8() % 6;
+        l->enabled = r.u8() != 0;
     }
     if (!r.ok) { if (fresh) delete n; return nullptr; }
     return n;

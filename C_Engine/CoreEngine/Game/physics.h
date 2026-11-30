@@ -14,6 +14,9 @@
        other and the character (corner points against shapes), and are
        solved with sequential impulses. Resting bodies go to sleep. Bodies
        that fall below -500 are removed, as in Roblox.
+    4. With several threads (threadsUse), contacts are found for many bodies
+       at once, and the solver takes the touching pairs in groups ("colours")
+       in which no body appears twice, sharing each group out.
 */
 
 #ifndef _PHYSICS_H_
@@ -24,6 +27,8 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+
+#include "threads.h"
 
 #define PHYS_GRAVITY        196.2f
 #if defined(OB_SERVER)   // fewer, longer steps than the desktop: the server only needs to be as good as a client
@@ -255,6 +260,10 @@ struct Contact {
     V3 t1, t2;
     float bias;
     V3 surface;             // velocity of the static surface touched (conveyors)
+    // Worked out once a step: along the normal and the two tangents, the mass
+    // the contact feels and how a unit impulse spins each body
+    float mass[3];
+    V3 spinA[3], spinB[3];
 };
 
 struct PhysicsWorld {
@@ -266,6 +275,10 @@ struct PhysicsWorld {
 };
 
 static PhysicsWorld physics;
+// Loose parts further than this from physicsFocus pause (0: none do)
+static float physicsActiveRadius = PHYS_ACTIVE_RADIUS;
+static int physicsMaxSteps = PHYS_MAX_STEPS;    // in one frame, before time is dropped
+static double physicsRan = 0;                   // seconds simulated, ever
 #define PHYS_FOLLOW_PARTS 24    // online handhelds: parts simulated at once
 // At most this many assemblies are simulated at once (0 = no limit); the rest
 // pause. Online they follow the server instead: carried along at the velocity
@@ -522,8 +535,15 @@ static void physicsSyncParts() {
 }
 
 // Contacts for the shape pair being tested, reduced before they are kept.
-static Contact pairContacts[16];
-static int pairCount;
+// Each thread finding contacts has one.
+struct PairContacts {
+    Contact c[16];
+    int count = 0;
+    std::vector<Contact> *out = nullptr;
+    std::vector<int> nearby, stamp;
+    int stampNow = 0;
+};
+static PairContacts pairWork[THREADS_MOST];
 
 // How a static part's surface moves.
 static V3 physicsSurfaceVelocity(const Part *p) {
@@ -535,34 +555,34 @@ static V3 physicsSurfaceVelocity(const Part *p) {
     return v;
 }
 
-static void physicsAddContact(int a, int b, V3 p, V3 n, float depth, V3 surface) {
-    if (pairCount >= 16) return;
-    Contact &c = pairContacts[pairCount++];
+static void physicsAddContact(PairContacts &w, int a, int b, V3 p, V3 n, float depth, V3 surface) {
+    if (w.count >= 16) return;
+    Contact &c = w.c[w.count++];
     c.a = a; c.b = b; c.p = p; c.n = n; c.depth = depth;
     c.jn = c.jt1 = c.jt2 = 0;
     c.surface = surface;
 }
 
 // Keep the deepest point, then the points furthest from those already kept.
-static void physicsFlushPair() {
-    if (pairCount <= PHYS_PAIR_CONTACTS) {
-        for (int i = 0; i < pairCount; i++) physics.contacts.push_back(pairContacts[i]);
-        pairCount = 0;
+static void physicsFlushPair(PairContacts &w) {
+    if (w.count <= PHYS_PAIR_CONTACTS) {
+        for (int i = 0; i < w.count; i++) w.out->push_back(w.c[i]);
+        w.count = 0;
         return;
     }
     bool used[16] = {false};
     int kept[PHYS_PAIR_CONTACTS], nk = 0;
     int best = 0;
-    for (int i = 1; i < pairCount; i++) if (pairContacts[i].depth > pairContacts[best].depth) best = i;
+    for (int i = 1; i < w.count; i++) if (w.c[i].depth > w.c[best].depth) best = i;
     kept[nk++] = best; used[best] = true;
     while (nk < PHYS_PAIR_CONTACTS) {
         int pick = -1;
         float pickDist = 0.01f;
-        for (int i = 0; i < pairCount; i++) {
+        for (int i = 0; i < w.count; i++) {
             if (used[i]) continue;
             float dmin = 1e30f;
             for (int k = 0; k < nk; k++) {
-                V3 d = v3sub(pairContacts[i].p, pairContacts[kept[k]].p);
+                V3 d = v3sub(w.c[i].p, w.c[kept[k]].p);
                 dmin = fminf(dmin, v3dot(d, d));
             }
             if (dmin > pickDist) { pickDist = dmin; pick = i; }
@@ -570,62 +590,142 @@ static void physicsFlushPair() {
         if (pick < 0) break;
         kept[nk++] = pick; used[pick] = true;
     }
-    for (int k = 0; k < nk; k++) physics.contacts.push_back(pairContacts[kept[k]]);
-    pairCount = 0;
+    for (int k = 0; k < nk; k++) w.out->push_back(w.c[kept[k]]);
+    w.count = 0;
 }
 
 // Contacts between shape s (of body a) and other shape o (body o.body or static).
-static void physicsCollideShapes(int a, const CollideShape &s, const CollideShape &o) {
+static void physicsCollideShapes(PairContacts &w, int a, const CollideShape &s, const CollideShape &o) {
     if (s.lo[0] > o.hi[0] || o.lo[0] > s.hi[0] || s.lo[1] > o.hi[1] || o.lo[1] > s.hi[1] ||
         s.lo[2] > o.hi[2] || o.lo[2] > s.hi[2]) return;
     V3 n; float depth;
     V3 surface = o.body < 0 ? physicsSurfaceVelocity(o.part) : v3(0, 0, 0);
     if (s.kind == CK_SPHERE) {
         if (collideSphere(o, s.c, s.h[0], &n, &depth))
-            physicsAddContact(a, o.body, v3sub(s.c, v3mul(n, s.h[0] - depth * 0.5f)), n, depth, surface);
-        physicsFlushPair();
+            physicsAddContact(w, a, o.body, v3sub(s.c, v3mul(n, s.h[0] - depth * 0.5f)), n, depth, surface);
+        physicsFlushPair(w);
         return;
     }
     for (int i = 0; i < s.cornerCount; i++)
-        if (collideSphere(o, s.corners[i], 0.02f, &n, &depth)) physicsAddContact(a, o.body, s.corners[i], n, depth, surface);
+        if (collideSphere(o, s.corners[i], 0.02f, &n, &depth)) physicsAddContact(w, a, o.body, s.corners[i], n, depth, surface);
     // And the other shape's corners inside this one (a small post under a plank)
     for (int i = 0; i < o.cornerCount; i++)
-        if (collideSphere(s, o.corners[i], 0.02f, &n, &depth)) physicsAddContact(a, o.body, o.corners[i], v3mul(n, -1), depth, surface);
-    physicsFlushPair();
+        if (collideSphere(s, o.corners[i], 0.02f, &n, &depth)) physicsAddContact(w, a, o.body, o.corners[i], v3mul(n, -1), depth, surface);
+    physicsFlushPair(w);
+}
+
+// The pairs of bodies whose bounding spheres meet (one at least awake): for
+// body a, the later ones, in order, from other[first[a]] to other[first[a + 1]]
+static struct {
+    std::vector<std::pair<float, int> > along;      // start along the sweep axis, body
+    std::vector<std::pair<int, int> > pairs;
+    std::vector<int> first, other, fill;
+} physicsNear;
+
+// Sweeping along the axis the bodies are most spread out on, so that each is
+// only compared with those beside it.
+static void physicsFindNear() {
+    std::vector<Body> &bodies = physics.bodies;
+    int n = (int)bodies.size(), live = 0;
+    double sum[3] = {0, 0, 0}, squares[3] = {0, 0, 0};
+    for (int i = 0; i < n; i++) {
+        if (bodies[i].removed) continue;
+        const float *p = &bodies[i].pos.x;
+        for (int k = 0; k < 3; k++) { sum[k] += p[k]; squares[k] += (double)p[k] * p[k]; }
+        live++;
+    }
+    int axis = 0;
+    double widest = -1;
+    for (int k = 0; k < 3 && live; k++) {
+        double spread = squares[k] / live - (sum[k] / live) * (sum[k] / live);
+        if (spread > widest) { widest = spread; axis = k; }
+    }
+    physicsNear.along.clear();
+    for (int i = 0; i < n; i++)
+        if (!bodies[i].removed) physicsNear.along.push_back(std::make_pair((&bodies[i].pos.x)[axis] - bodies[i].bound, i));
+    std::sort(physicsNear.along.begin(), physicsNear.along.end());
+    physicsNear.pairs.clear();
+    physicsNear.first.assign(n + 1, 0);
+    for (size_t i = 0; i < physicsNear.along.size(); i++) {
+        int a = physicsNear.along[i].second;
+        const Body &A = bodies[a];
+        float end = (&A.pos.x)[axis] + A.bound;
+        bool idle = bodyIdle(A);
+        for (size_t j = i + 1; j < physicsNear.along.size() && physicsNear.along[j].first <= end; j++) {
+            int b = physicsNear.along[j].second;
+            const Body &B = bodies[b];
+            V3 d = v3sub(A.pos, B.pos);
+            float r = A.bound + B.bound;
+            if (v3dot(d, d) > r * r || (idle && bodyIdle(B))) continue;
+            physicsNear.pairs.push_back(a < b ? std::make_pair(a, b) : std::make_pair(b, a));
+            physicsNear.first[(a < b ? a : b) + 1]++;
+        }
+    }
+    for (int i = 0; i < n; i++) physicsNear.first[i + 1] += physicsNear.first[i];
+    physicsNear.other.resize(physicsNear.pairs.size());
+    physicsNear.fill.assign(physicsNear.first.begin(), physicsNear.first.end());
+    for (size_t k = 0; k < physicsNear.pairs.size(); k++)
+        physicsNear.other[physicsNear.fill[physicsNear.pairs[k].first]++] = physicsNear.pairs[k].second;
+    for (int i = 0; i < n; i++)
+        std::sort(physicsNear.other.begin() + physicsNear.first[i], physicsNear.other.begin() + physicsNear.first[i + 1]);
+}
+
+// The contacts of body ai: with the static world, and with the bodies after it.
+static void physicsBodyContacts(PairContacts &w, size_t ai) {
+    std::vector<CollideShape> &dyn = collideWorld.dynamic;
+    std::vector<Body> &bodies = physics.bodies;
+    Body &A = bodies[ai];
+    if (A.removed) return;
+
+    // Against the static world (awake bodies only)
+    if (!bodyIdle(A)) {
+        for (int i = 0; i < A.shapeCount; i++) {
+            const CollideShape &s = dyn[A.shapeFirst + i];
+            collideQueryWith(s.c, s.bound, w.nearby, w.stamp, w.stampNow);
+            for (size_t k = 0; k < w.nearby.size(); k++)
+                physicsCollideShapes(w, (int)ai, s, collideWorld.shapes[w.nearby[k]]);
+            for (size_t k = 0; k < collideWorld.scripted.size(); k++)       // parts scripts are moving
+                physicsCollideShapes(w, (int)ai, s, collideWorld.scripted[k]);
+        }
+    }
+    // Against other bodies
+    for (int k = physicsNear.first[ai]; k < physicsNear.first[ai + 1]; k++) {
+        int bi = physicsNear.other[k];
+        Body &B = bodies[bi];
+        for (int i = 0; i < A.shapeCount; i++)
+            for (int j = 0; j < B.shapeCount; j++)
+                physicsCollideShapes(w, (int)ai, dyn[A.shapeFirst + i], dyn[B.shapeFirst + j]);
+    }
+}
+
+#define PHYS_CHUNK 8        // bodies a thread takes at a time
+
+static std::vector<std::vector<Contact> > physicsFound;     // by chunk, so the order stays
+
+static void physicsContactJob(void *, int thread, int begin, int end) {
+    PairContacts &w = pairWork[thread];
+    for (int chunk = begin; chunk < end; chunk++) {
+        w.out = &physicsFound[chunk];
+        w.out->clear();
+        size_t last = (size_t)(chunk + 1) * PHYS_CHUNK;
+        if (last > physics.bodies.size()) last = physics.bodies.size();
+        for (size_t ai = (size_t)chunk * PHYS_CHUNK; ai < last; ai++) physicsBodyContacts(w, ai);
+    }
 }
 
 static void physicsFindContacts() {
     physics.contacts.clear();
-    static std::vector<int> scratch;
-    std::vector<CollideShape> &dyn = collideWorld.dynamic;
-    std::vector<Body> &bodies = physics.bodies;
-    for (size_t ai = 0; ai < bodies.size(); ai++) {
-        Body &A = bodies[ai];
-        if (A.removed) continue;
-
-        // Against the static world (awake bodies only)
-        if (!bodyIdle(A)) {
-            for (int i = 0; i < A.shapeCount; i++) {
-                const CollideShape &s = dyn[A.shapeFirst + i];
-                collideQuery(s.c, s.bound, scratch);
-                for (size_t k = 0; k < scratch.size(); k++)
-                    physicsCollideShapes((int)ai, s, collideWorld.shapes[scratch[k]]);
-                for (size_t k = 0; k < collideWorld.scripted.size(); k++)       // parts scripts are moving
-                    physicsCollideShapes((int)ai, s, collideWorld.scripted[k]);
-            }
-        }
-        // Against other bodies: whole-body bounding spheres first
-        for (size_t bi = ai + 1; bi < bodies.size(); bi++) {
-            Body &B = bodies[bi];
-            if (B.removed || (bodyIdle(A) && bodyIdle(B))) continue;
-            V3 d = v3sub(A.pos, B.pos);
-            float r = A.bound + B.bound;
-            if (v3dot(d, d) > r * r) continue;
-            for (int i = 0; i < A.shapeCount; i++)
-                for (int j = 0; j < B.shapeCount; j++)
-                    physicsCollideShapes((int)ai, dyn[A.shapeFirst + i], dyn[B.shapeFirst + j]);
-        }
+    physicsFindNear();
+    if (threadsCount() <= 1 || physics.bodies.size() < PHYS_CHUNK * 4) {
+        pairWork[0].out = &physics.contacts;
+        for (size_t ai = 0; ai < physics.bodies.size(); ai++) physicsBodyContacts(pairWork[0], ai);
+        return;
     }
+    int chunks = (int)((physics.bodies.size() + PHYS_CHUNK - 1) / PHYS_CHUNK);
+    if ((int)physicsFound.size() < chunks) physicsFound.resize(chunks);
+    threadsFor(chunks, 1, physicsContactJob, nullptr);
+    for (int i = 0; i < chunks; i++)
+        physics.contacts.insert(physics.contacts.end(), physicsFound[i].begin(), physicsFound[i].end());
 }
 
 static inline V3 bodyPointVel(const Body &b, V3 r) { return v3add(b.vel, v3cross(b.angVel, r)); }
@@ -635,21 +735,12 @@ static void bodyApplyImpulse(Body &b, V3 r, V3 j) {
     b.angVel = v3add(b.angVel, m3mul(b.invInertiaWorld, v3cross(r, j)));
 }
 
-static float contactMass(const Body *A, const Body *B, V3 ra, V3 rb, V3 n) {
-    float k = 0;
-    if (A) k += A->invMass + v3dot(n, v3cross(m3mul(A->invInertiaWorld, v3cross(ra, n)), ra));
-    if (B) k += B->invMass + v3dot(n, v3cross(m3mul(B->invInertiaWorld, v3cross(rb, n)), rb));
-    return k > 1e-9f ? 1.0f / k : 0;
-}
-
-static void physicsSolve(float dt) {
-    std::vector<Contact> &cs = physics.contacts;
-    for (size_t i = 0; i < cs.size(); i++) {
-        Contact &c = cs[i];
+// The bias, tangents, masses and spins of contacts begin..end
+static void physicsPrepare(float dt, int begin, int end) {
+    for (int i = begin; i < end; i++) {
+        Contact &c = physics.contacts[i];
         Body *A = &physics.bodies[c.a];
         Body *B = c.b >= 0 ? &physics.bodies[c.b] : nullptr;
-        if (B && B->asleep && !B->frozen && !bodyIdle(*A) && bodyMovingFast(*A)) { B->asleep = false; B->sleepTimer = 0; }
-        if (A->asleep && !A->frozen && B && !bodyIdle(*B) && bodyMovingFast(*B)) { A->asleep = false; A->sleepTimer = 0; }
         V3 ra = v3sub(c.p, A->pos), rb = B ? v3sub(c.p, B->pos) : v3(0, 0, 0);
         V3 rel = v3sub(bodyPointVel(*A, ra), B ? bodyPointVel(*B, rb) : v3(0, 0, 0));
         float vn = v3dot(rel, c.n);
@@ -658,44 +749,189 @@ static void physicsSolve(float dt) {
         V3 helper = fabsf(c.n.y) < 0.9f ? v3(0, 1, 0) : v3(1, 0, 0);
         c.t1 = v3norm(v3cross(c.n, helper));
         c.t2 = v3cross(c.n, c.t1);
-    }
-
-    for (int it = 0; it < PHYS_ITERATIONS; it++) {
-        for (size_t i = 0; i < cs.size(); i++) {
-            Contact &c = cs[i];
-            Body *A = &physics.bodies[c.a];
-            Body *B = c.b >= 0 ? &physics.bodies[c.b] : nullptr;
-            if (bodyIdle(*A) && (!B || bodyIdle(*B))) continue;
-            V3 ra = v3sub(c.p, A->pos), rb = B ? v3sub(c.p, B->pos) : v3(0, 0, 0);
-
-            // Normal
-            V3 rel = v3sub(bodyPointVel(*A, ra), B ? bodyPointVel(*B, rb) : v3(0, 0, 0));
-            float vn = v3dot(rel, c.n);
-            float dj = contactMass(A, B, ra, rb, c.n) * (c.bias - vn);
-            float old = c.jn;
-            c.jn = fmaxf(old + dj, 0.0f);
-            dj = c.jn - old;
-            V3 J = v3mul(c.n, dj);
-            bodyApplyImpulse(*A, ra, J);
-            if (B) bodyApplyImpulse(*B, rb, v3mul(J, -1));
-
-            // Friction (two tangents, clamped by the normal impulse)
-            for (int t = 0; t < 2; t++) {
-                V3 tn = t ? c.t2 : c.t1;
-                float &acc = t ? c.jt2 : c.jt1;
-                rel = v3sub(bodyPointVel(*A, ra), B ? bodyPointVel(*B, rb) : v3(0, 0, 0));
-                float vt = v3dot(v3sub(rel, c.surface), tn);
-                float djt = -contactMass(A, B, ra, rb, tn) * vt;
-                float maxF = PHYS_FRICTION * c.jn;
-                float o2 = acc;
-                acc = fmaxf(-maxF, fminf(o2 + djt, maxF));
-                djt = acc - o2;
-                V3 Jt = v3mul(tn, djt);
-                bodyApplyImpulse(*A, ra, Jt);
-                if (B) bodyApplyImpulse(*B, rb, v3mul(Jt, -1));
+        for (int d = 0; d < 3; d++) {
+            V3 n = d == 0 ? c.n : d == 1 ? c.t1 : c.t2;
+            c.spinA[d] = m3mul(A->invInertiaWorld, v3cross(ra, n));
+            float k = A->invMass + v3dot(n, v3cross(c.spinA[d], ra));
+            if (B) {
+                c.spinB[d] = m3mul(B->invInertiaWorld, v3cross(rb, n));
+                k += B->invMass + v3dot(n, v3cross(c.spinB[d], rb));
             }
+            c.mass[d] = k > 1e-9f ? 1.0f / k : 0;
         }
     }
+}
+
+// One pass over one contact: the normal impulse, then friction.
+static inline void physicsSolveContact(Contact &c) {
+    Body *A = &physics.bodies[c.a];
+    Body *B = c.b >= 0 ? &physics.bodies[c.b] : nullptr;
+    if (bodyIdle(*A) && (!B || bodyIdle(*B))) return;
+    V3 ra = v3sub(c.p, A->pos), rb = B ? v3sub(c.p, B->pos) : v3(0, 0, 0);
+    for (int d = 0; d < 3; d++) {
+        V3 n = d == 0 ? c.n : d == 1 ? c.t1 : c.t2;
+        V3 rel = v3sub(bodyPointVel(*A, ra), B ? bodyPointVel(*B, rb) : v3(0, 0, 0));
+        float j;
+        if (d == 0) {               // Normal
+            j = c.mass[0] * (c.bias - v3dot(rel, n));
+            float old = c.jn;
+            c.jn = fmaxf(old + j, 0.0f);
+            j = c.jn - old;
+        } else {                    // Friction (two tangents, clamped by the normal impulse)
+            float &acc = d == 1 ? c.jt1 : c.jt2;
+            j = -c.mass[d] * v3dot(v3sub(rel, c.surface), n);
+            float maxF = PHYS_FRICTION * c.jn, old = acc;
+            acc = fmaxf(-maxF, fminf(old + j, maxF));
+            j = acc - old;
+        }
+        A->vel = v3add(A->vel, v3mul(n, j * A->invMass));
+        A->angVel = v3add(A->angVel, v3mul(c.spinA[d], j));
+        if (B) {
+            B->vel = v3sub(B->vel, v3mul(n, j * B->invMass));
+            B->angVel = v3sub(B->angVel, v3mul(c.spinB[d], j));
+        }
+    }
+}
+
+#define PHYS_COLOURS      64        // the last is for pairs no other colour takes: solved in turn
+#define PHYS_SHARE_FROM   256       // contacts, below which threads aren't worth waking
+
+// The touching pairs (runs of contacts), grouped so no body is twice in a group
+static struct {
+    std::vector<std::pair<int, int> > pairs[PHYS_COLOURS];      // first contact, count
+    std::vector<unsigned long long> used;                       // colours each body is in
+    std::vector<Contact> sorted;
+    std::vector<std::pair<int, std::pair<int, int> > > moves;   // new place, old run
+    float dt;
+} physicsColours;
+
+static void physicsMoveJob(void *, int, int begin, int end) {
+    for (int i = begin; i < end; i++) {
+        const std::pair<int, std::pair<int, int> > &m = physicsColours.moves[i];
+        for (int k = 0; k < m.second.second; k++) physicsColours.sorted[m.first + k] = physics.contacts[m.second.first + k];
+    }
+}
+
+static void physicsColour() {
+    std::vector<Contact> &cs = physics.contacts;
+    for (int k = 0; k < PHYS_COLOURS; k++) physicsColours.pairs[k].clear();
+    physicsColours.used.assign(physics.bodies.size(), 0);
+    for (int i = 0, n = (int)cs.size(); i < n;) {
+        int j = i + 1, a = cs[i].a, b = cs[i].b;
+        while (j < n && cs[j].a == a && cs[j].b == b) j++;
+        unsigned long long taken = physicsColours.used[a] | (b >= 0 ? physicsColours.used[b] : 0);
+        int colour = 0;
+        while (colour < PHYS_COLOURS - 1 && (taken >> colour & 1)) colour++;
+        if (colour < PHYS_COLOURS - 1) {
+            physicsColours.used[a] |= 1ull << colour;
+            if (b >= 0) physicsColours.used[b] |= 1ull << colour;
+        }
+        physicsColours.pairs[colour].push_back(std::make_pair(i, j - i));
+        i = j;
+    }
+    // Put each colour's contacts together in memory: read in turn, they come
+    // from the cache far better than hopping about
+    std::vector<std::pair<int, std::pair<int, int> > > &moves = physicsColours.moves;
+    moves.clear();
+    int at = 0;
+    for (int k = 0; k < PHYS_COLOURS; k++)
+        for (size_t p = 0; p < physicsColours.pairs[k].size(); p++) {
+            std::pair<int, int> &run = physicsColours.pairs[k][p];
+            moves.push_back(std::make_pair(at, run));
+            run.first = at;
+            at += run.second;
+        }
+    physicsColours.sorted.resize(cs.size());
+    threadsFor((int)moves.size(), 256, physicsMoveJob, nullptr);
+    cs.swap(physicsColours.sorted);
+}
+
+static void physicsSolvePairs(const std::vector<std::pair<int, int> > &list, int begin, int end) {
+    for (int k = begin; k < end; k++)
+        for (int i = list[k].first; i < list[k].first + list[k].second; i++) physicsSolveContact(physics.contacts[i]);
+}
+
+static void physicsSolveJob(void *list, int, int begin, int end) {
+    physicsSolvePairs(*(std::vector<std::pair<int, int> > *)list, begin, end);
+}
+
+static void physicsPrepareJob(void *, int, int begin, int end) { physicsPrepare(physicsColours.dt, begin, end); }
+
+static void physicsSolve(float dt) {
+    std::vector<Contact> &cs = physics.contacts;
+    // A fast body wakes what it hits
+    for (size_t i = 0; i < cs.size(); i++) {
+        Contact &c = cs[i];
+        Body *A = &physics.bodies[c.a];
+        Body *B = c.b >= 0 ? &physics.bodies[c.b] : nullptr;
+        if (B && B->asleep && !B->frozen && !bodyIdle(*A) && bodyMovingFast(*A)) { B->asleep = false; B->sleepTimer = 0; }
+        if (A->asleep && !A->frozen && B && !bodyIdle(*B) && bodyMovingFast(*B)) { A->asleep = false; A->sleepTimer = 0; }
+    }
+    if (threadsCount() <= 1 || cs.size() < PHYS_SHARE_FROM) {
+        physicsPrepare(dt, 0, (int)cs.size());
+        for (int it = 0; it < PHYS_ITERATIONS; it++)
+            for (size_t i = 0; i < cs.size(); i++) physicsSolveContact(cs[i]);
+        return;
+    }
+    physicsColours.dt = dt;
+    threadsFor((int)cs.size(), 128, physicsPrepareJob, nullptr);
+    physicsColour();
+    for (int it = 0; it < PHYS_ITERATIONS; it++) {
+        for (int k = 0; k < PHYS_COLOURS - 1; k++)
+            threadsFor((int)physicsColours.pairs[k].size(), 16, physicsSolveJob, &physicsColours.pairs[k]);
+        physicsSolvePairs(physicsColours.pairs[PHYS_COLOURS - 1], 0, (int)physicsColours.pairs[PHYS_COLOURS - 1].size());
+    }
+}
+
+#define PHYS_SWEEP_FROM     0.15f   // studs in a step: further than this, the way is checked
+#define PHYS_SWEEP_SINK     0.05f   // how far in a fast body is let, so that a contact is made
+
+// How much of this step's movement a fast body can make before a corner of it
+// runs into something solid (1: all of it). Without this a part moving, or
+// spinning, further in a step than a floor is thick ends up under it, or is
+// pushed out the wrong side.
+static float physicsSweep(const Body &b, float dt) {
+    if (b.shapeCount <= 0 || (v3len(b.vel) + v3len(b.angVel) * b.bound) * dt < PHYS_SWEEP_FROM) return 1;
+    static std::vector<int> nearby;
+    float fraction = 1;
+    for (int i = 0; i < b.shapeCount; i++) {
+        const CollideShape &s = collideWorld.dynamic[b.shapeFirst + i];
+        V3 middle = v3mul(v3add(b.vel, v3cross(b.angVel, v3sub(s.c, b.pos))), dt);
+        float most = v3len(middle) + v3len(b.angVel) * s.bound * dt;
+        collideQuery(v3add(s.c, v3mul(middle, 0.5f)), s.bound + most, nearby);
+        // Only what is within reach this step
+        size_t kept = 0;
+        for (size_t k = 0; k < nearby.size(); k++) {
+            const CollideShape &o = collideWorld.shapes[nearby[k]];
+            float reach = s.bound + most;
+            if (s.c.x + reach < o.lo[0] || s.c.x - reach > o.hi[0] || s.c.y + reach < o.lo[1] ||
+                s.c.y - reach > o.hi[1] || s.c.z + reach < o.lo[2] || s.c.z - reach > o.hi[2]) continue;
+            nearby[kept++] = nearby[k];
+        }
+        nearby.resize(kept);
+        if (nearby.empty() && collideWorld.scripted.empty()) continue;
+        // From each corner (a ball: its leading point) and the middle
+        int rays = s.cornerCount + 1;
+        for (int r = 0; r < rays; r++) {
+            V3 from = r < s.cornerCount ? s.corners[r] : s.c;
+            V3 move = v3mul(v3add(b.vel, v3cross(b.angVel, v3sub(from, b.pos))), dt);
+            float length = v3len(move);
+            if (length < PHYS_SWEEP_FROM) continue;
+            V3 dir = v3mul(move, 1.0f / length);
+            if (s.kind == CK_SPHERE) from = v3add(from, v3mul(dir, s.h[0]));
+            float free = length;
+            size_t count = nearby.size() + collideWorld.scripted.size();
+            for (size_t k = 0; k < count; k++) {
+                const CollideShape &o = k < nearby.size() ? collideWorld.shapes[nearby[k]]
+                                                          : collideWorld.scripted[k - nearby.size()];
+                float hit = collideRayShape(o, from, dir, free);
+                // (nothing already touching counts: the contacts deal with it)
+                if (hit > 1e-3f && hit < free) free = hit;
+            }
+            if (free < length) fraction = fminf(fraction, (free + PHYS_SWEEP_SINK) / length);
+        }
+    }
+    return fraction;
 }
 
 static void physicsIntegrate(float dt) {
@@ -704,7 +940,8 @@ static void physicsIntegrate(float dt) {
         if (b.removed || b.asleep || (b.frozen && !physicsFollow)) continue;
         if (!b.frozen) b.vel = v3mul(b.vel, 1.0f / (1.0f + PHYS_LIN_DAMPING * dt));
         if (!b.frozen) b.angVel = v3mul(b.angVel, 1.0f / (1.0f + PHYS_ANG_DAMPING * dt));
-        b.pos = v3add(b.pos, v3mul(b.vel, dt));
+        float part = b.frozen ? 1.0f : physicsSweep(b, dt);     // of the step that it can move
+        b.pos = v3add(b.pos, v3mul(b.vel, dt * part));
         // R += [w]x R dt
         V3 w = b.angVel;
         M3 W = m3zero();
@@ -712,7 +949,7 @@ static void physicsIntegrate(float dt) {
         W.m[1][0] =  w.z; W.m[1][2] = -w.x;
         W.m[2][0] = -w.y; W.m[2][1] =  w.x;
         M3 dR = m3mulm(W, b.R);
-        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) b.R.m[r][c] += dR.m[r][c] * dt;
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) b.R.m[r][c] += dR.m[r][c] * dt * part;
         m3orthonormalize(b.R);
         bodyUpdateWorldInertia(b);
 
@@ -752,9 +989,9 @@ static void physicsStep(float dt) {
     for (size_t i = 0; i < physics.bodies.size(); i++) {
         Body &b = physics.bodies[i];
         b.frozen = false;
-        if (PHYS_ACTIVE_RADIUS > 0) {
+        if (physicsActiveRadius > 0) {
             V3 d = v3sub(b.pos, physicsFocus);
-            float r = PHYS_ACTIVE_RADIUS + b.bound;
+            float r = physicsActiveRadius + b.bound;
             // (a meteor a script has just thrown from far above still falls)
             b.frozen = v3dot(d, d) > r * r && b.parts[0].part->pushed <= 0;
         }
@@ -937,13 +1174,38 @@ static void physicsUpdate(float dt) {
     double started = platformTime();
     physics.accumulator += dt;
     int steps = 0;
-    while (physics.accumulator >= PHYS_STEP && steps < PHYS_MAX_STEPS) {
+    while (physics.accumulator >= PHYS_STEP && steps < physicsMaxSteps) {
         physicsStep(PHYS_STEP);
         physics.accumulator -= PHYS_STEP;
         steps++;
     }
-    if (steps == PHYS_MAX_STEPS) physics.accumulator = 0;   // too slow: drop time rather than spiral
+    if (steps == physicsMaxSteps) physics.accumulator = 0;  // too slow: drop time rather than spiral
+    physicsRan += steps * PHYS_STEP;
     physicsSeconds += platformTime() - started;
+}
+
+// A rough measure of how fast this device does physics on that many threads,
+// the same sum everywhere, to compare a player's device with the server.
+static uint32_t physicsScore(int threadCount) {
+    V3 a = v3(0.3f, 0.5f, 0.7f), b = v3(0.9f, 0.1f, 0.4f);
+    double started = platformTime(), took = 0;
+    long done = 0;
+    do {
+        for (int i = 0; i < 2000; i++) {
+            V3 c = v3cross(a, b);
+            float j = v3dot(c, a) / (v3dot(b, b) + 1.0f);
+            a = v3norm(v3add(a, v3mul(c, 0.01f + j)));
+            b = v3norm(v3add(b, v3mul(a, 0.02f)));
+        }
+        done += 2000;
+        took = platformTime() - started;
+    } while (took < 0.03);
+    static volatile float keep;
+    keep = a.x + b.y;
+    (void)keep;
+    // Further threads each add a part of what the first does
+    double score = done / took / 1000.0 * (10 + 6 * (threadCount - 1)) / 10.0;
+    return score > 1e9 ? 1000000000u : (uint32_t)score;
 }
 
 // The character pushes a body: impulse j at world point p.

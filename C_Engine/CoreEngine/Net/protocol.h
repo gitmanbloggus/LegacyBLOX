@@ -36,6 +36,10 @@
     path "/" is the lobby, "/instance/PORT" is passed on to that instance. UP
     and DOWN frames carry what would have gone by UDP.
 
+    A player's device may be asked to do the physics (Server/source.h): it says
+    how fast it is (SPEED), the server answers SOURCE, tells it what was done to
+    assemblies (PUSH), and it sends where they are by UDP (SOURCED).
+
     Publishing a place (the editor): PUBLISH says what is coming and who from;
     the lobby asks the accounts whether they may, and answers PUBLISHED "send";
     the place file and then its picture follow in PUBLISH_DATA frames, and a
@@ -72,7 +76,12 @@
 #define NET_ANY_INSTANCE 0              // PICK: the fullest with room
 #define NET_NEW_INSTANCE 0xFFFF         // PICK: start another
 #define NET_SEND_RATE    15             // character updates and snapshots per second
+#define NET_SOURCE_RATE  12             // times a second the physics source reports
+#define NET_SOURCE_PACKET 32            // assemblies in one packet
 #define NET_PLACE_NAME_MAX 48           // of a published place
+
+// A whole state, or a velocity to add
+enum NetPush { PUSH_SET, PUSH_ADD };
 
 enum NetPublish { NET_PUBLISH_SEND, NET_PUBLISH_DONE, NET_PUBLISH_REFUSED };
 
@@ -90,6 +99,7 @@ enum NetMessage {
     NET_UP,         // what a direct connection sends by UDP (a web connection has none)
     NET_PUBLISH,    // sign-in token, place name, u16-length description, u32 place size, u32 picture size (lobby)
     NET_PUBLISH_DATA, // the next bytes of the place, then of the picture (PNG) (lobby)
+    NET_SPEED,      // u32 how fast this device does physics: it could do the server's
     // server to client
     NET_WELCOME = 32, NET_REJECT, NET_PLACE, NET_JOIN, NET_LEAVE, NET_PING,
     NET_WORLD,      // changes to the world (replicate.h)
@@ -109,8 +119,12 @@ enum NetMessage {
     NET_GUI,        // u16 which list, then your GUI (guiwire.h)
     NET_DOWN,       // what a direct connection receives by UDP
     NET_PUBLISHED,  // u8 NetPublish, then why or what (lobby)
+    NET_SOURCE,     // u8: you do the physics now (1), or no longer (0)
+    NET_PUSH,       // u32 number, u8 count, then per assembly: u8 NetPush, body (replicate.h)
     // UDP
     NET_STATE = 64, NET_SNAPSHOT, NET_BODIES,
+    NET_SOURCED,    // from the source: u64 token, u32 sequence, u32 last push taken, u8 percent of
+                    // real time simulated, u8 count, bodies
 };
 
 struct NetWriter {

@@ -108,6 +108,9 @@ struct Lobby {
     std::list<Instance> instances;
     std::vector<Visitor*> visitors;
     int port = NET_PORT, maxPlayers = 12, maxInstances = 8, syncRate = 5, simRate = 30;
+    int threads = 1;                // each instance's, for physics
+    bool devicePhysics = false;     // instances may have a player's device do the physics
+    bool webRequests = false;       // place scripts may reach the web
     double emptyClose = LOBBY_EMPTY_CLOSE;
     std::string name = "LegacyBLOX server";
     std::string dataDir, phpDir, ticketKey;
@@ -152,7 +155,8 @@ static int lobbyStart(Lobby &l, int place) {
     if (port > 65535) return 0;
     int report[2];
     if (pipe(report)) return 0;
-    char portText[16], maxText[16], syncText[16], simText[16];
+    char portText[16], maxText[16], syncText[16], simText[16], threadText[16];
+    snprintf(threadText, sizeof(threadText), "%d", l.threads);
     snprintf(portText, sizeof(portText), "%d", port);
     snprintf(maxText, sizeof(maxText), "%d", l.maxPlayers);
     snprintf(syncText, sizeof(syncText), "%d", l.syncRate);
@@ -164,6 +168,9 @@ static int lobbyStart(Lobby &l, int place) {
     args.push_back("--max-players"); args.push_back(maxText);
     args.push_back("--sync-rate"); args.push_back(syncText);
     args.push_back("--sim-rate"); args.push_back(simText);
+    args.push_back("--threads"); args.push_back(threadText);
+    if (l.devicePhysics) args.push_back("--device-physics");
+    if (l.webRequests) args.push_back("--web-requests");
     if (l.bind) { args.push_back("--bind"); args.push_back(l.bind); }
     args.push_back(l.places[place].path.c_str());
     args.push_back(nullptr);

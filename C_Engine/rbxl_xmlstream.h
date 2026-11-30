@@ -495,6 +495,14 @@ static void xs_applyProp(Node *node, XsProp *p) {
         if (!strcmp(n, "Transparency")) { decal->transparency = atof(p->text); return; }
     }
 
+    if (LightNode *l = dynamic_cast<LightNode*>(node)) {
+        if (!strcmp(n, "Color")) { xs_color3(p, l->color); return; }
+        if (!strcmp(n, "Brightness")) { l->brightness = clamp((float)atof(p->text), 0.0f, 10.0f); return; }
+        if (!strcmp(n, "Range")) { l->range = clamp((float)atof(p->text), 0.0f, 200.0f); return; }
+        if (!strcmp(n, "Angle")) { l->angle = clamp((float)atof(p->text), 0.0f, 180.0f); return; }
+        if (!strcmp(n, "Face")) { int f = atoi(p->text); if (f >= 0 && f < 6) l->face = f; return; }
+        if (!strcmp(n, "Enabled")) { l->enabled = !strcmp(p->text, "true"); return; }
+    }
     if (LightingNode *l = dynamic_cast<LightingNode*>(node)) {
         float *dst = nullptr;
         if (!strcmp(n, "Ambient"))              { dst = l->ambient; l->hasAmbient = true; }
@@ -548,6 +556,10 @@ static Node *xs_newNodeForClass(const char *className) {
         node = new Mesh;    // MESH_BRICK
     } else if (!strcmp(className, "Decal") || !strcmp(className, "Texture")) {
         node = new Decal;
+    } else if (!strcmp(className, "SpotLight") || !strcmp(className, "PointLight") || !strcmp(className, "DirectionalLight")) {
+        LightNode *l = new LightNode;
+        l->kind = className[0] == 'S' ? LIGHT_SPOT : className[0] == 'P' ? LIGHT_POINT : LIGHT_DIRECTIONAL;
+        node = l;
     } else if (!strcmp(className, "Lighting")) {
         node = new LightingNode;
     } else if (!strcmp(className, "Script") || !strcmp(className, "LocalScript")) {

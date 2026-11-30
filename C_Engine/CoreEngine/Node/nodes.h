@@ -201,6 +201,18 @@ public:
     bool hasAmbient = false;
 };
 
+// SpotLight, PointLight, DirectionalLight: in a part, shining out of one face
+enum LightKind { LIGHT_SPOT, LIGHT_POINT, LIGHT_DIRECTIONAL };
+class LightNode : public Node {
+public:
+    Node *cloneSelf() const override { return new LightNode(*this); }
+    int kind = LIGHT_SPOT;
+    float color[3] = {1, 1, 1};
+    float brightness = 1, range = 60, angle = 45;
+    int face = 5;               // Front
+    bool enabled = true;
+};
+
 // SpecialMesh / CylinderMesh / BlockMesh: change how the parent part looks (not how it collides)
 enum MeshKind { MESH_HEAD = 0, MESH_TORSO, MESH_WEDGE, MESH_SPHERE, MESH_CYLINDER, MESH_FILE, MESH_BRICK,
                 MESH_CYLINDER_Y = 100 };    // CylinderMesh

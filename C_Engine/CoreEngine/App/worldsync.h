@@ -4,6 +4,10 @@
     The game loads the same place file and simulates the same physics, but runs
     no scripts: objects are created, changed and removed as the server says, the
     server decides what is joined to what, and it corrects moving assemblies.
+
+    A fast device may be asked to do the server's physics (Server/source.h):
+    then it simulates everything, takes what the server did to assemblies, and
+    reports where they all are.
 */
 
 #ifndef _WORLDSYNC_H_
@@ -14,20 +18,47 @@
 #define SYNC_SNAP_DISTANCE 4.0f     // further out than this, jump rather than glide
 
 static std::unordered_map<uint32_t, Node*> syncNodes;
+static std::unordered_map<Node*, uint32_t> syncIds;        // the other way round
+
+static void syncSet(uint32_t id, Node *n) {
+    syncNodes[id] = n;
+    syncIds[n] = id;
+}
+
+// This device as the physics source
+static struct {
+    bool on = false;
+    uint32_t taken = 0;                 // the last push applied
+    double nextSend = 0, measured = 0, ran = 0;
+    int percent = 100;
+    size_t next = 0, resting = 0;
+    std::unordered_map<uint32_t, char> awake;       // reported moving last time
+} syncSource;
 
 static void syncNumber(Node *n, uint32_t &next) {
-    syncNodes[next++] = n;
+    syncSet(next++, n);
     for (size_t i = 0; i < n->children.size(); i++) syncNumber(n->children[i], next);
 }
 
 // Straight after loading the place, before the game adds anything to it.
 static void syncStart(Node *dataModel) {
     syncNodes.clear();
+    syncIds.clear();
+    syncSource = decltype(syncSource)();
     uint32_t next = 1;
     syncNumber(dataModel, next);
 }
 
-static void syncStop() { syncNodes.clear(); }
+static void syncStop() {
+    syncNodes.clear();
+    syncIds.clear();
+    if (syncSource.on) {                // back to this device's usual physics
+        physicsActiveRadius = PHYS_ACTIVE_RADIUS;
+        physicsMaxSteps = PHYS_MAX_STEPS;
+        threadsUse(1);
+    }
+    syncSource = decltype(syncSource)();
+}
 
 static Node *syncFind(uint32_t id) {
     std::unordered_map<uint32_t, Node*>::iterator it = syncNodes.find(id);
@@ -74,7 +105,7 @@ static bool syncRead(const std::vector<unsigned char> &frame, SyncBatch &b) {
                 if (gameInWorld(n)) syncLeaving(n, b);
                 n->Reparent(nullptr);
             }
-            syncNodes[id] = made;
+            syncSet(id, made);
             if (parent) {
                 made->SetParent(parent);
                 syncTouched(made, b);
@@ -233,6 +264,120 @@ static void syncBodies(const std::vector<RepBody> &bodies) {
     if (moved) physicsSyncParts();
 }
 
+// Start or stop doing the physics.
+static void syncBecome(bool source) {
+    if (source == syncSource.on) return;
+    syncSource.on = source;
+    syncSource.taken = 0;
+    syncSource.awake.clear();
+    syncSource.percent = 100;
+    syncSource.measured = 0;
+    // The source simulates everything; otherwise a handheld simulates a little
+    // and follows the server for the rest
+    physicsFollow = !source;
+    physicsMaxAwake = source || !PHYS_MAX_AWAKE ? 0 : REMOTE_MAX_AWAKE;
+    physicsActiveRadius = source ? 0.0f : PHYS_ACTIVE_RADIUS;
+    physicsMaxSteps = source && PHYS_MAX_STEPS < 6 ? 6 : PHYS_MAX_STEPS;
+    // (a core is left for the drawing and sound)
+    threadsUse(source ? (threadsCores() > 4 ? 4 : threadsCores() > 1 ? threadsCores() - 1 : 1) : 1);
+    print_message(source ? "This device does the physics for the server\n" : "The server does the physics again\n");
+}
+
+// What the server did to assemblies, for the source to take
+static void syncPushes(const std::vector<NetPushed> &pushes) {
+    if (pushes.empty()) return;
+    std::unordered_map<Part*, std::pair<int, int> > where;
+    for (size_t i = 0; i < physics.bodies.size(); i++)
+        if (!physics.bodies[i].removed)
+            for (size_t k = 0; k < physics.bodies[i].parts.size(); k++)
+                where[physics.bodies[i].parts[k].part] = std::make_pair((int)i, (int)k);
+    for (size_t i = 0; i < pushes.size(); i++) {
+        const RepBody &s = pushes[i].body;
+        syncSource.taken = pushes[i].number;
+        Part *p = dynamic_cast<Part*>(syncFind(s.id));
+        std::unordered_map<Part*, std::pair<int, int> >::iterator it = p ? where.find(p) : where.end();
+        if (it == where.end()) continue;
+        Body &b = physics.bodies[it->second.first];
+        V3 vel = v3(s.vel[0], s.vel[1], s.vel[2]), angVel = v3(s.angVel[0], s.angVel[1], s.angVel[2]);
+        if (pushes[i].kind == PUSH_ADD) {
+            b.vel = v3add(b.vel, vel);
+            b.angVel = v3add(b.angVel, angVel);
+            b.asleep = false;
+        } else {
+            const BodyPart &bp = b.parts[it->second.second];
+            M3 R;
+            repQuatToMat(s.q, R.m);
+            b.R = m3mulm(R, m3transpose(bp.localR));
+            m3orthonormalize(b.R);
+            b.pos = v3sub(v3(s.pos[0], s.pos[1], s.pos[2]), m3mul(b.R, bp.localP));
+            b.vel = vel;
+            b.angVel = angVel;
+            b.asleep = (s.flags & REP_BODY_ASLEEP) != 0;
+            bodyUpdateWorldInertia(b);
+        }
+        b.sleepTimer = b.restTimer = 0;
+        b.restPos = b.pos;
+    }
+    physicsSyncParts();
+}
+
+// An assembly as it is, to report; false if the server wouldn't know it.
+static bool syncBodyState(const Body &b, RepBody &r) {
+    if (b.parts.empty()) return false;
+    const BodyPart &bp = b.parts[0];
+    std::unordered_map<Node*, uint32_t>::iterator it = syncIds.find(bp.part);
+    if (it == syncIds.end()) return false;
+    r.id = it->second;
+    M3 R = m3mulm(b.R, bp.localR);
+    V3 p = v3add(b.pos, m3mul(b.R, bp.localP));
+    r.pos[0] = p.x; r.pos[1] = p.y; r.pos[2] = p.z;
+    repMatToQuat(R.m, r.q);
+    r.vel[0] = b.vel.x; r.vel[1] = b.vel.y; r.vel[2] = b.vel.z;
+    r.angVel[0] = b.angVel.x; r.angVel[1] = b.angVel.y; r.angVel[2] = b.angVel.z;
+    r.flags = b.asleep ? REP_BODY_ASLEEP : 0;
+    return true;
+}
+
+// After the physics, as the source: report what is moving, what has just
+// stopped or fallen away, and a few resting assemblies in turn.
+static void syncReport(double now) {
+    if (!syncSource.on || now < syncSource.nextSend) return;
+    syncSource.nextSend = now + 1.0 / NET_SOURCE_RATE;
+    if (!syncSource.measured) {
+        syncSource.measured = now;
+        syncSource.ran = physicsRan;
+    } else if (now - syncSource.measured >= 1) {
+        // (with nothing to simulate, all is well)
+        syncSource.percent = physics.bodies.empty() ? 100 :
+                             (int)((physicsRan - syncSource.ran) / (now - syncSource.measured) * 100 + 0.5);
+        syncSource.measured = now;
+        syncSource.ran = physicsRan;
+    }
+    static std::vector<RepBody> out;
+    out.clear();
+    size_t n = physics.bodies.size();
+    RepBody r;
+    // Those that were moving when last reported and have stopped since
+    for (size_t i = 0; i < n && !syncSource.awake.empty(); i++) {
+        const Body &b = physics.bodies[i];
+        if ((b.asleep || b.removed) && syncBodyState(b, r) && syncSource.awake.erase(r.id)) out.push_back(r);
+    }
+    for (size_t k = 0, sent = 0; k < n; k++) {
+        size_t i = (syncSource.next + k) % n;
+        const Body &b = physics.bodies[i];
+        if (b.removed || b.asleep || !syncBodyState(b, r)) continue;
+        if (sent == 300) { syncSource.next = i; break; }
+        syncSource.awake[r.id] = 1;
+        out.push_back(r);
+        sent++;
+    }
+    for (size_t k = 0, extra = 0; k < n && extra < 20; k++) {
+        const Body &b = physics.bodies[syncSource.resting++ % n];
+        if (!b.removed && b.asleep && syncBodyState(b, r)) { out.push_back(r); extra++; }
+    }
+    netSendSourced(out, syncSource.taken, syncSource.percent);
+}
+
 // Once a frame online: apply what arrived. False if it made no sense.
 static bool syncApply() {
     if (!net.world.empty()) {
@@ -243,8 +388,11 @@ static bool syncApply() {
         syncStructure(b);
         syncBodies(b.bodies);
     }
-    syncBodies(net.bodies);
+    syncBecome(net.source);
+    if (!syncSource.on) syncBodies(net.bodies);
     net.bodies.clear();
+    syncPushes(net.pushes);
+    net.pushes.clear();
     if (net.selfFresh && gameHumanoid) {
         net.selfFresh = false;
         bool wasDead = gameHumanoid->health <= 0;

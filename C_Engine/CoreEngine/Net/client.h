@@ -66,6 +66,8 @@ struct NetExplosion { float x, y, z, radius; };
 
 struct NetReply { int request; std::string text; };
 
+struct NetPushed { uint32_t number; int kind; RepBody body; };
+
 enum NetPublishing { PUBLISH_NONE, PUBLISH_ASKING, PUBLISH_SENDING, PUBLISH_DONE, PUBLISH_REFUSED };
 
 struct NetClient {
@@ -127,6 +129,10 @@ struct NetClient {
     std::vector<NetExplosion> explosions;
     std::vector<GuiElem> gui;           // my screen GUI, as the server last sent it
     unsigned guiSerial = 0;
+    // Doing the server's physics
+    bool source = false;
+    std::vector<NetPushed> pushes;      // what the server did to assemblies, for the app
+    uint32_t sourceSeq = 0;
     // A place being published
     int publishing = 0;                 // NetPublishing
     std::string publishWhy;             // why not, or the name it went up as
@@ -314,6 +320,26 @@ static void netHandle(int type, const unsigned char *p, size_t n, double now) {
                 net.publishing = state == NET_PUBLISH_DONE ? PUBLISH_DONE : PUBLISH_REFUSED;
                 net.publishWhy = text;
                 std::vector<unsigned char>().swap(net.publishData);
+            }
+            return;
+        }
+        case NET_SOURCE: {
+            bool on = r.u8() != 0;
+            if (!r.ok || net.stage != NET_PLAYING) break;
+            net.source = on;
+            if (!on) net.pushes.clear();
+            return;
+        }
+        case NET_PUSH: {
+            if (net.stage != NET_PLAYING || !net.source) return;
+            uint32_t number = r.u32();
+            int count = r.u8();
+            for (int i = 0; i < count && net.pushes.size() < 20000; i++) {
+                NetPushed p;
+                p.number = number;
+                p.kind = r.u8();
+                if (!repReadBody(r, p.body)) break;
+                net.pushes.push_back(p);
             }
             return;
         }
@@ -775,6 +801,33 @@ static void netSendChat(const std::string &text) {
     NetWriter w;
     w.str(netCleanChat(text));
     netSend(NET_CHAT, w);
+}
+
+static void netSendSpeed(uint32_t speed) {
+    NetWriter w;
+    w.u32(speed);
+    netSend(NET_SPEED, w);
+}
+
+// Where assemblies are, from the device doing the physics: as many packets as
+// they take. ack: the last push taken; percent: of real time simulated.
+static void netSendSourced(const std::vector<RepBody> &bodies, uint32_t ack, int percent) {
+    if (net.stage != NET_PLAYING) return;
+    size_t at = 0;
+    do {
+        size_t n = bodies.size() - at < NET_SOURCE_PACKET ? bodies.size() - at : NET_SOURCE_PACKET;
+        NetWriter w;
+        w.u8(NET_SOURCED);
+        w.u64(net.token);
+        w.u32(++net.sourceSeq);
+        w.u32(ack);
+        w.u8(percent < 0 ? 0 : percent > 255 ? 255 : percent);
+        w.u8((unsigned)n);
+        for (size_t i = 0; i < n; i++) repWriteBody(w, bodies[at + i]);
+        if (!net.web) send(net.udp, w.data.data(), w.data.size(), MSG_NOSIGNAL);
+        else if (net.out.size() + net.wire.size() < 48 * 1024) netSend(NET_UP, w);
+        at += n;
+    } while (at < bodies.size());
 }
 
 static void netSendState(const NetCharState &s, double now) {

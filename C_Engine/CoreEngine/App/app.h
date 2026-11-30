@@ -32,6 +32,7 @@
 #include "library.h"
 #include "avatar.h"
 #include "online.h"
+#include "../Net/http.h"
 #include "../Audio/audio.h"
 #include "sounds.h"
 #include "effects.h"
@@ -369,6 +370,8 @@ static void appInit(const std::vector<std::string> &placeDirs, Node *characterMo
 #ifdef OB_SCRIPTS
     gameExploded = appExploded;
     scriptOnSound = appScriptSound;
+    scriptHttpStart = httpStart;
+    scriptHttpPoll = httpPoll;
 #endif
     avatarLoad(defaultName);
     avatarApply(characterModel);
@@ -899,7 +902,12 @@ static void appDoLoading() {
     appApplySettings();
     app.message.clear();
     appEnterGame();
-    if (app.online) netReady(platformTime());
+    if (app.online) {
+        netReady(platformTime());
+        // With two cores or more, this device offers to do the server's physics
+        // (the server takes it up only if it is the faster)
+        if (app.cores >= 2) netSendSpeed(physicsScore(app.cores > 4 ? 4 : app.cores - 1));
+    }
 }
 
 static void appLeavePlace() {
@@ -1109,6 +1117,7 @@ static void appFrame(float dt, int width, int height) {
             dead = gameHumanoid && gameHumanoid->health <= 0;
 #endif
             onlineUpdate(app.characterModel, dead);
+            syncReport(platformTime());
             for (size_t i = 0; i < net.chats.size(); i++) {
                 const NetPlayer *from = netFindPlayer(net.chats[i].first);
                 if (from && account.blocked.count(from->name)) continue;       // blocked: not heard

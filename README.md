@@ -74,10 +74,20 @@ set with `ANDROID_NDK`, `ANDROID_JAR` and `BUILD_TOOLS`.
 sh C_Engine/Platform/Android/build.sh
 adb install -r C_Engine/Platform/Android/build/legacyblox.apk
 adb push content /sdcard/legacyblox/content
-adb push MyPlace.rbxl /sdcard/legacyblox/
+adb push MyPlace.rbxl /sdcard/legacyblox/places/
 ```
 
-Places go in `legacyblox/` or `legacyblox/places/` on the SD card.
+On its first start the app makes `legacyblox/places/` on the SD card: places go there (or in
+`legacyblox/`).
+
+To save copying the content to every device, build it into the app instead:
+
+```sh
+CLIENT_CONTENT=/path/to/content sh C_Engine/Platform/Android/build.sh    # build/legacyblox-full.apk
+```
+
+The app unpacks it into its own storage on the first start (about 11 MB) and uses that rather than
+anything on the SD card. Such an APK holds Roblox's files: keep it to yourself.
 
 The tablet editor is a second app from the same sources: `build.sh editor` ([docs/EDITOR.md](docs/EDITOR.md)).
 

@@ -64,6 +64,7 @@ static double platformTime() {
 
 #include "sim.h"
 #include "../CoreEngine/Net/ticket.h"
+#include "../CoreEngine/Net/http.h"
 
 void render_cf(CFrame, vec3, int, float, int) {}      // nothing is drawn
 void levelLoaderMenu(Node **, Node **, int, char **) {}
@@ -115,6 +116,11 @@ struct Client {
     bool tunnelled = false;         // a web connection: no UDP, UP and DOWN frames
     uint32_t stateSeq = 0;
     NetCharState state;
+
+    // Doing the physics (source.h)
+    uint32_t speed = 0;             // what the device says it manages (0: it won't)
+    uint32_t sourceSeq = 0;
+    double sourceSince = 0, sourceHeard = 0, sourceSlow = 0, barred = 0;
 
     const char *drop = nullptr;     // why this client is being removed
 };
@@ -216,12 +222,16 @@ static void handleHello(Client *c, NetReader &r) {
 }
 
 static void broadcastWorld() {
-    std::vector<unsigned char> changes;
+    std::vector<unsigned char> changes, pushes;
     simChanges(changes);
-    if (changes.empty()) return;
+    simSourcePushes(pushes);
+    if (changes.empty() && pushes.empty()) return;
     for (size_t i = 0; i < clients.size(); i++)
-        if (clients[i]->stage == STAGE_PLAYING && !clients[i]->drop)
+        if (clients[i]->stage == STAGE_PLAYING && !clients[i]->drop) {
             clients[i]->out.insert(clients[i]->out.end(), changes.begin(), changes.end());
+            if (clients[i]->id == simSource.player)
+                clients[i]->out.insert(clients[i]->out.end(), pushes.begin(), pushes.end());
+        }
 }
 
 static void report(const char *what, const Client *c) {
@@ -235,7 +245,7 @@ static void handleReady(Client *c) {
     report("join", c);
     // A character for the newcomer, everyone else up to date, then the whole
     // difference from the place file for the newcomer.
-    simAddPlayer(c->id, c->name);
+    simAddPlayer(c->id, c->name, c->user);
     broadcastWorld();
     c->stage = STAGE_PLAYING;
     simSnapshot(c->out);
@@ -254,6 +264,79 @@ static void handleReady(Client *c) {
     logLine("%s is in the game", c->name.c_str());
 }
 
+// Where a character is, from its device. False if late, repeated or bad.
+static bool deviceState(Client *c, NetReader &r) {
+    uint32_t seq = r.u32();
+    NetCharState s;
+    if (!netReadState(r, s) || (c->hasState && (int32_t)(seq - c->stateSeq) <= 0)) return false;
+    c->hasState = true;
+    c->stateSeq = seq;
+    c->state = s;
+    c->heard = now();
+    if (c->stage == STAGE_PLAYING) simPlayerState(c->id, s);
+    return true;
+}
+
+// Where the assemblies are, from the device doing the physics.
+static void deviceSourced(Client *c, NetReader &r) {
+    uint32_t seq = r.u32(), ack = r.u32();
+    unsigned percent = r.u8(), count = r.u8();
+    if (!r.ok || c->stage != STAGE_PLAYING || c->id != simSource.player || count > NET_SOURCE_PACKET ||
+        ack > simSource.push) return;
+    // (packets may pass each other: only much older ones are dropped)
+    if ((int32_t)(seq - c->sourceSeq) < -64) return;
+    if ((int32_t)(seq - c->sourceSeq) > 0) c->sourceSeq = seq;
+    double t = now();
+    c->heard = c->sourceHeard = t;
+    if (percent >= 60) c->sourceSlow = 0;
+    else if (!c->sourceSlow) c->sourceSlow = t;
+    for (unsigned i = 0; i < count && simSource.arrived.size() < SOURCE_ARRIVED_MOST; i++) {
+        SimArrived a;
+        a.ack = ack;
+        if (!repReadBody(r, a.body)) return;
+        simSource.arrived.push_back(a);
+    }
+}
+
+static void sourceTell(Client *c, bool on) {
+    NetWriter w;
+    w.u8(on);
+    send(c, NET_SOURCE, w);
+}
+
+// Which device does the physics, if any: one clearly faster than the server,
+// signed in (its word is taken), that keeps up.
+static void sourceChoose(uint32_t ownSpeed, double t) {
+    Client *now_ = nullptr, *best = nullptr;
+    for (size_t i = 0; i < clients.size(); i++) {
+        Client *c = clients[i];
+        if (c->drop || c->stage != STAGE_PLAYING) continue;
+        if (c->id == simSource.player) now_ = c;
+        if (c->user && c->hasUdp && c->speed > ownSpeed + ownSpeed / 5 && t > c->barred && (!best || c->speed > best->speed))
+            best = c;
+    }
+    if (now_) {
+        // Silent (its game is in the background, say) or too slow
+        bool quiet = t - now_->sourceSince > 4 && t - now_->sourceHeard > 1.5;
+        bool slow = t - now_->sourceSince > 6 && now_->sourceSlow && t - now_->sourceSlow > 3;
+        bool better = best && best != now_ && best->speed > now_->speed + now_->speed / 2 && t - now_->sourceSince > 15;
+        if (!quiet && !slow && !better) return;
+        if (!better) now_->barred = t + 60;
+        sourceTell(now_, false);
+        logLine("%s stops doing the physics%s", now_->name.c_str(), quiet ? " (silent)" : slow ? " (too slow)" : "");
+        simSourceStop();
+        if (best == now_) return;
+    } else if (simSource.player) {
+        simSourceStop();
+    }
+    if (!best || t <= best->barred) return;
+    simSourceStart(best->id);
+    best->sourceSince = best->sourceHeard = t;
+    best->sourceSlow = 0;
+    sourceTell(best, true);
+    logLine("%s does the physics now", best->name.c_str());
+}
+
 static void handleFrame(Client *c, int type, const unsigned char *p, size_t n) {
     NetReader r(p, n);
     if (c->stage == STAGE_HELLO) {
@@ -268,6 +351,11 @@ static void handleFrame(Client *c, int type, const unsigned char *p, size_t n) {
         case NET_READY:
             if (c->stage == STAGE_LOADING) handleReady(c);
             break;
+        case NET_SPEED: {
+            uint32_t speed = r.u32();
+            if (r.ok) c->speed = speed;
+            break;
+        }
         case NET_PONG: {
             uint32_t sent = r.u32();
             float rtt = (float)(((uint32_t)(uint64_t)(now() * 1000) - sent) / 1000.0);
@@ -314,16 +402,11 @@ static void handleFrame(Client *c, int type, const unsigned char *p, size_t n) {
             break;
         }
         case NET_UP: {
-            if (r.u8() != NET_STATE) break;
+            int what = r.u8();
             uint64_t token = r.u64();
-            uint32_t seq = r.u32();
-            NetCharState s;
-            if (token != c->token || !netReadState(r, s) || c->stage == STAGE_HELLO ||
-                (c->hasState && (int32_t)(seq - c->stateSeq) <= 0)) break;
-            c->tunnelled = c->hasUdp = c->hasState = true;
-            c->stateSeq = seq;
-            c->state = s;
-            if (c->stage == STAGE_PLAYING) simPlayerState(c->id, s);
+            if (token != c->token || c->stage == STAGE_HELLO) break;
+            if (what == NET_STATE && deviceState(c, r)) c->tunnelled = c->hasUdp = true;
+            else if (what == NET_SOURCED) deviceSourced(c, r);
             break;
         }
         case NET_RESET:
@@ -409,30 +492,23 @@ static void sendPacket(int udp, Client *c, const NetWriter &w) {
 }
 
 static void readUdp(int udp) {
-    unsigned char buf[256];
+    unsigned char buf[2048];
     for (int i = 0; i < 256; i++) {
         sockaddr_in from;
         socklen_t len = sizeof(from);
         ssize_t n = recvfrom(udp, buf, sizeof(buf), 0, (sockaddr *)&from, &len);
         if (n < 0) return;
         NetReader r(buf, n);
-        if (r.u8() != NET_STATE) continue;
+        int what = r.u8();
+        if (what != NET_STATE && what != NET_SOURCED) continue;
         uint64_t token = r.u64();
-        uint32_t seq = r.u32();
-        NetCharState s;
-        if (!netReadState(r, s)) continue;
         for (size_t k = 0; k < clients.size(); k++) {
             Client *c = clients[k];
             // The secret token (given over TCP) says who this is. Not the address:
             // some mobile networks send TCP and UDP from different ones.
             if (c->stage == STAGE_HELLO || c->token != token) continue;
-            if (c->hasState && (int32_t)(seq - c->stateSeq) <= 0) break;        // late or repeated
-            c->udp = from;
-            c->hasUdp = c->hasState = true;
-            c->stateSeq = seq;
-            c->state = s;
-            c->heard = now();
-            if (c->stage == STAGE_PLAYING) simPlayerState(c->id, s);
+            if (what == NET_SOURCED) deviceSourced(c, r);
+            else if (deviceState(c, r)) { c->udp = from; c->hasUdp = true; }
             break;
         }
     }
@@ -515,7 +591,7 @@ static void sendBodies(int udp, double start) {
         for (size_t i = 0; i < n; i++) repWriteBody(w, bodies[at + i]);
         for (size_t i = 0; i < clients.size(); i++) {
             Client *c = clients[i];
-            if (c->stage == STAGE_PLAYING && c->hasUdp)
+            if (c->stage == STAGE_PLAYING && c->hasUdp && c->id != simSource.player)
                 sendPacket(udp, c, w);
         }
     }
@@ -531,6 +607,7 @@ static void removeDropped() {
         clients.erase(clients.begin() + i);
         if (c->stage == STAGE_PLAYING) {
             report("leave", c);
+            if (c->id == simSource.player) simSourceStop();
             simRemovePlayer(c->id);
             NetWriter w;
             w.u8(c->id);
@@ -580,7 +657,9 @@ static std::string besideProgram(const char *relative) {
 
 static int usage() {
     fprintf(stderr, "Usage: legacyblox-server [--name TEXT] [--port N] [--max-players N] [--max-instances N] [--empty-close SECONDS]\n"
-                    "                       [--bind ADDRESS] [--web-port N] [--web-bind ADDRESS] [--sync-rate N] [--sim-rate N] place.rbxl | folder ...\n"
+                    "                       [--bind ADDRESS] [--web-port N] [--web-bind ADDRESS] [--sync-rate N] [--sim-rate N]\n"
+                    "                       [--threads N] [--device-physics]\n"
+                    "                       [--web-requests] place.rbxl | folder ...\n"
                     "Published places go into the first folder given.\n");
     return 2;
 }
@@ -592,6 +671,9 @@ int main(int argc, char **argv) {
     bool instance = false;
     const char *serverName = nullptr, *dataDir = "legacyblox-data", *phpDir = nullptr;
     int maxInstances = 8;
+    // (a core is left for the network and the rest of the machine)
+    int physicsThreads = threadsCores() > 4 ? 4 : threadsCores() > 1 ? threadsCores() - 1 : 1;
+    bool devicePhysics = false, webRequests = false;
     double emptyClose = LOBBY_EMPTY_CLOSE;
     int webPort = 0;
     const char *webBind = "127.0.0.1";
@@ -604,6 +686,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--bind") && i + 1 < argc) bindTo = argv[++i];
         else if (!strcmp(argv[i], "--sync-rate") && i + 1 < argc) syncRate = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--sim-rate") && i + 1 < argc) simRate = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--threads") && i + 1 < argc) physicsThreads = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--device-physics")) devicePhysics = true;
+        else if (!strcmp(argv[i], "--web-requests")) webRequests = true;
         else if (!strcmp(argv[i], "--max-instances") && i + 1 < argc) maxInstances = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--empty-close") && i + 1 < argc) emptyClose = atof(argv[++i]);
         else if (!strcmp(argv[i], "--web-port") && i + 1 < argc) webPort = atoi(argv[++i]);
@@ -613,12 +698,15 @@ int main(int argc, char **argv) {
         else return usage();
     }
     if (paths.empty() || port <= 0 || port > 65535 || maxPlayers < 1 || maxPlayers > NET_MAX_PLAYERS ||
-        syncRate < 1 || syncRate > 30 || simRate < 5 || simRate > 60 || maxInstances < 1 || maxInstances > 64) return usage();
+        syncRate < 1 || syncRate > 30 || simRate < 5 || simRate > 60 || maxInstances < 1 || maxInstances > 64 ||
+        physicsThreads < 1 || physicsThreads > THREADS_MOST) return usage();
     DIR *folder = opendir(paths[0]);
     bool lobby = !instance;                 // instances are started by the lobby
     if (folder) closedir(folder);
     if (!lobby) {
         path = paths[0];
+        threadsUse(physicsThreads);
+        if (webRequests) { scriptHttpStart = httpStart; scriptHttpPoll = httpPoll; }
         if (!loadPlace(path)) return 1;
         srand((unsigned)(time(nullptr) ^ getpid()));
         if (!simLoad(path)) { fprintf(stderr, "Can't load %s\n", path); return 1; }
@@ -658,6 +746,7 @@ int main(int argc, char **argv) {
         if (l.places.empty() && l.placesDir.empty()) { fprintf(stderr, "No XML place files found\n"); return 1; }
         l.port = port; l.maxPlayers = maxPlayers; l.maxInstances = maxInstances; l.emptyClose = emptyClose;
         l.syncRate = syncRate; l.simRate = simRate; l.bind = bindTo; l.self = "/proc/self/exe";
+        l.threads = physicsThreads; l.devicePhysics = devicePhysics; l.webRequests = webRequests;
         if (serverName) l.name = netCleanText(serverName, 40);
         std::string fingerprint;
         if (!tlsServe(dataDir, fingerprint)) { fprintf(stderr, "Can't set up encryption in %s\n", dataDir); return 1; }
@@ -714,6 +803,13 @@ int main(int argc, char **argv) {
     bool profile = getenv("OB_PROFILE") != nullptr;
     double busy = 0, worst = 0, reportAt = start + 5;
     int steps = 0;
+    uint32_t ownSpeed = devicePhysics ? physicsScore(threadsCount()) : 0;
+    if (devicePhysics) {
+        char speed[32];
+        snprintf(speed, sizeof(speed), "%u", ownSpeed);
+        logLine("A faster device may do the physics (this server measures %s)", speed);
+    }
+    double nextSource = 0, nextSave = 0;
     while (!stopping) {
         std::vector<pollfd> fds;
         pollfd l = {listener, POLLIN, 0}, u = {udp, POLLIN, 0};
@@ -772,6 +868,10 @@ int main(int argc, char **argv) {
             steps = 0;
             reportAt = t + 5;
         }
+        if (devicePhysics && t >= nextSource) {
+            nextSource = t + 0.25;
+            sourceChoose(ownSpeed, t);
+        }
         if (t >= nextSnapshot) {
             nextSnapshot += 1.0 / NET_SEND_RATE;
             if (nextSnapshot < t) nextSnapshot = t + 1.0 / NET_SEND_RATE;
@@ -793,6 +893,10 @@ int main(int argc, char **argv) {
             }
         }
         removeDropped();
+        if (t >= nextSave) {
+            nextSave = t + 30;
+            for (size_t i = 0; i < simPlayers.size(); i++) simSaveData(*simPlayers[i]);
+        }
         if (instance) {
             while (!reports.empty()) {
                 if (write(LOBBY_REPORT_FD, reports[0].data(), reports[0].size()) != (ssize_t)reports[0].size()) break;
@@ -809,6 +913,7 @@ int main(int argc, char **argv) {
         }
     }
     logLine("Stopping");
+    for (size_t i = 0; i < simPlayers.size(); i++) simSaveData(*simPlayers[i]);
     for (size_t i = 0; i < clients.size(); i++) { close(clients[i]->fd); delete clients[i]; }
     return 0;
 }

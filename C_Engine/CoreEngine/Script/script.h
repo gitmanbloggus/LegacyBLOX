@@ -91,6 +91,9 @@ struct ScriptRuntime {
 static ScriptRuntime scripts;
 // Called with an instance (and everything under it) a script changed in the world.
 static void (*scriptOnPartsChanged)(Node *n) = nullptr;
+// Web requests (Net/http.h), where the program provides them
+static int (*scriptHttpStart)(const std::string &url, const std::string *post, const char **why) = nullptr;
+static bool (*scriptHttpPoll)(int id, bool &ok, std::string &body) = nullptr;
 // Changes that affect joints and physics.
 enum StructChange { STRUCT_ADDED, STRUCT_REMOVED, STRUCT_CHANGED, STRUCT_MAKE_JOINTS, STRUCT_BREAK_JOINTS };
 static void (*scriptOnStructure)(Node *n, int change) = nullptr;
@@ -508,14 +511,15 @@ static Node *toInstance(lua_State *L, int i) {
     return *(Node **)p;
 }
 
-enum NodeKind { K_NODE, K_PART, K_SCRIPT, K_TEXT, K_VALUE, K_HUMANOID, K_PLAYER, K_SOUND, K_GUI };
+enum NodeKind { K_NODE, K_PART, K_SCRIPT, K_TEXT, K_VALUE, K_HUMANOID, K_PLAYER, K_SOUND, K_GUI, K_LIGHT };
 // The class, worked out once per object (dynamic_cast is slow on the N900's ARM)
 static inline int nodeKind(Node *n) {
     if (n->scriptKind < 0) {
         n->scriptKind = dynamic_cast<Part*>(n) ? K_PART : dynamic_cast<ScriptNode*>(n) ? K_SCRIPT :
                         dynamic_cast<TextNode*>(n) ? K_TEXT : dynamic_cast<ValueNode*>(n) ? K_VALUE :
                         dynamic_cast<HumanoidNode*>(n) ? K_HUMANOID : dynamic_cast<PlayerNode*>(n) ? K_PLAYER :
-                        dynamic_cast<SoundNode*>(n) ? K_SOUND : dynamic_cast<GuiNode*>(n) ? K_GUI : K_NODE;
+                        dynamic_cast<SoundNode*>(n) ? K_SOUND : dynamic_cast<GuiNode*>(n) ? K_GUI :
+                        dynamic_cast<LightNode*>(n) ? K_LIGHT : K_NODE;
     }
     return n->scriptKind;
 }
@@ -672,7 +676,11 @@ static int mSaveValue(lua_State *L) {
     lua_getglobal(L, "tostring");
     lua_pushvalue(L, 3);
     lua_call(L, 1, 1);
-    p->data[key] = lua_tostring(L, -1);
+    const char *value = lua_tostring(L, -1);
+    // (kept for each player between visits on a server: within reason)
+    if (strlen(key) > 60 || (value && strlen(value) > 1000) || (p->data.size() >= 64 && !p->data.count(key)))
+        return luaL_error(L, "too much to save for one player");
+    p->data[key] = value ? value : "";
     return 0;
 }
 static int mLoadNumber(lua_State *L) {
@@ -693,6 +701,29 @@ static int mLoadBoolean(lua_State *L) {
     lua_pushboolean(L, it != p->data.end() && it->second == "true");
     return 1;
 }
+// httpStart(url [, data to post]): a number, or nil and why not
+static int luaHttpStart(lua_State *L) {
+    const char *url = luaL_checkstring(L, 1), *why = "this program can't reach the web";
+    size_t n = 0;
+    const char *data = lua_isnoneornil(L, 2) ? nullptr : luaL_checklstring(L, 2, &n);
+    std::string post = data ? std::string(data, n) : std::string();
+    int id = scriptHttpStart ? scriptHttpStart(url, data ? &post : nullptr, &why) : 0;
+    if (id) { lua_pushnumber(L, id); return 1; }
+    lua_pushnil(L);
+    lua_pushstring(L, why);
+    return 2;
+}
+// httpPoll(number): done, and then whether it worked and the answer
+static int luaHttpPoll(lua_State *L) {
+    bool ok = false;
+    std::string body;
+    bool done = !scriptHttpPoll || scriptHttpPoll(luaL_checkint(L, 1), ok, body);
+    lua_pushboolean(L, done);
+    lua_pushboolean(L, ok);
+    lua_pushlstring(L, body.data(), body.size());
+    return 3;
+}
+
 static int mWaitForDataReady(lua_State *L) { lua_pushboolean(L, 1); return 1; }
 
 // BadgeService: logged for now; the server will store badges per account.
@@ -1170,6 +1201,7 @@ static int instIndexName(lua_State *L, Node *n, const char *k) {
     if (JointNode *j = nodeKind(n) == K_NODE ? dynamic_cast<JointNode*>(n) : nullptr) if (jointGet(L, j, k)) return 1;
     if (LightingNode *l = nodeKind(n) == K_NODE ? dynamic_cast<LightingNode*>(n) : nullptr) if (lightingGet(L, l, k)) return 1;
     if (nodeKind(n) == K_GUI && guiGet(L, static_cast<GuiNode*>(n), k)) return 1;
+    if (nodeKind(n) == K_LIGHT && lightGet(L, static_cast<LightNode*>(n), k)) return 1;
     if (const Member *m = findMember(k)) {
         if (m->type == M_PROP) {
             if (getProperty(L, n, m->id)) return 1;
@@ -1197,6 +1229,7 @@ static int instIndexName(lua_State *L, Node *n, const char *k) {
 }
 
 static bool instSetName(lua_State *L, Node *n, const char *k) {
+    if (nodeKind(n) == K_LIGHT && lightSet(L, static_cast<LightNode*>(n), k)) return true;
     if (n->type[0] == 'C' && !strcmp(n->type, "Camera")) return true;       // the camera isn't scripted
     if (Mesh *m = nodeKind(n) == K_NODE ? dynamic_cast<Mesh*>(n) : nullptr) {
         if (!strcmp(k, "Scale") || !strcmp(k, "Offset")) {
@@ -1281,6 +1314,11 @@ static int instanceNew(lua_State *L) {
         n = m;
     } else if (!strcmp(c, "Decal") || !strcmp(c, "Texture")) n = new Decal;
     else if (!strcmp(c, "Explosion")) n = new ExplosionNode;
+    else if (!strcmp(c, "SpotLight") || !strcmp(c, "PointLight") || !strcmp(c, "DirectionalLight")) {
+        LightNode *l = new LightNode;
+        l->kind = c[0] == 'S' ? LIGHT_SPOT : c[0] == 'P' ? LIGHT_POINT : LIGHT_DIRECTIONAL;
+        n = l;
+    }
     else if (!strcmp(c, "HopperBin")) n = new HopperNode;
     else if (!strcmp(c, "Weld") || !strcmp(c, "ManualWeld") || !strcmp(c, "Snap") || !strcmp(c, "Glue") ||
              !strcmp(c, "Motor") || !strcmp(c, "Motor6D")) n = new JointNode;
@@ -1516,6 +1554,8 @@ static void scriptInit(Node *game, Node *workspace) {
     lua_register(L, "wait", luaWait);
     lua_register(L, "delay", luaDelay);
     lua_register(L, "spawn", luaSpawn);
+    lua_register(L, "httpStart", luaHttpStart);
+    lua_register(L, "httpPoll", luaHttpPoll);
     lua_register(L, "Wait", luaWait);
     lua_newtable(L);
     lua_setglobal(L, "shared");

@@ -1,11 +1,11 @@
 # The game server: the engine without graphics, plus Lua. Run:
 #   build_server/legacyblox-server place.rbxl
 TARGET   := build_server/legacyblox-server
-CXXFLAGS := -std=gnu++11 -O2 -g -ffast-math -Wall -Wno-unused-variable -Wno-unused-function -fno-exceptions -I..
+CXXFLAGS := -std=gnu++11 -O2 -g -ffast-math -Wall -Wno-unused-variable -Wno-unused-function -fno-exceptions -pthread -I..
 
 MBED := ../ThirdParty/mbedtls-build
 
-$(TARGET): ../Server/server.cpp ../Server/sim.h ../Server/lobby.h build_server/lua.o $(MBED)/server/libmbed.a $(wildcard ../CoreEngine/*/*.h ../*.h)
+$(TARGET): ../Server/server.cpp ../Server/sim.h ../Server/lobby.h ../Server/source.h ../CoreEngine/Net/http.h build_server/lua.o $(MBED)/server/libmbed.a $(wildcard ../CoreEngine/*/*.h ../*.h)
 	@mkdir -p build_server
 	$(CXX) $(CXXFLAGS) -I$(MBED)/include ../Server/server.cpp build_server/lua.o $(MBED)/server/libmbed.a -lm -o $(TARGET)
 

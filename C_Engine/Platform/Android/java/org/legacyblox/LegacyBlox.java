@@ -10,7 +10,9 @@ package org.legacyblox;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.media.AudioManager;
+import android.net.Uri;
 import android.opengl.GLSurfaceView;
 import android.os.Bundle;
 import android.os.Environment;
@@ -20,6 +22,11 @@ import android.view.MotionEvent;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 
 import javax.microedition.khronos.egl.EGL10;
 import javax.microedition.khronos.egl.EGLConfig;
@@ -31,7 +38,7 @@ public class LegacyBlox extends Activity {
         System.loadLibrary("legacyblox");
     }
 
-    static native void nativeSurfaceCreated(String baseDir, String filesDir);
+    static native void nativeSurfaceCreated(String baseDir, String filesDir, String contentDir);
     static native void nativeResize(int width, int height);
     static native boolean nativeFrame();
     static native void nativeKey(int keyCode, boolean down);
@@ -64,6 +71,24 @@ public class LegacyBlox extends Activity {
         });
     }
 
+    // legacyblox/places on the storage, where places go
+    private void makeFolders(File base) {
+        File places = new File(base, "places");
+        places.mkdirs();
+        File note = new File(places, "Put places here.txt");
+        if (!places.isDirectory() || note.exists()) return;     // (no storage just now, or made before)
+        try {
+            OutputStream out = new FileOutputStream(note);
+            try {
+                out.write("Copy .rbxl and .rbxlx place files into this folder.\r\n".getBytes());
+            } finally {
+                out.close();
+            }
+            // so that a computer connected by USB sees the new folder
+            sendBroadcast(new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(note)));
+        } catch (IOException ignored) { }
+    }
+
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -73,6 +98,7 @@ public class LegacyBlox extends Activity {
 
         final String baseDir = Environment.getExternalStorageDirectory().getAbsolutePath() + "/legacyblox";
         final String filesDir = getFilesDir().getAbsolutePath();
+        makeFolders(new File(baseDir));
 
         view = new GLSurfaceView(this) {
             @Override
@@ -100,7 +126,9 @@ public class LegacyBlox extends Activity {
         view.setEGLConfigChooser(new HardwareConfigChooser());
         view.setRenderer(new GLSurfaceView.Renderer() {
             public void onSurfaceCreated(GL10 gl, EGLConfig config) {
-                nativeSurfaceCreated(baseDir, filesDir);
+                // The app's own content, or else a folder copied to the storage
+                String content = Content.unpack(LegacyBlox.this);
+                nativeSurfaceCreated(baseDir, filesDir, content != null ? content : baseDir + "/content");
                 DisplayMetrics m = new DisplayMetrics();
                 getWindowManager().getDefaultDisplay().getMetrics(m);
                 float w = m.widthPixels / m.xdpi, h = m.heightPixels / m.ydpi;

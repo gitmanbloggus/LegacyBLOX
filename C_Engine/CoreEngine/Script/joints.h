@@ -92,6 +92,29 @@ static bool lightingSet(lua_State *L, LightingNode *l, const char *k) {
     return true;
 }
 
+static bool lightGet(lua_State *L, LightNode *l, const char *k) {
+    if (!strcmp(k, "Color")) pushColor3(L, l->color);
+    else if (!strcmp(k, "Brightness")) lua_pushnumber(L, l->brightness);
+    else if (!strcmp(k, "Range")) lua_pushnumber(L, l->range);
+    else if (!strcmp(k, "Angle")) lua_pushnumber(L, l->angle);
+    else if (!strcmp(k, "Enabled")) lua_pushboolean(L, l->enabled);
+    else return false;
+    return true;
+}
+
+static bool lightSet(lua_State *L, LightNode *l, const char *k) {
+    if (!strcmp(k, "Color")) {
+        LColor3 *c = (LColor3 *)luaL_checkudata(L, 3, MT_COLOR3);
+        l->color[0] = (float)c->r; l->color[1] = (float)c->g; l->color[2] = (float)c->b;
+    } else if (!strcmp(k, "Brightness") || !strcmp(k, "Range") || !strcmp(k, "Angle")) {
+        double v = luaL_checknumber(L, 3), most = k[0] == 'B' ? 10 : k[0] == 'R' ? 200 : 180;
+        (k[0] == 'B' ? l->brightness : k[0] == 'R' ? l->range : l->angle) = (float)(v > 0 ? v < most ? v : most : 0);
+    } else if (!strcmp(k, "Enabled")) l->enabled = lua_toboolean(L, 3) != 0;
+    else return false;
+    markDirty(l, k);
+    return true;
+}
+
 static int mSetMinutes(lua_State *L) {
     LightingNode *l = dynamic_cast<LightingNode*>(toInstance(L, 1));
     if (!l) return luaL_error(L, "SetMinutesAfterMidnight: not Lighting");

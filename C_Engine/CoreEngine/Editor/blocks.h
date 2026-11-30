@@ -34,13 +34,14 @@
 // variable's name.
 enum BlockValue { BV_NONE, BV_OBJECT, BV_NUMBER, BV_TEXT, BV_COLOUR, BV_CHOICE, BV_ANY, BV_BOOL, BV_NAME };
 enum BlockGroup { BG_EVENTS, BG_CONTROL, BG_LOOKS, BG_MOTION, BG_PLAYER, BG_GAME, BG_NPC, BG_RAYS, BG_VARS, BG_LOGIC,
-                  BG_MATH, BG_DATA, BG_COUNT };
+                  BG_MATH, BG_DATA, BG_SERVICE, BG_STORAGE, BG_COUNT };
 // What a reporter gives
 enum BlockReports { BR_NOTHING, BR_VALUE, BR_BOOL, BR_OBJECT };
 
 static const char *const blockGroupNames[BG_COUNT] = {"Events", "Control", "Looks", "Motion", "Player", "Game",
                                                       "Characters", "Rays and rain", "Variables", "Conditions",
-                                                      "Numbers and text", "Objects and data"};
+                                                      "Numbers and text", "Objects and data", "EventService",
+                                                      "ServerStorage"};
 
 #define BLOCK_VALUES 5
 
@@ -196,6 +197,45 @@ static const BlockKind blockKinds[] = {
     {"playername", BG_DATA, false, false, "the player's name", {}, {}, nullptr, BR_VALUE},
     {"playerstat", BG_DATA, false, false, "the player's {}", {BV_TEXT}, {"Points"}, nullptr, BR_VALUE},
     {"said", BG_DATA, false, false, "what was said", {}, {}, nullptr, BR_VALUE},
+    {"playercount", BG_DATA, false, false, "number of players", {}, {}, nullptr, BR_VALUE},
+    {"randomchild", BG_DATA, false, false, "a random thing in {}", {BV_OBJECT}, {"ServerStorage"}, nullptr, BR_OBJECT},
+
+    // Clones, as in Scratch: a clone runs its scripts' "When I start as a clone"
+    // (and its other events), not "When the game starts"
+    {"clonestart", BG_CONTROL, true, true, "When I start as a clone", {}, {}, nullptr},
+    {"clone", BG_CONTROL, false, false, "Create a clone of {}", {BV_OBJECT}, {"this"}, nullptr},
+    {"unclone", BG_CONTROL, false, false, "Delete this clone", {}, {}, nullptr},
+    {"isclone", BG_LOGIC, false, false, "I am a clone", {}, {}, nullptr, BR_BOOL},
+
+    // Events reach every script in the place
+    {"received", BG_SERVICE, true, true, "When event {} is received", {BV_TEXT}, {"swap map"}, nullptr},
+    {"send", BG_SERVICE, false, false, "Send event {} with {}", {BV_TEXT, BV_ANY}, {"swap map", ""}, nullptr},
+    {"eventvalue", BG_SERVICE, false, false, "the event's value", {}, {}, nullptr, BR_VALUE},
+    // The web: on a server only if it allows it (--web-requests)
+    {"webpost", BG_SERVICE, false, false, "Send {} to web page {}", {BV_ANY, BV_TEXT}, {"hello", "https://example.com/"},
+     nullptr},
+    {"webget", BG_SERVICE, false, false, "web page {}", {BV_TEXT}, {"https://example.com/"}, nullptr, BR_VALUE},
+    {"field", BG_SERVICE, false, false, "{} in the JSON {}", {BV_TEXT, BV_ANY}, {"name", ""}, nullptr, BR_VALUE},
+
+    // Things kept out of the world until wanted, and what is kept for players
+    {"fetch", BG_STORAGE, false, false, "Put a copy of {} into {}", {BV_OBJECT, BV_OBJECT},
+     {"ServerStorage", "Workspace"}, nullptr},
+    {"stash", BG_STORAGE, false, false, "Move {} into {}", {BV_OBJECT, BV_OBJECT}, {"this", "ServerStorage"}, nullptr},
+    {"empty", BG_STORAGE, false, false, "Remove everything inside {}", {BV_OBJECT}, {"this"}, nullptr},
+    {"savestat", BG_STORAGE, false, false, "Save the player's {}", {BV_TEXT}, {"Points"}, nullptr},
+    {"loadstat", BG_STORAGE, false, false, "Load the player's saved {}", {BV_TEXT}, {"Points"}, nullptr},
+    {"savedata", BG_STORAGE, false, false, "Save for the player {} as {}", {BV_TEXT, BV_ANY}, {"level", "1"}, nullptr},
+    {"saved", BG_STORAGE, false, false, "the player's saved {}", {BV_TEXT}, {"level"}, nullptr, BR_VALUE},
+
+    {"forall", BG_PLAYER, false, true, "For every player", {}, {}, nullptr},
+    {"tpall", BG_PLAYER, false, false, "Send every player to {}", {BV_OBJECT}, {"this"}, nullptr},
+    {"tpxyz", BG_PLAYER, false, false, "Send the player to x {} y {} z {}", {BV_NUMBER, BV_NUMBER, BV_NUMBER},
+     {"0", "20", "0"}, nullptr},
+    {"giveitem", BG_PLAYER, false, false, "Give the player {}", {BV_OBJECT}, {"ServerStorage"}, nullptr},
+    {"takeitem", BG_PLAYER, false, false, "Take {} from the player", {BV_TEXT}, {"Tool"}, nullptr},
+    {"givescript", BG_PLAYER, false, false, "Put the script {} in the player", {BV_OBJECT}, {"ServerStorage"}, nullptr},
+
+    {"hint", BG_GAME, false, false, "Show {} at the top for {} s", {BV_ANY, BV_NUMBER}, {"Meteors incoming!", "5"}, nullptr},
 };
 #define BLOCK_KINDS ((int)(sizeof(blockKinds) / sizeof(blockKinds[0])))
 
@@ -486,6 +526,13 @@ static std::string blockReporter(const Block &r) {
     if (id == "playername") return "(player and player.Name or \"\")";
     if (id == "playerstat") return call("playerstat", "player", blockText(r, 0));
     if (id == "said") return "(said or \"\")";
+    if (id == "playercount") return "#game.Players:GetChildren()";
+    if (id == "randomchild") return call("randomchild", blockObj(r, 0));
+    if (id == "isclone") return "cloned()";
+    if (id == "eventvalue") return "(eventvalue or \"\")";
+    if (id == "webget") return call("web", blockText(r, 0));
+    if (id == "field") return call("field", blockText(r, 0), blockAny(r, 1));
+    if (id == "saved") return "(player and player:LoadString(" + blockText(r, 0) + ") or \"\")";
     return "nil";
 }
 
@@ -614,6 +661,32 @@ static void blockOne(const Block &b, int n, std::string &out, bool loop) {
     else if (id == "hurt") blockLine(out, n, "if humanoid then humanoid.Health = humanoid.Health - " + blockNum(b, 0) + " end");
     else if (id == "heal") blockLine(out, n, "if humanoid then humanoid.Health = humanoid.Health + " + blockNum(b, 0) + " end");
     else if (id == "speed") blockLine(out, n, "if humanoid then humanoid.WalkSpeed = " + blockNum(b, 0) + " end");
+    else if (id == "clone") with(0, "lastcopy = newclone(t)");
+    else if (id == "unclone") blockLine(out, n, "if unclone() then return end");
+    else if (id == "send") blockLine(out, n, "send(" + blockText(b, 0) + ", " + blockAny(b, 1) + ", player)");
+    else if (id == "webpost") blockLine(out, n, "web(" + blockText(b, 1) + ", " + blockText(b, 0) + ")");
+    else if (id == "fetch") both(0, 1, "lastcopy = fetch(t, to)");
+    else if (id == "stash") both(0, 1, "stash(t, to)");
+    else if (id == "empty") with(0, "empty(t)");
+    else if (id == "savestat")
+        blockLine(out, n, "if player then local name = " + blockText(b, 0) + " player:SaveNumber(name, stat(player, name).Value) end");
+    else if (id == "loadstat")
+        blockLine(out, n, "if player then local name = " + blockText(b, 0) + " stat(player, name).Value = player:LoadNumber(name) end");
+    else if (id == "savedata")
+        blockLine(out, n, "if player then player:SaveString(" + blockText(b, 0) + ", text(" + blockAny(b, 1) + ")) end");
+    else if (id == "tpall") with(0, "everyone(t)");
+    else if (id == "tpxyz") blockLine(out, n, "if character then character:MoveTo(" + vector(0) + ") end");
+    else if (id == "giveitem") with(0, "if player then giveitem(player, t) end");
+    else if (id == "takeitem") blockLine(out, n, "if player then takeitem(player, " + blockText(b, 0) + ") end");
+    else if (id == "givescript") with(0, "if character then givescript(character, t) end");
+    else if (id == "hint") blockLine(out, n, "hint(" + blockText(b, 0) + ", " + blockNum(b, 1) + ")");
+    else if (id == "forall") {
+        blockLine(out, n, "for _, player in ipairs(game.Players:GetChildren()) do");
+        blockLine(out, n + 1, "local character = player.Character");
+        blockLine(out, n + 1, "local humanoid = character and character:FindFirstChild(\"Humanoid\")");
+        blockLua(b.body, n + 1, out, true);
+        blockLine(out, n, "end");
+    }
     else if (id == "teleport")
         with(0, "if character then character:MoveTo(position(t) + Vector3.new(0, 5, 0)) end");
     else if (id == "message") blockLine(out, n, "message(" + blockText(b, 0) + ", " + blockNum(b, 1) + ")");
@@ -937,8 +1010,13 @@ static const BlockHelper blockHelpers[] = {
      "  end\n"
      "  return c\n"
      "end\n"},
+    {"inworld",
+     "local function inworld(t)\n"
+     "  return t ~= nil and (t == workspace or t:IsDescendantOf(workspace))\n"
+     "end\n"},
     {"putcopy",
      "local function putcopy(c, parent)\n"
+     "  if not inworld(parent) then parent = workspace end\n"
      "  c.Parent = parent\n"
      "  if not c:IsA(\"BasePart\") then c:MakeJoints() end\n"
      "  return c\n"
@@ -975,6 +1053,150 @@ static const BlockHelper blockHelpers[] = {
      "    value.Parent = board\n"
      "  end\n"
      "  return value\n"
+     "end\n"},
+    // Clones carry a mark; a script in one, or under one, is a clone's
+    {"markedclone",
+     "local function markedclone()\n"
+     "  local at = this\n"
+     "  while at and at ~= game do\n"
+     "    if at:FindFirstChild(\"IsClone\") then return at end\n"
+     "    at = at.Parent\n"
+     "  end\n"
+     "end\n"},
+    {"cloned",
+     "local function cloned()\n"
+     "  return markedclone() ~= nil\n"
+     "end\n"},
+    {"unclone",
+     "local function unclone()\n"
+     "  local clone = markedclone()\n"
+     "  if not clone then return false end\n"
+     "  clone:Remove()\n"
+     "  return true\n"
+     "end\n"},
+    // (no more than 200 at once, or clones making clones would never end)
+    {"newclone",
+     "local function newclone(t)\n"
+     "  local alive = {}\n"
+     "  for _, c in ipairs(shared.clones or {}) do\n"
+     "    if c.Parent then table.insert(alive, c) end\n"
+     "  end\n"
+     "  shared.clones = alive\n"
+     "  if #alive >= 200 then return end\n"
+     "  local c = t:Clone()\n"
+     "  if not c:FindFirstChild(\"IsClone\") then\n"
+     "    local mark = Instance.new(\"BoolValue\")\n"
+     "    mark.Name = \"IsClone\"\n"
+     "    mark.Parent = c\n"
+     "  end\n"
+     "  table.insert(alive, c)\n"
+     "  return putcopy(c, t.Parent)\n"
+     "end\n"},
+    // Events: every script's listeners are kept where all scripts see them
+    {"listen",
+     "local function listen(name, run)\n"
+     "  local bus = shared.events or {}\n"
+     "  shared.events = bus\n"
+     "  bus[name] = bus[name] or {}\n"
+     "  table.insert(bus[name], {run = run, from = script})\n"
+     "end\n"},
+    {"send",
+     "local function send(name, value, player)\n"
+     "  local list = shared.events and shared.events[name]\n"
+     "  if not list then return end\n"
+     "  for i = #list, 1, -1 do\n"
+     "    -- (a script that has been removed no longer hears)\n"
+     "    if not list[i].from:IsDescendantOf(game) then table.remove(list, i) end\n"
+     "  end\n"
+     "  for _, listener in ipairs(list) do\n"
+     "    spawn(function() listener.run(value, player) end)\n"
+     "  end\n"
+     "end\n"},
+    {"web",
+     "local function web(url, data)\n"
+     "  local id = httpStart(url, data)\n"
+     "  if not id then return \"\" end\n"
+     "  while true do\n"
+     "    local done, ok, body = httpPoll(id)\n"
+     "    if done then return ok and body or \"\" end\n"
+     "    wait(0.1)\n"
+     "  end\n"
+     "end\n"},
+    {"field",
+     "local function field(name, json)\n"
+     "  local key = '\"' .. string.gsub(name, \"%W\", \"%%%0\") .. '\"%s*:%s*'\n"
+     "  json = tostring(json)\n"
+     "  return string.match(json, key .. '\"(.-)\"') or string.match(json, key .. \"([^,}%]%s]+)\") or \"\"\n"
+     "end\n"},
+    {"fetch",
+     "local function fetch(t, to)\n"
+     "  local c = t:Clone()\n"
+     "  if not c then return end\n"
+     "  c.Parent = to\n"
+     "  if inworld(to) and not c:IsA(\"BasePart\") then c:MakeJoints() end\n"
+     "  return c\n"
+     "end\n"},
+    {"stash",
+     "local function stash(t, to)\n"
+     "  t.Parent = to\n"
+     "  if inworld(to) and not t:IsA(\"BasePart\") then t:MakeJoints() end\n"
+     "end\n"},
+    {"empty",
+     "local function empty(t)\n"
+     "  for _, c in ipairs(t:GetChildren()) do\n"
+     "    -- (never the players, nor the camera)\n"
+     "    if not c:FindFirstChild(\"Humanoid\") and c.className ~= \"Camera\" and c ~= script then c:Remove() end\n"
+     "  end\n"
+     "end\n"},
+    {"randomchild",
+     "local function randomchild(t)\n"
+     "  local all = t and t:GetChildren()\n"
+     "  if all and #all > 0 then return all[math.random(#all)] end\n"
+     "end\n"},
+    // Everyone, spread over the top of a part
+    {"everyone",
+     "local function everyone(t)\n"
+     "  local at, size = position(t), Vector3.new(0, 0, 0)\n"
+     "  if t:IsA(\"BasePart\") then size = t.Size end\n"
+     "  for _, p in ipairs(game.Players:GetChildren()) do\n"
+     "    local c = p.Character\n"
+     "    if c then\n"
+     "      c:MoveTo(at + Vector3.new((math.random() - 0.5) * size.x * 0.7, size.y / 2 + 4,\n"
+     "                                (math.random() - 0.5) * size.z * 0.7))\n"
+     "    end\n"
+     "  end\n"
+     "end\n"},
+    // A tool, or every tool in a folder
+    {"giveitem",
+     "local function giveitem(player, item)\n"
+     "  local bag = player:FindFirstChild(\"Backpack\")\n"
+     "  if not bag then return end\n"
+     "  local all = {item}\n"
+     "  if item.className ~= \"Tool\" and item.className ~= \"HopperBin\" then all = item:GetChildren() end\n"
+     "  for _, t in ipairs(all) do\n"
+     "    if t.className == \"Tool\" or t.className == \"HopperBin\" then t:Clone().Parent = bag end\n"
+     "  end\n"
+     "end\n"},
+    {"takeitem",
+     "local function takeitem(player, name)\n"
+     "  for _, holder in ipairs({player:FindFirstChild(\"Backpack\"), player.Character}) do\n"
+     "    local item = holder and holder:FindFirstChild(name)\n"
+     "    if item then item:Remove() end\n"
+     "  end\n"
+     "end\n"},
+    {"givescript",
+     "local function givescript(character, from)\n"
+     "  if from.className ~= \"Script\" then return end\n"
+     "  local c = from:Clone()\n"
+     "  c.Disabled = false\n"
+     "  c.Parent = character\n"
+     "end\n"},
+    {"hint",
+     "local function hint(words, seconds)\n"
+     "  local h = Instance.new(\"Hint\")\n"
+     "  h.Text = words\n"
+     "  h.Parent = workspace\n"
+     "  game:GetService(\"Debris\"):AddItem(h, seconds)\n"
      "end\n"},
     {"ray",
      "local function ray(from, aim, range, colour, found)\n"
@@ -1128,7 +1350,17 @@ static std::string blockSource(const std::vector<Block> &list) {
         if (!blockKinds[b.kind].event) continue;
         code += "\n";
         if (id == "start") {
-            code += "spawn(function()\n  local player, character, humanoid\n";
+            code += "if not cloned() then spawn(function()\n  local player, character, humanoid\n";
+            blockLua(b.body, 1, code, false);
+            code += "end) end\n";
+        } else if (id == "clonestart") {
+            code += "if cloned() then spawn(function()\n  local player, character, humanoid\n";
+            blockLua(b.body, 1, code, false);
+            code += "end) end\n";
+        } else if (id == "received") {
+            code += "listen(" + blockQuote(b.values[0]) + ", function(eventvalue, player)\n"
+                    "  local character = player and player.Character\n"
+                    "  local humanoid = character and character:FindFirstChild(\"Humanoid\")\n";
             blockLua(b.body, 1, code, false);
             code += "end)\n";
         } else if (id == "every") {

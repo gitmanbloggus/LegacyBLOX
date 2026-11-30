@@ -97,7 +97,6 @@ static std::string tlsHmac(const std::string &key, const std::string &text) {
     return tlsHex(out, 32);
 }
 
-#ifndef OB_SERVER
 #include "roots.h"
 
 // For wss://: the certificate must be signed by one of the known authorities,
@@ -111,6 +110,10 @@ static bool tlsWebInit() {
     if (mbedtls_x509_crt_parse(&tlsShared.roots, (const unsigned char *)netRoots, sizeof(netRoots)) < 0 ||
         mbedtls_ssl_config_defaults(c, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT))
         return false;
+#ifdef OB_SERVER
+    // A server also trusts what its system does, for scripts' web requests
+    mbedtls_x509_crt_parse_file(&tlsShared.roots, "/etc/ssl/certs/ca-certificates.crt");
+#endif
 #ifdef OB_HOST_DESKTOP_GL
     // Testing on a PC: one more authority, from a file
     if (const char *extra = getenv("OB_WEB_CA")) mbedtls_x509_crt_parse_file(&tlsShared.roots, extra);
@@ -123,7 +126,6 @@ static bool tlsWebInit() {
     tlsShared.webReady = true;
     return true;
 }
-#endif
 
 // ---- one connection ----------------------------------------------------------------
 
@@ -167,7 +169,6 @@ static TlsLink *tlsOpen(int fd, bool server) {
     return l;
 }
 
-#ifndef OB_SERVER
 static TlsLink *tlsOpenWeb(int fd, const std::string &host) {
     if (!tlsWebInit()) return nullptr;
     TlsLink *l = new TlsLink;
@@ -180,7 +181,6 @@ static TlsLink *tlsOpenWeb(int fd, const std::string &host) {
     mbedtls_ssl_set_bio(&l->ssl, &l->fd, tlsSocketSend, tlsSocketRecv, nullptr);
     return l;
 }
-#endif
 
 // 1: ready, 0: not yet, -1: failed.
 static int tlsHandshake(TlsLink *l) {

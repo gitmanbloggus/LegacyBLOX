@@ -282,30 +282,36 @@ static bool collideSphere(const CollideShape &s, V3 p, float r, V3 *n, float *de
 }
 
 // Static shapes near a point (within r) into out, as indexes into collideWorld.shapes.
-static void collideQuery(V3 p, float r, std::vector<int> &out) {
+// (The stamps mark those taken; each thread asking needs its own.)
+static void collideQueryWith(V3 p, float r, std::vector<int> &out, std::vector<int> &stamp, int &stampNow) {
     out.clear();
-    if (++collideWorld.stampNow == 0) {
-        collideWorld.stamp.assign(collideWorld.stamp.size(), 0);
-        collideWorld.stampNow = 1;
+    if (stamp.size() < collideWorld.shapes.size()) stamp.resize(collideWorld.shapes.size(), 0);
+    if (++stampNow == 0) {
+        stamp.assign(stamp.size(), 0);
+        stampNow = 1;
     }
-    int now = collideWorld.stampNow;
+    int now = stampNow;
     for (size_t i = 0; i < collideWorld.big.size(); i++) out.push_back(collideWorld.big[i]);
 
     int x0 = (int)floorf((p.x - r) / COLLIDE_CELL), x1 = (int)floorf((p.x + r) / COLLIDE_CELL);
     int z0 = (int)floorf((p.z - r) / COLLIDE_CELL), z1 = (int)floorf((p.z + r) / COLLIDE_CELL);
     for (int cx = x0; cx <= x1; cx++) {
         for (int cz = z0; cz <= z1; cz++) {
-            std::unordered_map<long long, std::vector<int> >::iterator it =
+            std::unordered_map<long long, std::vector<int> >::const_iterator it =
                 collideWorld.cells.find(collideCellKey(cx, cz));
             if (it == collideWorld.cells.end()) continue;
             for (size_t k = 0; k < it->second.size(); k++) {
                 int idx = it->second[k];
-                if (collideWorld.stamp[idx] == now) continue;
-                collideWorld.stamp[idx] = now;
+                if (stamp[idx] == now) continue;
+                stamp[idx] = now;
                 out.push_back(idx);
             }
         }
     }
+}
+
+static void collideQuery(V3 p, float r, std::vector<int> &out) {
+    collideQueryWith(p, r, out, collideWorld.stamp, collideWorld.stampNow);
 }
 
 // Visit every shape (static and dynamic) that may touch a sphere.

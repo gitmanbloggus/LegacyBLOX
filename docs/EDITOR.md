@@ -9,7 +9,9 @@ make -C C_Engine editor-host                     # a PC window, for testing
 OB_SIZE=1280x800 OB_INCHES=10.1 C_Engine/Makefiles/build_n900_host/legacyblox-editor
 ```
 
-It reads the same `/sdcard/legacyblox` folder as the game, including the client content.
+It uses the same `/sdcard/legacyblox` folder as the game, and makes it on its first start. The
+client content comes from inside the app if built with `CLIENT_CONTENT`
+([README](../README.md#android)), else from `legacyblox/content`.
 
 ## Requirements
 
@@ -58,6 +60,13 @@ near the minimum. Smaller or weaker devices are told so when the app starts.
 - Insert also makes models, scripts, values, messages and GUI objects, inside what is selected
   (GUI objects go to StarterGui). With a GUI object selected the screen GUI is drawn over the view.
 - Save, and Play to try the saved place, returning to the editor afterwards.
+- To put an object inside another, hold it in the Explorer until its name follows your finger, then
+  drop it on the other. Drag past the top or bottom edge to scroll.
+- **ServerStorage** keeps things out of the world until a script wants them (maps, tools), and
+  **StarterPack** holds the tools players are given. Insert > **Tool** makes one with a handle.
+- **Lights:** a Spotlight or Lamp goes inside a part and shines from it; Sunlight lights everything
+  from one side. Spotlights paint a pool of light on what they point at. At most four light the
+  parts at once (the nearest), and there are no shadows.
 - Saving keeps every property and script in the file, including those the engine doesn't use.
 
 ## Block scripts
@@ -93,6 +102,18 @@ right.
   rotation or size, face another thing. Models move whole.
 - **Copies** stay until a block removes them ("Remove after" does it later), and can be made at a
   position or where another thing is.
+
+- **Clones** work as in Scratch: "Create a clone of" copies an object with its scripts; the copy
+  runs "When I start as a clone" (not "When the game starts") and can delete itself. At most 200.
+- **EventService:** "Send event" runs every "When event is received" block in the place, in any
+  script, with a value; the player who set it off stays "the player" there. Web page blocks fetch
+  or send text over http and https, and pick a field out of JSON. A server must allow them, and
+  they never reach private addresses.
+- **ServerStorage blocks:** put a copy of a stored thing into the world, move things in, empty a
+  folder, pick a random thing (a random map), and keep a player's points or other data between
+  visits (signed-in players, on a server).
+- **Players:** do something for every player, send everyone somewhere, give and take tools, put a
+  script in the player, and a message at the top of the screen.
 
 A code door: in a script inside the door, under "When a player says" with an empty box, set `code`
 to join `code` and what was said; If `code` = `1234`, glide the door up, wait, and glide it down.

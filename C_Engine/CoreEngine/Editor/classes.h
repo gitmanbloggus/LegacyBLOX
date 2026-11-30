@@ -35,6 +35,13 @@ static void editorRows(Node *n, std::vector<EditorRow> &out) {
         if (v->kind == VALUE_STRING) editorRow(out, "Value", "Value", "string", PK_STRING, &v->str);
         else if (v->kind == VALUE_NUMBER)
             editorRow(out, "Value", "Value", v->integer ? "int" : "double", PK_DOUBLE, &v->number);
+    } else if (LightNode *l = dynamic_cast<LightNode*>(n)) {
+        editorRow(out, "On", "Enabled", "bool", PK_BOOL, &l->enabled);
+        editorRow(out, "Colour", "Color", "Color3", PK_COLOR, l->color);
+        editorRow(out, "Brightness", "Brightness", "float", PK_FLOAT, &l->brightness);
+        if (l->kind != LIGHT_DIRECTIONAL) editorRow(out, "Reach", "Range", "float", PK_FLOAT, &l->range);
+        if (l->kind == LIGHT_SPOT) editorRow(out, "Angle", "Angle", "float", PK_FLOAT, &l->angle);
+        if (l->kind != LIGHT_POINT) editorRow(out, "Shines from", "Face", "token", PK_CHOICE, &l->face, faces, 6);
     } else if (TextNode *t = dynamic_cast<TextNode*>(n)) {
         editorRow(out, "Text", "Text", "string", PK_STRING, &t->text);
     } else if (SoundNode *snd = dynamic_cast<SoundNode*>(n)) {
@@ -155,15 +162,20 @@ static std::string placeRow(Node *n, const EditorRow &r) {
 }
 
 // What Insert makes besides parts
-static const char *const editorObjects[10] = {"Model", "Script", "LocalScript", "StringValue", "IntValue",
-                                              "Message", "ScreenGui", "Frame", "TextLabel", "TextButton"};
+#define EDITOR_OBJECTS 15
+static const char *const editorObjects[EDITOR_OBJECTS] = {
+    "Model", "Script", "LocalScript", "StringValue", "IntValue", "Message", "ScreenGui", "Frame", "TextLabel",
+    "TextButton", "Tool", "Hint", "SpotLight", "PointLight", "DirectionalLight"};
 
-static const char *const editorObjectNames[10] = {"Model", "Script", "Local", "Text", "Number",
-                                                  "Message", "Screen", "Frame", "Label", "Button"};
+static const char *const editorObjectNames[EDITOR_OBJECTS] = {
+    "Model", "Script", "Local", "Text", "Number", "Message", "Screen", "Frame", "Label", "Button", "Tool", "Hint",
+    "Spotlight", "Lamp", "Sunlight"};
 
 static Node *editorMake(const char *type) {
     Node *n = xs_newNodeForClass(type);
     snprintf(n->name, sizeof(n->name), "%s", type);
+    if (LightNode *l = dynamic_cast<LightNode*>(n))
+        if (l->kind == LIGHT_SPOT) l->face = 4;     // a new spotlight shines down
     if (ScriptNode *s = dynamic_cast<ScriptNode*>(n)) s->source = "";
     if (GuiNode *g = dynamic_cast<GuiNode*>(n)) {
         g->size[1] = g->kind == GUI_FRAME ? 300.0f : 160.0f;

@@ -33,6 +33,9 @@ static struct {
     float treeScroll = 0, propScroll = 0;
     UiField rename;
     Node *renaming = nullptr;
+    // An object held in the Explorer, to be dropped into another
+    Node *carried = nullptr, *pressed = nullptr;
+    double pressedAt = 0;
     UiField values[10];             // the typed properties of the selected object
     Node *valuesOf = nullptr;
     // A part held under a finger in Move mode, and then dragged
@@ -86,6 +89,7 @@ static void editorClose() {
     physics = PhysicsWorld();
     deleteTree(editor.dataModel);
     editor.dataModel = editor.workspace = editor.selected = editor.renaming = editor.valuesOf = nullptr;
+    editor.carried = editor.pressed = nullptr;
     placeEdited.clear();
     editor.drag = decltype(editor.drag)();
     editor.live.clear();
@@ -107,6 +111,16 @@ static bool editorOpen(const std::string &path, const std::string &name) {
     editor.dataModel = dm;
     editor.workspace = findWorkspace(dm);
     if (!editor.workspace) editor.workspace = dm;
+    // The places things are kept in, to be dropped into
+    static const char *const services[3] = {"ServerStorage", "StarterPack", "EventService"};
+    for (int i = 0; i < 3; i++) {
+        if (findChildOfType(dm, services[i])) continue;
+        Node *service = xs_newNodeForClass(services[i]);
+        snprintf(service->name, sizeof(service->name), "%s", services[i]);
+        snprintf(service->type, sizeof(service->type), "%s", services[i]);
+        service->SetParent(dm);
+    }
+    editor.carried = editor.pressed = nullptr;
     gameWorld = editor.workspace;
     gameLighting = LightingNode();
     if (LightingNode *l = findLighting(dm)) gameLighting = *l;
@@ -323,7 +337,21 @@ static void editorInsertObject(const char *type) {
             }
         }
     }
+    // A tool goes where players are given it from, with a handle to hold
+    if (!strcmp(type, "Tool")) {
+        Node *pack = findChildOfType(editor.dataModel, "StarterPack");
+        if (pack && (in == editor.workspace || !editor.selected)) in = pack;
+        Part *handle = new Part;
+        snprintf(handle->name, sizeof(handle->name), "Handle");
+        snprintf(handle->type, sizeof(handle->type), "Part");
+        handle->parent = nullptr;
+        handle->scale.x = 1; handle->scale.y = 0.8f; handle->scale.z = 4;
+        handle->color = 199;
+        handle->surface[FACE_TOP] = handle->surface[FACE_BOTTOM] = SURF_SMOOTH;
+        handle->SetParent(n);
+    }
     n->SetParent(in);
+    if (gameInWorld(n)) editorFresh(n);
     for (Node *p = in; p; p = p->parent) editor.open.insert(p);
     editor.selected = n;
     editor.propScroll = 0;
@@ -662,6 +690,21 @@ static bool editorButton(float &x, float w, const char *label, bool on = false) 
 #include "blockui.h"
 #include "publish.h"
 
+// Move an object, with all it holds, into another. False if it can't go there.
+static bool editorMoveInto(Node *n, Node *target) {
+    if (!n || !target || !n->parent || n->parent == editor.dataModel || target == editor.dataModel) return false;
+    for (Node *p = target; p; p = p->parent) if (p == n) return false;
+    if (n->parent == target) return false;
+    if (gameInWorld(n)) editorForget(n);
+    n->Reparent(target);
+    if (gameInWorld(n)) editorFresh(n);
+    for (Node *p = target; p; p = p->parent) editor.open.insert(p);
+    editor.selected = n;
+    editor.dirty = true;
+    editor.status.clear();
+    return true;
+}
+
 static void editorExplorer(float x, float y, float w, float h) {
     float s = editorScale(), row = 30 * s;
     std::vector<std::pair<Node*, int> > rows;
@@ -675,7 +718,28 @@ static void editorExplorer(float x, float y, float w, float h) {
             for (size_t i = at.first->children.size(); i > 0; i--)
                 stack.push_back(std::make_pair(at.first->children[i - 1], at.second + 1));
     }
-    browseScroll(x, y, w, h, rows.size() * row, editor.treeScroll);
+    // Holding a finger still on a name picks the object up
+    if (!ui.pointerDown) editor.pressed = nullptr;
+    if (editor.pressed && !editor.carried && ui.dragged) editor.pressed = nullptr;     // that is scrolling
+    if (editor.pressed && !editor.carried && platformTime() - editor.pressedAt > 0.4) {
+        if (editor.pressed->parent && editor.pressed->parent != editor.dataModel) {
+            editor.carried = editor.selected = editor.pressed;
+            editor.status = "Drag it onto the object to put it in";
+        }
+        editor.pressed = nullptr;
+    }
+    Node *over = nullptr;
+    if (editor.carried) {
+        // Near the top or bottom the list moves along
+        float most = fmaxf(0, rows.size() * row - h);
+        // (only right at the edge, so the end rows can still be dropped on)
+        if (ui.py < y + 6 * s) editor.treeScroll = fmaxf(0, editor.treeScroll - 7 * s);
+        if (ui.py > y + h - 6 * s) editor.treeScroll = fminf(most, editor.treeScroll + 7 * s);
+        int at = (int)floorf((ui.py - y + editor.treeScroll) / row);
+        if (uiInside(x, y, w, h, ui.px, ui.py) && at >= 0 && at < (int)rows.size()) over = rows[at].first;
+    } else {
+        browseScroll(x, y, w, h, rows.size() * row, editor.treeScroll);
+    }
     size_t first = (size_t)(editor.treeScroll / row);
     for (size_t i = first; i < rows.size(); i++) {
         float ry = y + i * row - editor.treeScroll;
@@ -694,12 +758,24 @@ static void editorExplorer(float x, float y, float w, float h) {
                        !strcmp(n->type, "Model") ? uiRGBA(230, 130, 70) : uiRGBA(100, 110, 130);
         uiRect(ix + 32 * s, ry + 10 * s, 10 * s, 10 * s, sort);
         if (n == editor.selected) uiRect(nx, ry, x + w - 22 * s - nx, row, uiRGBA(40, 110, 200, 200));
-        if (ui.releasedThisFrame && !ui.dragged && uiInside(nx, ry, x + w - 22 * s - nx, row, ui.pressX, ui.pressY) &&
-            editor.popup == POPUP_NONE) {
+        if (n == over && n != editor.carried) uiRect(x, ry, w - 22 * s, row, uiRGBA(240, 200, 60, 130));
+        bool onName = uiInside(nx, ry, x + w - 22 * s - nx, row, ui.pressX, ui.pressY) && editor.popup == POPUP_NONE;
+        if (ui.pressedThisFrame && onName) { editor.pressed = n; editor.pressedAt = platformTime(); }
+        if (ui.releasedThisFrame && !ui.dragged && onName && !editor.carried) {
             editor.selected = n;
             editor.propScroll = 0;
         }
         uiTextFit(nx + 4 * s, ry + 6 * s, 17 * s, n->name[0] ? n->name : n->type, x + w - 28 * s - nx, UI_TEXT);
+    }
+    if (editor.carried) {
+        Node *held = editor.carried;
+        uiTextFit(ui.px - 90 * s, ui.py - 34 * s, 20 * s, held->name[0] ? held->name : held->type, 180 * s,
+                  uiRGBA(255, 215, 90));
+        if (!ui.pointerDown) {
+            editor.carried = nullptr;
+            editor.status.clear();
+            if (over && over != held && !editorMoveInto(held, over)) editor.status = "It can't go in there";
+        }
     }
 }
 
@@ -812,7 +888,7 @@ static void editorProperties(float x, float y, float w, float h) {
 static void editorPopups() {
     float s = editorScale(), w = (float)ui.width, h = (float)ui.height;
     if (editor.popup == POPUP_NONE || editor.popup == POPUP_LEAVE) return;
-    float pw = 520 * s, ph = (editor.popup == POPUP_INSERT ? 450 : 330) * s, x = (w - pw) * 0.5f, y = 70 * s;
+    float pw = 520 * s, ph = (editor.popup == POPUP_INSERT ? 508 : 330) * s, x = (w - pw) * 0.5f, y = 62 * s;
     uiRect(x, y, pw, ph, uiRGBA(15, 20, 30, 245));
     Part *p = dynamic_cast<Part*>(editor.selected);
     bool done = uiButton(x + pw - 110 * s, y + ph - 50 * s, 100 * s, 40 * s, "Close", false, true);
@@ -830,8 +906,8 @@ static void editorPopups() {
             done = true;
         }
         uiText(x + 12 * s, y + 208 * s, 17 * s, "Objects go inside what is selected", UI_TEXT_DIM);
-        for (int i = 0; i < 10; i++)
-            if (uiButton(x + 12 * s + (i % 4) * 124 * s, y + 236 * s + (i / 4) * 54 * s, 118 * s, 48 * s, editorObjectNames[i], false, true)) {
+        for (int i = 0; i < EDITOR_OBJECTS; i++)
+            if (uiButton(x + 12 * s + (i % 4) * 124 * s, y + 232 * s + (i / 4) * 54 * s, 118 * s, 48 * s, editorObjectNames[i], false, true)) {
                 editor.popup = POPUP_NONE;
                 editorInsertObject(editorObjects[i]);
                 return;

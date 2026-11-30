@@ -9,6 +9,10 @@
 #   BUILD_TOOLS    build-tools with aapt, dx, zipalign, apksigner (30.0.3)
 #   KEYSTORE       signing keystore (a debug key is created if missing)
 # Output: build/legacyblox.apk, or build/legacyblox-editor.apk
+#
+# CLIENT_CONTENT=/path/to/content puts the client content inside the app, so
+# nothing has to be copied to the device: build/legacyblox-full.apk (and
+# legacyblox-editor-full.apk). Those files are Roblox's: don't publish them.
 set -e
 cd "$(dirname "$0")"
 # The tools sit beside the repository, or in the n900-fixup folder beside it
@@ -27,6 +31,17 @@ if [ "$1" = editor ]; then
 else
     APK=legacyblox; MANIFEST=AndroidManifest.xml; RES=res; OBJ=obj; LIB=lib
     NATIVE_FLAGS=
+fi
+
+if [ -n "$CLIENT_CONTENT" ]; then
+    # (a relative path is from where this was run)
+    case "$CLIENT_CONTENT" in /*) ;; *) CLIENT_CONTENT="$OLDPWD/$CLIENT_CONTENT" ;; esac
+    for need in textures/Surfaces.png fonts/character.rbxm; do
+        [ -f "$CLIENT_CONTENT/$need" ] || { echo "$CLIENT_CONTENT has no $need" >&2; exit 1; }
+    done
+    OUTPUT=$APK-full
+else
+    OUTPUT=$APK
 fi
 
 # TLS, built once from the mbedTLS source
@@ -54,7 +69,18 @@ echo "== apk"
 cp $OUT/dex/classes.dex $OUT/apk/
 mkdir -p $OUT/apk/lib
 cp -r $OUT/$LIB/armeabi $OUT/$LIB/armeabi-v7a $OUT/apk/lib/
-(cd $OUT/apk && zip -q -r ../unsigned.apk classes.dex lib)
+INSIDE="classes.dex lib"
+if [ -n "$CLIENT_CONTENT" ]; then
+    echo "== content"
+    mkdir -p $OUT/apk/assets/content
+    for folder in fonts music sky textures ui; do
+        [ -d "$CLIENT_CONTENT/$folder" ] && cp -r "$CLIENT_CONTENT/$folder" $OUT/apk/assets/content/
+    done
+    # the sounds as the game plays them (converting the footsteps needs ffmpeg)
+    [ -d "$CLIENT_CONTENT/sounds" ] && sh ../../tools/convert_sounds.sh "$CLIENT_CONTENT" $OUT/apk/assets/content/sounds
+    INSIDE="$INSIDE assets"
+fi
+(cd $OUT/apk && zip -q -r ../unsigned.apk $INSIDE)
 "$BUILD_TOOLS/zipalign" -f 4 $OUT/unsigned.apk $OUT/aligned.apk
 
 if [ ! -f "$KEYSTORE" ]; then
@@ -64,5 +90,5 @@ if [ ! -f "$KEYSTORE" ]; then
 fi
 "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android --ks-key-alias openblox \
     --min-sdk-version 4 --v1-signing-enabled true --v2-signing-enabled false --v3-signing-enabled false \
-    --out $OUT/$APK.apk $OUT/aligned.apk
-ls -la $OUT/$APK.apk
+    --out $OUT/$OUTPUT.apk $OUT/aligned.apk
+ls -la $OUT/$OUTPUT.apk
